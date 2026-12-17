@@ -29,6 +29,7 @@ jobs:
           test -s docs/git-access.md
           test -s docs/llm-gateway.md
           test -s docs/diagnostics.md
+          test -s docs/review-engine.md
           test -s docs/review-result.md
           test -s docs/configuration.md
       # Offline, synthetic tests only; no runtime dependencies to install.

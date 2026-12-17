@@ -34,6 +34,7 @@ class CliTest(unittest.TestCase):
         self.assertIn("doctor", out)
         self.assertIn("diagnostics-demo", out)
         self.assertIn("validate-result", out)
+        self.assertIn("review", out)
 
     def test_help(self):
         stdout = io.StringIO()
@@ -57,10 +58,10 @@ class CliTest(unittest.TestCase):
         self.assertIn("unrecognized arguments", stderr.getvalue())
 
     def test_no_speculative_subcommands(self):
-        # Review commands arrive with their own issues, not in bootstrap.
+        # Unknown future commands stay rejected; review/validate-result exist.
         stderr = io.StringIO()
         with redirect_stderr(stderr), self.assertRaises(SystemExit) as ctx:
-            main(["review"])
+            main(["publish-merge"])
         self.assertEqual(ctx.exception.code, 2)
 
 

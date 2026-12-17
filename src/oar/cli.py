@@ -3,14 +3,17 @@
 Subcommands are added only by the issues that implement them: OAR-02
 adds ``onedev-probe``, OAR-03 adds ``doctor`` for the LLM gateway probe,
 OAR-04 adds ``git-diff``, OAR-05 adds trusted configuration/model-alias
-selection to ``doctor``, OAR-06 adds ``diagnostics-demo``, and OAR-08
-adds ``validate-result``. Review orchestration is not yet available.
+selection to ``doctor``, OAR-06 adds ``diagnostics-demo``, OAR-07 adds
+``review`` (minimal dry-run-by-default engine; mock LLM until the gateway
+protocol is verified; ``--publish`` fails closed until OAR-09), and
+OAR-08 adds ``validate-result``.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -35,6 +38,7 @@ from oar.config import ENV_CONFIG, ENV_MODEL, ConfigError, load_config, resolve_
 from oar.diagnostics import (
     SCENARIO_NAMES,
     build_scenario,
+    display_identifier,
     exit_code_for,
     format_log_line,
     safe_message,
@@ -51,6 +55,7 @@ from oar.result import (
     parse_review_result_json,
     write_result,
 )
+from oar.reviewer import MAX_DIFF_BYTES, ReviewEngine, ReviewInput
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -58,7 +63,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="oar",
         description=(
             "OneDev AI Reviewer: advisory AI code review for self-hosted "
-            "OneDev. Review orchestration is not yet available."
+            "OneDev. Advisory review only; humans merge."
         ),
     )
     parser.add_argument(
@@ -288,6 +293,69 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Print validated JSON on stdout (valid docs only)",
     )
+
+    review = subparsers.add_parser(
+        "review",
+        help="run one advisory review (dry-run, mock LLM; OAR-07)",
+        description=(
+            "Orchestrate PR description, immutable diff, knowledge and "
+            "the LLM into one advisory review. Dry-run is the default "
+            "and nothing is published. The LLM is the synthetic mock "
+            "until the gateway protocol is verified. --publish is "
+            "explicit-only and fails closed until the OAR-09 publisher "
+            "is configured; it never writes in this build."
+        ),
+    )
+    review.add_argument("--project", required=True, help="project path")
+    review.add_argument("--pr-number", required=True, type=int, help="PR number")
+    review.add_argument("--title", default="", help="PR title (untrusted data)")
+    review.add_argument(
+        "--description", default="", help="PR description (untrusted data)"
+    )
+    review.add_argument("--source-sha", required=True, help="source/head commit id")
+    review.add_argument("--target-sha", required=True, help="target commit id")
+    review.add_argument(
+        "--merge-base-sha", required=True, help="merge-base commit id"
+    )
+    review.add_argument(
+        "--diff-file",
+        type=Path,
+        required=True,
+        help="file containing the merge-base unified diff (bounded read)",
+    )
+    review.add_argument(
+        "--changed-path",
+        action="append",
+        default=[],
+        help="changed path (repeatable)",
+    )
+    review.add_argument("--model", default=None, help="explicit model alias")
+    review.add_argument("--config", default=None, help="trusted JSON config path")
+    review.add_argument(
+        "--mock-response-file",
+        type=Path,
+        default=None,
+        help="synthetic mock model JSON response file (bounded read)",
+    )
+    review.add_argument(
+        "--diff-complete",
+        action="store_true",
+        help=(
+            "caller asserts the diff file is the complete merge-base "
+            "diff (synthetic CLI evidence, unverified; without this the "
+            "review is INCOMPLETE and the LLM is not called)"
+        ),
+    )
+    review.add_argument(
+        "--diff-truncated",
+        action="store_true",
+        help="caller labels the diff truncated (review will be INCOMPLETE)",
+    )
+    review.add_argument(
+        "--publish",
+        action="store_true",
+        help="explicitly request publication (fails closed: no publisher yet)",
+    )
     return parser
 
 
@@ -417,6 +485,89 @@ def _run_diagnostics_demo(args: argparse.Namespace) -> int:
     return exit_code_for(report.status)
 
 
+_MOCK_REVIEW_JSON = json.dumps(
+    {
+        "version": 1,
+        "summary": "Synthetic mock review: no findings.",
+        "coverage": "complete",
+        "findings": [],
+    }
+)
+
+
+def _read_bounded(path: Path, limit: int) -> str:
+    with path.open("rb") as handle:
+        data = handle.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError(f"{path} exceeds {limit} bytes; not truncated")
+    return data.decode("utf-8")
+
+
+def _run_review(args: argparse.Namespace) -> int:
+    try:
+        config = load_config(args.config)
+        selected = resolve_model(config, explicit=args.model)
+        diff = _read_bounded(args.diff_file, MAX_DIFF_BYTES)
+        mock_content = (
+            _read_bounded(args.mock_response_file, 1024 * 1024)
+            if args.mock_response_file is not None
+            else _MOCK_REVIEW_JSON
+        )
+        review = ReviewInput(
+            project=args.project,
+            pr_number=args.pr_number,
+            title=args.title,
+            description=args.description,
+            source_sha=args.source_sha,
+            target_sha=args.target_sha,
+            merge_base_sha=args.merge_base_sha,
+            diff=diff,
+            changed_paths=tuple(args.changed_path),
+            # Synthetic CLI: evidence is caller-supplied and explicitly
+            # labelled unverified -- it is not OAR-04 git-diff evidence.
+            diff_complete=args.diff_complete and not args.diff_truncated,
+            diff_truncated=args.diff_truncated,
+            diff_empty=not diff.strip(),
+            diff_byte_length=len(diff.encode("utf-8")),
+            diff_evidence_source=(
+                "caller-supplied synthetic CLI evidence (unverified)"
+            ),
+        )
+    except (ConfigError, ValueError, OSError, UnicodeDecodeError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    # Known credential value (if configured and present) is passed
+    # only so diagnostics can redact it; the mock review needs no
+    # secret and a missing variable is not an error here.
+    known_secrets: tuple[str, ...] = ()
+    if selected.model.api_key_env:
+        value = os.environ.get(selected.model.api_key_env, "")
+        if value:
+            known_secrets = (value,)
+    engine = ReviewEngine(
+        MockLLMClient(content=mock_content),
+        context_limit_tokens=selected.model.context_limit_tokens,
+        known_secrets=known_secrets,
+    )
+    report = engine.run(review, model=selected.alias, publish=args.publish)
+    # Result output on stdout; diagnostics/config on stderr (OAR-06).
+    sys.stderr.write(
+        f"config_source: {display_identifier(config.source, limit=200)}\n"
+    )
+    sys.stderr.write(
+        f"model_alias: {display_identifier(selected.alias)} "
+        f"(selection: {display_identifier(selected.source)})\n"
+    )
+    sys.stderr.write("dry_run: " + ("false" if args.publish else "true") + "\n")
+    sys.stderr.write(
+        "diff_evidence: caller-supplied synthetic CLI evidence "
+        "(unverified; not OAR-04 git-diff)\n"
+    )
+    sys.stderr.write(report.render_diagnostics())
+    sys.stdout.write(report.render_result())
+    return exit_code_for(report.status)
+
+
 def _run_validate_result(args: argparse.Namespace) -> int:
     try:
         if args.fixture is not None:
@@ -484,6 +635,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _run_diagnostics_demo(args)
     if args.command == "validate-result":
         return _run_validate_result(args)
+    if args.command == "review":
+        return _run_review(args)
     parser.error(f"unknown command: {args.command}")
     return 2
 
