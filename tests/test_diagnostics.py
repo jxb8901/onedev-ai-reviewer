@@ -1,0 +1,377 @@
+"""Synthetic tests for structured diagnostics (OAR-06).
+
+Offline only: no OneDev, no gateway, no real credentials or prompts in
+assertions beyond intentional redaction fixtures.
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from oar.cli import main
+from oar.clients.git import GitError
+from oar.clients.onedev import OneDevError
+from oar.diagnostics import (
+    SCENARIO_NAMES,
+    CommitIdentity,
+    CoverageInfo,
+    DiagnosticSession,
+    ExecutionStatus,
+    build_scenario,
+    display_identifier,
+    ensure_no_sensitive,
+    exit_code_for,
+    format_log_line,
+    new_run_id,
+    redact_prompt_content,
+    redact_secrets,
+    safe_message,
+    write_public_report,
+)
+from oar.llm import LLMHttpError
+
+
+SECRET = "synth-token-not-real"
+PROMPT = "SYSTEM: synthetic prompt body do-not-log"
+
+
+class ExecutionStatusTest(unittest.TestCase):
+    def test_exit_codes_distinguish_outcomes(self) -> None:
+        self.assertEqual(exit_code_for(ExecutionStatus.COMPLETED), 0)
+        self.assertEqual(exit_code_for(ExecutionStatus.INCOMPLETE), 1)
+        self.assertEqual(exit_code_for(ExecutionStatus.FAILED), 2)
+        self.assertEqual(exit_code_for(ExecutionStatus.STALE), 3)
+        self.assertEqual(exit_code_for("FAILED"), 2)
+
+    def test_unknown_status_rejected(self) -> None:
+        with self.assertRaises(ValueError):
+            exit_code_for("PARTIAL")
+
+    def test_statuses_are_not_verdicts(self) -> None:
+        # Verdicts belong to OAR-08; ensure we do not smuggle them here.
+        names = {s.value for s in ExecutionStatus}
+        self.assertEqual(
+            names, {"COMPLETED", "INCOMPLETE", "FAILED", "STALE"}
+        )
+        for verdict in (
+            "NO_FINDINGS",
+            "CHANGES_SUGGESTED",
+            "CHANGES_REQUIRED",
+            "UNDETERMINED",
+        ):
+            self.assertNotIn(verdict, names)
+
+
+class RedactionTest(unittest.TestCase):
+    def test_redact_known_secrets(self) -> None:
+        text = f"Authorization: Bearer {SECRET} ok"
+        out = redact_secrets(text, [SECRET])
+        self.assertNotIn(SECRET, out)
+        self.assertIn("***", out)
+
+    def test_redact_heuristic_bearer(self) -> None:
+        text = "Authorization: Bearer abcdefghijklmnop"
+        out = redact_secrets(text, [])
+        self.assertNotIn("abcdefghijklmnop", out)
+
+    def test_redact_prompt_content(self) -> None:
+        text = f"model said: {PROMPT}"
+        out = redact_prompt_content(text, [PROMPT])
+        self.assertNotIn(PROMPT, out)
+        self.assertIn("<redacted_prompt>", out)
+
+    def test_safe_message_strips_controls_and_bounds(self) -> None:
+        raw = f"line1\nforged=1 token={SECRET} " + ("x" * 500)
+        out = safe_message(raw, secrets_list=[SECRET], limit=80)
+        self.assertNotIn("\n", out)
+        self.assertNotIn(SECRET, out)
+        self.assertLessEqual(len(out), 80)
+
+    def test_display_identifier_escapes_forging(self) -> None:
+        value = "run id\nforged=1"
+        out = display_identifier(value)
+        self.assertNotIn("\n", out)
+        self.assertIn("?", out)
+
+
+class SessionAndReportTest(unittest.TestCase):
+    def test_new_run_id_opaque(self) -> None:
+        a = new_run_id()
+        b = new_run_id()
+        self.assertTrue(a.startswith("oar-"))
+        self.assertNotEqual(a, b)
+
+    def test_completed_report_fields(self) -> None:
+        session = DiagnosticSession(
+            run_id="oar-test-1",
+            identity=CommitIdentity(
+                source_sha="a" * 40,
+                target_sha="b" * 40,
+                merge_base_sha="c" * 40,
+            ),
+            model="qwen",
+            secrets_list=[SECRET],
+            prompts=[PROMPT],
+        )
+        session.set_model(actual_model="qwen-mock", request_id="req-1")
+        session.set_coverage(CoverageInfo(mandatory_complete=True))
+        session.record_stage("config", ExecutionStatus.COMPLETED)
+        session.record_stage(
+            "llm",
+            ExecutionStatus.COMPLETED,
+            duration_ms=3,
+            request_id="req-1",
+        )
+        report = session.finalize(status=ExecutionStatus.COMPLETED)
+        self.assertEqual(report.status, ExecutionStatus.COMPLETED)
+        self.assertEqual(exit_code_for(report.status), 0)
+        public = report.public_dict()
+        self.assertEqual(public["run_id"], "oar-test-1")
+        self.assertEqual(public["model"], "qwen")
+        self.assertEqual(public["actual_model"], "qwen-mock")
+        self.assertEqual(public["request_id"], "req-1")
+        self.assertEqual(public["identity"]["source_sha_len"], 40)
+        self.assertNotIn("source_sha", public["identity"])
+        self.assertIsInstance(public["duration_ms"], int)
+        self.assertEqual(len(public["stages"]), 2)
+
+    def test_incomplete_from_coverage(self) -> None:
+        session = DiagnosticSession(run_id="oar-test-2")
+        session.set_coverage(
+            CoverageInfo(
+                mandatory_complete=False,
+                truncated=True,
+                omitted=("diff_truncated",),
+            )
+        )
+        session.record_stage("git", ExecutionStatus.INCOMPLETE, message="truncated")
+        report = session.finalize()
+        self.assertEqual(report.status, ExecutionStatus.INCOMPLETE)
+        self.assertEqual(exit_code_for(report.status), 1)
+
+    def test_cannot_force_completed_when_coverage_incomplete(self) -> None:
+        session = DiagnosticSession(run_id="oar-test-3")
+        session.set_coverage(
+            CoverageInfo(mandatory_complete=False, omitted=("knowledge",))
+        )
+        session.record_stage("config", ExecutionStatus.COMPLETED)
+        report = session.finalize(status=ExecutionStatus.COMPLETED)
+        self.assertEqual(report.status, ExecutionStatus.INCOMPLETE)
+
+    def test_failed_preserves_cause_type_and_redacts(self) -> None:
+        session = DiagnosticSession(
+            run_id="oar-test-4",
+            secrets_list=[SECRET],
+            prompts=[PROMPT],
+        )
+        try:
+            raise RuntimeError(f"boom {SECRET} {PROMPT}")
+        except RuntimeError as exc:
+            wrapped = OneDevError(
+                f"request failed token={SECRET}",
+                stage="onedev_pr_get",
+                http_status=503,
+                method="GET",
+                path="/pulls/1",
+                cause=exc,
+            )
+            session.record_exception("onedev", wrapped)
+
+        report = session.finalize()
+        self.assertEqual(report.status, ExecutionStatus.FAILED)
+        self.assertEqual(exit_code_for(report.status), 2)
+        public = report.public_dict()
+        ensure_no_sensitive(public, secrets_list=[SECRET], prompts=[PROMPT])
+        stage = public["stages"][-1]
+        self.assertEqual(stage["stage"], "onedev_pr_get")
+        self.assertEqual(stage["http_status"], 503)
+        self.assertEqual(stage["cause_type"], "OneDevError")
+        self.assertNotIn(SECRET, stage["message"])
+        self.assertNotIn(PROMPT, stage["message"])
+
+        trusted = report.trusted_dict()
+        self.assertIn("cause", trusted["stages"][-1])
+        ensure_no_sensitive(
+            trusted["stages"][-1]["cause"],
+            secrets_list=[SECRET],
+            prompts=[PROMPT],
+        )
+        # Cause chain preserved in trusted text (types), without secrets.
+        self.assertIn("RuntimeError", trusted["stages"][-1]["cause"])
+
+    def test_stale_status_and_exit(self) -> None:
+        session = DiagnosticSession(run_id="oar-test-5")
+        session.record_stage("git", ExecutionStatus.COMPLETED)
+        session.mark_stale("target moved")
+        report = session.finalize()
+        self.assertEqual(report.status, ExecutionStatus.STALE)
+        self.assertEqual(exit_code_for(report.status), 3)
+
+    def test_record_exception_reads_llm_and_git_attrs(self) -> None:
+        session = DiagnosticSession(run_id="oar-test-6", model="qwen")
+        llm_exc = LLMHttpError(
+            "gateway HTTP error",
+            run_id="oar-test-6",
+            model="qwen",
+            request_id="req-llm",
+            http_status=502,
+        )
+        session.record_exception("llm", llm_exc)
+        git_exc = GitError(
+            "git failed",
+            stage="unified_diff",
+            git_exit_code=128,
+            cause=OSError("synth"),
+        )
+        session.record_exception("git", git_exc)
+        report = session.finalize()
+        stages = report.public_dict()["stages"]
+        self.assertEqual(stages[0]["http_status"], 502)
+        self.assertEqual(stages[0]["request_id"], "req-llm")
+        self.assertEqual(stages[1]["stage"], "unified_diff")
+        self.assertEqual(stages[1]["extra"]["git_exit_code"], 128)
+
+    def test_public_json_roundtrip_file(self) -> None:
+        report = build_scenario("failed", secret=SECRET, prompt=PROMPT)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "diag.json"
+            write_public_report(report, path)
+            data = json.loads(path.read_text(encoding="utf-8"))
+        ensure_no_sensitive(data, secrets_list=[SECRET], prompts=[PROMPT])
+        self.assertEqual(data["status"], "FAILED")
+        self.assertEqual(data["exit_code"], 2)
+
+    def test_log_line_has_no_secret(self) -> None:
+        report = build_scenario("failed", secret=SECRET, prompt=PROMPT)
+        line = format_log_line(report, level="ERROR")
+        self.assertTrue(line.startswith("oar[ERROR] "))
+        self.assertNotIn(SECRET, line)
+        self.assertNotIn(PROMPT, line)
+
+
+class ScenarioMatrixTest(unittest.TestCase):
+    def test_each_scenario_status_and_redaction(self) -> None:
+        expected = {
+            "completed": (ExecutionStatus.COMPLETED, 0),
+            "incomplete": (ExecutionStatus.INCOMPLETE, 1),
+            "failed": (ExecutionStatus.FAILED, 2),
+            "stale": (ExecutionStatus.STALE, 3),
+        }
+        self.assertEqual(set(SCENARIO_NAMES), set(expected))
+        for name, (status, code) in expected.items():
+            with self.subTest(name=name):
+                report = build_scenario(name, secret=SECRET, prompt=PROMPT)
+                self.assertEqual(report.status, status)
+                self.assertEqual(exit_code_for(report.status), code)
+                public = report.public_dict()
+                ensure_no_sensitive(
+                    public, secrets_list=[SECRET], prompts=[PROMPT]
+                )
+                # Full SHAs absent from public identity.
+                self.assertNotIn("source_sha", public["identity"])
+                self.assertIn("run_id", public)
+                self.assertIn("stages", public)
+                self.assertIn("coverage", public)
+
+
+class FailureStageMatrixTest(unittest.TestCase):
+    """Acceptance: test each failure stage with preserved cause."""
+
+    STAGES = (
+        "config",
+        "onedev",
+        "git",
+        "llm",
+        "context",
+        "validate",
+        "publish",
+        "stale_check",
+    )
+
+    def test_each_stage_failure(self) -> None:
+        for stage in self.STAGES:
+            with self.subTest(stage=stage):
+                session = DiagnosticSession(
+                    run_id=f"oar-stage-{stage}",
+                    secrets_list=[SECRET],
+                    prompts=[PROMPT],
+                )
+                if stage == "stale_check":
+                    session.mark_stale(f"stale with {SECRET}")
+                    report = session.finalize()
+                    self.assertEqual(report.status, ExecutionStatus.STALE)
+                else:
+                    exc = RuntimeError(f"{stage} failed {SECRET} {PROMPT}")
+                    session.record_exception(stage, exc, message=str(exc))
+                    report = session.finalize()
+                    self.assertEqual(report.status, ExecutionStatus.FAILED)
+                public = report.public_dict()
+                ensure_no_sensitive(
+                    public, secrets_list=[SECRET], prompts=[PROMPT]
+                )
+                self.assertEqual(public["stages"][-1]["stage"], stage)
+                if stage == "stale_check":
+                    self.assertEqual(public["stages"][-1]["status"], "STALE")
+                    self.assertNotIn(SECRET, public["stages"][-1]["message"])
+                else:
+                    self.assertIsNotNone(public["stages"][-1]["cause_type"])
+
+
+class DiagnosticsCliTest(unittest.TestCase):
+    def run_main(self, argv):
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with mock.patch("sys.stdout", stdout), mock.patch("sys.stderr", stderr):
+            code = main(argv)
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def test_help_lists_command(self) -> None:
+        code, out, _ = self.run_main([])
+        self.assertEqual(code, 0)
+        self.assertIn("diagnostics-demo", out)
+
+    def test_scenarios_exit_codes(self) -> None:
+        for name, code in (
+            ("completed", 0),
+            ("incomplete", 1),
+            ("failed", 2),
+            ("stale", 3),
+        ):
+            with self.subTest(name=name):
+                rc, out, _ = self.run_main(
+                    ["diagnostics-demo", "--scenario", name, "--json"]
+                )
+                self.assertEqual(rc, code)
+                self.assertNotIn(SECRET, out)
+                self.assertNotIn(PROMPT, out)
+                # JSON blob present and parseable.
+                json_start = out.index("{")
+                payload = json.loads(out[json_start:])
+                self.assertEqual(payload["status"], name.upper())
+                self.assertEqual(payload["exit_code"], code)
+
+    def test_output_file_sanitized(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "out.json"
+            rc, out, _ = self.run_main(
+                [
+                    "diagnostics-demo",
+                    "--scenario",
+                    "failed",
+                    "--output",
+                    str(path),
+                ]
+            )
+            self.assertEqual(rc, 2)
+            self.assertIn("wrote_sanitized_report=", out)
+            data = json.loads(path.read_text(encoding="utf-8"))
+            ensure_no_sensitive(data, secrets_list=[SECRET], prompts=[PROMPT])
+
+
+if __name__ == "__main__":
+    unittest.main()

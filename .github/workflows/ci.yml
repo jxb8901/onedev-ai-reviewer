@@ -28,6 +28,7 @@ jobs:
           test -s docs/onedev-api.md
           test -s docs/git-access.md
           test -s docs/llm-gateway.md
+          test -s docs/diagnostics.md
       # Offline, synthetic tests only; no runtime dependencies to install.
       - name: Run unit tests
         run: |
