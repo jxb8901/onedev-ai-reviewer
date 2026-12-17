@@ -46,7 +46,15 @@ from oar.diagnostics import (
     exit_code_for,
     safe_message,
 )
-from oar.llm import ChatRequest, LLMClient, LLMError, Message, Usage
+from oar.llm import (
+    SUCCESS_FINISH_REASONS,
+    ChatRequest,
+    LLMClient,
+    LLMError,
+    Message,
+    TruncatedResponseError,
+    Usage,
+)
 
 __all__ = [
     "BasicStructuralValidator",
@@ -265,10 +273,25 @@ class ReviewError(Exception):
         *,
         stage: str,
         status: ExecutionStatus = ExecutionStatus.FAILED,
+        finish_reason: str = "",
+        http_status: int | None = None,
+        actual_model: str = "",
+        request_id: str = "",
+        model: str = "",
     ) -> None:
         super().__init__(message)
         self.stage = stage
         self.status = status
+        # Adapter metadata preserved for OAR-06 record_exception.
+        self.finish_reason = finish_reason if isinstance(finish_reason, str) else ""
+        self.http_status = (
+            http_status
+            if isinstance(http_status, int) and not isinstance(http_status, bool)
+            else None
+        )
+        self.actual_model = actual_model if isinstance(actual_model, str) else ""
+        self.request_id = request_id if isinstance(request_id, str) else ""
+        self.model = model if isinstance(model, str) else ""
 
 
 def _no_duplicates(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -383,6 +406,7 @@ class ReviewReport:
     actual_model: str = ""
     mode: str = ""
     request_id: str = ""
+    finish_reason: str = ""
     usage: Usage = field(default_factory=Usage)
     summary: str = field(default="", repr=False)
     findings: tuple[Finding, ...] = ()
@@ -450,6 +474,7 @@ class ReviewReport:
             f"requested_model: {display_identifier(self.requested_model) or '-'} "
             f"actual_model: {display_identifier(self.actual_model) or '-'}",
             f"request_id: {display_identifier(self.request_id) or '-'}",
+            f"finish_reason: {display_identifier(self.finish_reason) or '-'}",
         ]
         if self.error_stage:
             lines.append(f"error_stage: {display_identifier(self.error_stage)}")
@@ -494,6 +519,7 @@ class ReviewEngine:
         publisher: Publisher | None = None,
         sha_provider: ShaProvider | None = None,
         context_limit_tokens: int | None = None,
+        known_secrets: Any = (),
     ) -> None:
         if context_limit_tokens is not None and (
             isinstance(context_limit_tokens, bool)
@@ -507,6 +533,11 @@ class ReviewEngine:
         self._publisher = publisher
         self._sha_provider = sha_provider
         self._context_limit_tokens = context_limit_tokens
+        # Credential values the caller knows (e.g. read via api_key_env)
+        # so diagnostics can redact them; never rendered anywhere.
+        self._known_secrets = tuple(
+            s for s in (known_secrets or ()) if isinstance(s, str) and s
+        )
 
     def run(
         self,
@@ -532,6 +563,17 @@ class ReviewEngine:
                 merge_base_sha=review.merge_base_sha,
             ),
             model=model,
+            secrets_list=self._known_secrets,
+            # Known prompt material: exact values are redacted from
+            # diagnostics (incl. cause text); legitimate paths/SHAs
+            # inside other messages are not registered and survive.
+            prompts=(
+                _SYSTEM_PROMPT,
+                review.title,
+                review.description,
+                review.requirements,
+                review.diff,
+            ),
         )
         base = dict(
             run_id=run_id,
@@ -569,14 +611,7 @@ class ReviewEngine:
             )
 
         def fail(exc: ReviewError) -> ReviewReport:
-            session.record_stage(
-                exc.stage,
-                exc.status,
-                message=str(exc),
-                cause=exc.__cause__ or exc,
-                request_id=str(attribution.get("request_id", "")),
-                actual_model=str(attribution.get("actual_model", "")),
-            )
+            self._record_failure(session, exc, attribution)
             return finish(exc.status, Verdict.UNDETERMINED, error=exc)
 
         try:
@@ -601,8 +636,12 @@ class ReviewEngine:
                 knowledge_names=tuple(k.name for k in knowledge),
                 knowledge_digest=self._digest(knowledge),
             )
+            session.add_redaction_context(
+                prompts=tuple(k.content for k in knowledge)
+            )
             prompt = self._build_prompt(review, knowledge, limit)
-            response = self._call_llm(model, prompt, run_id, attribution)
+            session.add_redaction_context(prompts=(prompt,))
+            response = self._call_llm(model, prompt, run_id, attribution, session)
             session.set_model(
                 actual_model=attribution.get("actual_model", ""),
                 request_id=attribution.get("request_id", ""),
@@ -613,6 +652,13 @@ class ReviewEngine:
                 actual_model=attribution.get("actual_model", ""),
             )
             result = self._validate(response, review)
+            session.add_redaction_context(
+                prompts=(
+                    result.summary,
+                    *(f.message for f in result.findings),
+                    *(f.evidence for f in result.findings),
+                )
+            )
             session.record_stage("validate", ExecutionStatus.COMPLETED,
                                  message="coverage complete")
             session.set_coverage(CoverageInfo(
@@ -645,8 +691,58 @@ class ReviewEngine:
         err.__cause__ = exc
         return err
 
+    @staticmethod
+    def _record_failure(
+        session: DiagnosticSession,
+        exc: ReviewError,
+        attribution: dict[str, Any],
+    ) -> None:
+        """Record via adapter-aware record_exception, preserving status.
+
+        HTTP status / finish reason / model / request ID come from the
+        adapter cause where present; INCOMPLETE (e.g. truncation) is
+        preserved rather than promoted to FAILED. The public message
+        is the fixed ReviewError text; cause text is redacted with
+        the session's known secret/prompt/response values.
+        """
+        session.set_model(
+            actual_model=str(
+                attribution.get("actual_model", "") or exc.actual_model
+            ),
+            request_id=str(attribution.get("request_id", "") or exc.request_id),
+        )
+        cause = exc.__cause__ or exc
+        extra: dict[str, Any] = {}
+        finish_reason = exc.finish_reason or str(
+            attribution.get("finish_reason", "")
+        )
+        if finish_reason:
+            extra["finish_reason"] = finish_reason
+        record = session.record_exception(
+            exc.stage,
+            cause,
+            status=exc.status,
+            message=str(exc),
+            extra=extra or None,
+        )
+        if record.http_status is None and exc.http_status is not None:
+            record.http_status = exc.http_status
+        if not record.request_id:
+            record.request_id = str(
+                attribution.get("request_id", "") or exc.request_id
+            )
+        if not record.actual_model:
+            record.actual_model = str(
+                attribution.get("actual_model", "") or exc.actual_model
+            )
+
     def _call_llm(
-        self, model: str, prompt: str, run_id: str, attribution: dict[str, Any]
+        self,
+        model: str,
+        prompt: str,
+        run_id: str,
+        attribution: dict[str, Any],
+        session: DiagnosticSession,
     ) -> Any:
         try:
             response = self._llm.complete(
@@ -666,33 +762,102 @@ class ReviewEngine:
             mode = response.mode
             usage = response.usage
             content = response.content
-            if not isinstance(content, str):
-                raise TypeError("LLM response content is not text")
+            finish_reason = response.finish_reason
+            requested = getattr(response, "requested_model", "")
+            if isinstance(content, str) and content:
+                # Known response value: redact from diagnostics even
+                # if a later stage echoes it in an exception.
+                session.add_redaction_context(prompts=(content,))
         except LLMError as exc:
             attribution.update(
-                actual_model=exc.actual_model, request_id=exc.request_id
+                actual_model=exc.actual_model,
+                request_id=exc.request_id,
+                finish_reason=exc.finish_reason,
+            )
+            # OAR-03 policy: truncation is incomplete coverage, other
+            # adapter failures are FAILED. Metadata is preserved.
+            status = (
+                ExecutionStatus.INCOMPLETE
+                if isinstance(exc, TruncatedResponseError)
+                or exc.finish_reason == "length"
+                else ExecutionStatus.FAILED
             )
             raise ReviewError(
                 f"LLM stage failed ({type(exc).__name__})",
                 stage=exc.stage or "llm",
+                status=status,
+                finish_reason=exc.finish_reason,
+                http_status=exc.http_status,
+                actual_model=exc.actual_model,
+                request_id=exc.request_id,
+                model=exc.model or model,
             ) from exc
         except ReviewError:
             raise
         except Exception as exc:
             raise self._normalize(exc, stage="llm") from exc
+
+        # Engine validates the injected response contract itself; a
+        # client returning a ChatResponse directly must not bypass
+        # the OAR-03 success policy (stop + complete usage).
         attribution.update(
             actual_model=actual if isinstance(actual, str) else "",
             mode=mode if isinstance(mode, str) else "",
             request_id=request_id if isinstance(request_id, str) else "",
+            finish_reason=finish_reason if isinstance(finish_reason, str) else "",
             usage=usage if isinstance(usage, Usage) else Usage(),
         )
-        if not attribution["actual_model"] or not attribution["request_id"]:
-            raise ReviewError(
-                "LLM response lacks actual model or request ID attribution",
+
+        def contract_error(
+            message: str, status: ExecutionStatus = ExecutionStatus.FAILED
+        ) -> ReviewError:
+            return ReviewError(
+                message,
                 stage="llm",
+                status=status,
+                finish_reason=attribution["finish_reason"],
+                actual_model=attribution["actual_model"],
+                request_id=attribution["request_id"],
+                model=model,
+            )
+
+        if not isinstance(content, str) or not content.strip():
+            raise contract_error("LLM response content is empty or not text")
+        if attribution["finish_reason"] == "length":
+            raise contract_error(
+                "LLM response truncated (finish_reason=length); "
+                "coverage is incomplete",
+                status=ExecutionStatus.INCOMPLETE,
+            )
+        if attribution["finish_reason"] not in SUCCESS_FINISH_REASONS:
+            raise contract_error(
+                "LLM response did not finish normally "
+                f"(finish_reason={attribution['finish_reason'] or 'missing'})"
+            )
+        if not isinstance(usage, Usage) or any(
+            isinstance(value, bool)
+            or not isinstance(value, int)
+            or value < 0
+            for value in (
+                usage.prompt_tokens,
+                usage.completion_tokens,
+                usage.total_tokens,
+            )
+        ):
+            raise contract_error(
+                "LLM response usage is incomplete or invalid; "
+                "complete non-negative integer usage is required"
+            )
+        if requested and requested != model:
+            raise contract_error(
+                "LLM response requested-model attribution does not match"
+            )
+        if not attribution["actual_model"] or not attribution["request_id"]:
+            raise contract_error(
+                "LLM response lacks actual model or request ID attribution"
             )
         if attribution["mode"] not in ("mock", "simulated"):
-            raise ReviewError("LLM response mode is not mock/simulated", stage="llm")
+            raise contract_error("LLM response mode is not mock/simulated")
         return response
 
     def _validate(self, response: Any, review: ReviewInput) -> ValidatedResult:
@@ -759,9 +924,16 @@ class ReviewEngine:
             err = ReviewError(message, stage=stage, status=status)
             if cause is not None:
                 err.__cause__ = cause
-            session.record_stage(
+            # Adapter-aware recording (status preserved, metadata and
+            # redaction context applied); stage naming stays canonical.
+            record = session.record_exception(
                 "stale_check" if stage == "publish.stale_check" else "publish",
-                status, message=message, cause=cause or err,
+                cause or err,
+                status=status,
+                message=message,
+            )
+            record.stage = (
+                "stale_check" if stage == "publish.stale_check" else "publish"
             )
             updated = finish(
                 status, Verdict.UNDETERMINED, error=err,
@@ -798,6 +970,7 @@ class ReviewEngine:
             receipt_id = receipt.receipt_id
             if (
                 not isinstance(receipt_id, str)
+                or not receipt_id.strip()
                 or len(receipt_id) > MAX_RECEIPT_ID_CHARS
                 or _CONTROL_RE.search(receipt_id)
             ):
@@ -851,7 +1024,16 @@ class ReviewEngine:
             )
         if review.diff_empty or not review.diff.strip():
             raise incomplete("diff is empty; coverage cannot be established")
-        if review.diff_byte_length is not None and review.diff_byte_length != diff_len:
+        # A completeness claim needs explicit provenance and size.
+        if not review.diff_evidence_source.strip():
+            raise incomplete(
+                "diff completeness claim has no explicit evidence source"
+            )
+        if review.diff_byte_length is None:
+            raise incomplete(
+                "diff completeness claim has no explicit byte length"
+            )
+        if review.diff_byte_length != diff_len:
             raise incomplete("diff byte length does not match diff evidence")
         if diff_len > MAX_DIFF_BYTES:
             raise incomplete("diff exceeds the review bound; not truncated")

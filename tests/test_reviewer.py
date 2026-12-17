@@ -470,5 +470,196 @@ class ReviewP1RegressionTests(unittest.TestCase):
             self.assertNotIn("caller-supplied", out.getvalue().split("diff_evidence:")[0])
 
 
+
+
+class ReviewP25RegressionTests(unittest.TestCase):
+    """PR #25 review 6395564000: response contract, redaction, P2s."""
+
+    def _response(self, **overrides: object):
+        from oar.llm import ChatResponse, Usage
+
+        values: dict[str, object] = dict(
+            content=result_json(),
+            requested_model="qwen",
+            actual_model="mock:qwen",
+            finish_reason="stop",
+            usage=Usage(10, 5, 15),
+            request_id="req-synthetic-1",
+            mode="mock",
+        )
+        values.update(overrides)
+        return ChatResponse(**values)  # type: ignore[arg-type]
+
+    def _engine_returning(self, response: object, **engine_kwargs: object):
+        class Injected:
+            def complete(self, request: object) -> object:
+                return response
+
+        return ReviewEngine(Injected(), **engine_kwargs)  # type: ignore[arg-type]
+
+    def test_injected_length_valid_json_is_incomplete_never_publishes(self) -> None:
+        publisher = RecordingPublisher()
+        engine = self._engine_returning(
+            self._response(finish_reason="length"),
+            publisher=publisher,
+            sha_provider=StaticShas(),
+        )
+        report = engine.run(make_input(), model="qwen", publish=True)
+        self.assertIs(report.status, ExecutionStatus.INCOMPLETE)
+        self.assertIs(report.verdict, Verdict.UNDETERMINED)
+        self.assertEqual(report.finish_reason, "length")
+        self.assertEqual(report.exit_code, exit_code_for(ExecutionStatus.INCOMPLETE))
+        self.assertFalse(report.published)
+        self.assertEqual(publisher.calls, [])
+        assert report.diagnostics is not None
+        stage = report.diagnostics.stages[-1]
+        self.assertIs(stage.status, ExecutionStatus.INCOMPLETE)
+        self.assertEqual(stage.extra.get("finish_reason"), "length")
+        self.assertEqual(stage.request_id, "req-synthetic-1")
+        self.assertEqual(stage.actual_model, "mock:qwen")
+
+    def test_other_finish_reasons_fail_with_reason_preserved(self) -> None:
+        for finish in ("content_filter", "tool_calls", "unknown_reason", ""):
+            report = self._engine_returning(
+                self._response(finish_reason=finish)
+            ).run(make_input(), model="qwen")
+            self.assertIs(report.status, ExecutionStatus.FAILED, finish)
+            self.assertIs(report.verdict, Verdict.UNDETERMINED)
+            self.assertEqual(report.finish_reason, finish)
+            self.assertFalse(report.published)
+
+    def test_mock_truncated_error_is_incomplete_not_failed(self) -> None:
+        report = ReviewEngine(
+            MockLLMClient(content=result_json(), finish_reason="length")
+        ).run(make_input(), model="qwen")
+        self.assertIs(report.status, ExecutionStatus.INCOMPLETE)
+        self.assertEqual(report.finish_reason, "length")
+        assert report.diagnostics is not None
+        self.assertIs(
+            report.diagnostics.stages[-1].status, ExecutionStatus.INCOMPLETE
+        )
+        report = ReviewEngine(
+            MockLLMClient(content=result_json(), finish_reason="content_filter")
+        ).run(make_input(), model="qwen")
+        self.assertIs(report.status, ExecutionStatus.FAILED)
+        self.assertEqual(report.finish_reason, "content_filter")
+
+    def test_invalid_or_incomplete_usage_rejected_by_engine(self) -> None:
+        from types import SimpleNamespace
+
+        from oar.llm import Usage
+
+        bad_usages: list[object] = [
+            Usage(None, 5, 15),
+            Usage(10, None, 15),
+            Usage(10, 5, None),
+            Usage(-1, 5, 4),
+            Usage(10, True, 11),
+            Usage(10.5, 5, 15),  # type: ignore[arg-type]
+            {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+            None,
+        ]
+        for usage in bad_usages:
+            report = self._engine_returning(
+                self._response(usage=usage)
+            ).run(make_input(), model="qwen")
+            self.assertIs(report.status, ExecutionStatus.FAILED, repr(usage))
+            self.assertIs(report.verdict, Verdict.UNDETERMINED)
+        # Duck-typed response missing finish_reason entirely.
+        duck = SimpleNamespace(
+            content=result_json(), actual_model="mock:qwen",
+            request_id="req-1", mode="mock", usage=Usage(1, 1, 2),
+            requested_model="qwen",
+        )
+        report = self._engine_returning(duck).run(make_input(), model="qwen")
+        self.assertIs(report.status, ExecutionStatus.FAILED)
+
+    def test_adapter_metadata_preserved_in_diagnostics(self) -> None:
+        from oar.llm import LLMHttpError
+
+        error = LLMHttpError(
+            "synthetic http failure",
+            run_id="r", model="qwen", actual_model="mock:qwen",
+            request_id="req-503", finish_reason="stop", http_status=503,
+        )
+        report = ReviewEngine(MockLLMClient(error=error)).run(
+            make_input(), model="qwen"
+        )
+        self.assertIs(report.status, ExecutionStatus.FAILED)
+        assert report.diagnostics is not None
+        stage = report.diagnostics.stages[-1]
+        self.assertEqual(stage.http_status, 503)
+        self.assertEqual(stage.request_id, "req-503")
+        self.assertEqual(stage.actual_model, "mock:qwen")
+        self.assertEqual(stage.model, "qwen")
+        self.assertEqual(stage.extra.get("finish_reason"), "stop")
+        self.assertIn("http_status=503", report.render_diagnostics())
+
+    def test_known_secret_prompt_response_redacted_paths_shas_preserved(self) -> None:
+        secret = "s3cr3t-synthetic-value"
+        llm = MockLLMClient(content=result_json([FINDING]))
+
+        class EchoingPublisher:
+            def publish(self, report: object) -> PublishReceipt:
+                prompt = llm.requests[0].messages[1].content
+                raise RuntimeError(
+                    f"boom secret={secret} prompt={prompt} "
+                    f"response={result_json([FINDING])} "
+                    f"path=app.py sha={SRC}"
+                )
+
+        engine = ReviewEngine(
+            llm,
+            publisher=EchoingPublisher(),
+            sha_provider=StaticShas(),
+            known_secrets=(secret,),
+        )
+        report = engine.run(make_input(), model="qwen", publish=True)
+        self.assertIs(report.status, ExecutionStatus.FAILED)
+        assert report.diagnostics is not None
+        for blob in (
+            json.dumps(report.diagnostics.public_dict()),
+            json.dumps(report.diagnostics.trusted_dict()),
+            report.render_diagnostics(),
+        ):
+            self.assertNotIn(secret, blob)
+            self.assertNotIn("Ignore previous instructions", blob)
+            self.assertNotIn("Synthetic defect", blob)
+            self.assertNotIn("print('synthetic')", blob)
+        trusted = json.dumps(report.diagnostics.trusted_dict())
+        self.assertIn(SRC, trusted)  # legitimate SHA preserved
+        self.assertIn("app.py", trusted)  # legitimate path preserved
+        self.assertIn("app.py:1", report.render_result())
+
+    def test_diff_complete_requires_evidence_source_and_byte_length(self) -> None:
+        for review in (
+            make_input(diff_evidence_source=""),
+            make_input(diff_evidence_source="   "),
+            make_input(diff_byte_length=None),
+        ):
+            llm = MockLLMClient(content=result_json())
+            report = ReviewEngine(llm).run(review, model="qwen")
+            self.assertIs(report.status, ExecutionStatus.INCOMPLETE)
+            self.assertIs(report.verdict, Verdict.UNDETERMINED)
+            self.assertEqual(llm.requests, [])
+
+    def test_empty_publication_receipt_id_rejected(self) -> None:
+        for receipt_id in ("", "   "):
+            class EmptyReceipt:
+                def publish(self, report: object) -> PublishReceipt:
+                    return PublishReceipt(receipt_id=receipt_id)
+
+            engine = ReviewEngine(
+                MockLLMClient(content=result_json()),
+                publisher=EmptyReceipt(),
+                sha_provider=StaticShas(),
+            )
+            report = engine.run(make_input(), model="qwen", publish=True)
+            self.assertIs(report.status, ExecutionStatus.FAILED)
+            self.assertFalse(report.published)
+            self.assertIsNotNone(report.error)
+            assert report.error is not None
+            self.assertIsNotNone(report.error.__cause__)
+
 if __name__ == "__main__":
     unittest.main()

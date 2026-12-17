@@ -13,7 +13,9 @@ are synthetic.
    target / merge-base commit ids), OAR-04 diff evidence, and bounds.
    Truncated, unlabelled/incomplete, byte-length-mismatched or empty
    diffs, and empty changed-path lists, are `INCOMPLETE` before any
-   LLM call; `ReviewInput.from_diff_result` carries identity,
+   LLM call; a completeness claim additionally requires an explicit
+   non-empty evidence source and an explicit byte length.
+   `ReviewInput.from_diff_result` carries identity,
    truncation/empty flags, byte length and paths from OAR-04.
    Oversized title, description, requirements, diff, changed-path
    count/size, knowledge items/names, or the aggregate serialized
@@ -30,9 +32,14 @@ are synthetic.
    endpoints, model selection, tools, or publication. Knowledge is
    reference material and cannot override the system rules or output
    schema. There are no tools, no memory, and no agent loop.
-4. Call the injected `LLMClient` once. Requested/actual model, mode
-   (`mock`/`simulated` only), request ID, and usage are recorded;
-   missing attribution is a failure.
+4. Call the injected `LLMClient` once. The engine validates the
+   response contract itself (an injected client returning a response
+   object directly cannot bypass OAR-03 policy): `finish_reason`
+   must be exactly `stop` (`length`/truncation is `INCOMPLETE` with
+   the finish reason preserved, other finish reasons fail), usage
+   must be complete non-negative integers, content non-empty, and
+   requested/actual model, mode (`mock`/`simulated` only), and
+   request ID recorded; missing attribution is a failure.
 5. Validate model output through the `ResultValidator` seam
    (OAR-08, #9; default `BasicStructuralValidator` accepts only
    version-1 JSON with summary, `coverage: "complete"`, and bounded
@@ -51,7 +58,15 @@ are synthetic.
 Execution status and structured diagnostics are OAR-06
 (`oar.diagnostics.ExecutionStatus`/`DiagnosticSession`/
 `exit_code_for`), integrated rather than duplicated; the report
-carries the `DiagnosticReport`. Status is separate from verdict.
+carries the `DiagnosticReport`. Known secret values (caller-supplied,
+e.g. read via `api_key_env` in the CLI), the system/user prompt,
+knowledge content, and the model response are registered in the
+session redaction context, so public and trusted diagnostic views
+(including cause text) redact them while legitimate paths, SHAs,
+model and request IDs are preserved. Stage failures are recorded
+through adapter-aware `record_exception`, preserving HTTP status,
+finish reason, model/request ID metadata and `INCOMPLETE` status
+instead of promoting it to `FAILED`. Status is separate from verdict.
 Every failure yields verdict `UNDETERMINED`; an error is never
 reported as no findings. Result output (escaped summary/findings,
 legitimate paths/SHAs preserved) is separate from the OAR-06 public
@@ -66,6 +81,7 @@ requires all of: explicit `publish=True`, an injected `Publisher`
 `ShaProvider`. Immediately before publishing, current source and
 target SHAs are re-read; any movement makes the result `STALE`,
 verdict `UNDETERMINED`, and nothing is published. A publisher
+receipt with an empty ID is malformed and fails; a publisher
 exception is `FAILED` with publication state unknown (retry
 ambiguity is OAR-09's to document/resolve); the engine never claims
 published or clean after such a failure. Advisory only: no formal

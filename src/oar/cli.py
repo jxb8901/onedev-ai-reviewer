@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -486,9 +487,18 @@ def _run_review(args: argparse.Namespace) -> int:
     except (ConfigError, ValueError, OSError, UnicodeDecodeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
+    # Known credential value (if configured and present) is passed
+    # only so diagnostics can redact it; the mock review needs no
+    # secret and a missing variable is not an error here.
+    known_secrets: tuple[str, ...] = ()
+    if selected.model.api_key_env:
+        value = os.environ.get(selected.model.api_key_env, "")
+        if value:
+            known_secrets = (value,)
     engine = ReviewEngine(
         MockLLMClient(content=mock_content),
         context_limit_tokens=selected.model.context_limit_tokens,
+        known_secrets=known_secrets,
     )
     report = engine.run(review, model=selected.alias, publish=args.publish)
     # Result output on stdout; diagnostics/config on stderr (OAR-06).

@@ -792,6 +792,28 @@ class DiagnosticSession:
     def add_note(self, note: str) -> None:
         self.notes.append(note)
 
+    def add_redaction_context(
+        self,
+        *,
+        secrets_list: Sequence[str] | None = None,
+        prompts: Sequence[str] | None = None,
+    ) -> None:
+        """Register known secret/prompt/response values for redaction.
+
+        Values learned during a run (serialized prompt, model response,
+        credential values) can be added after construction; they are
+        applied to every public and trusted view at finalize/render
+        time, including cause text recorded earlier. Legitimate
+        identifiers (paths, SHAs, model/request IDs) are not added
+        here and remain preserved.
+        """
+        for secret in secrets_list or ():
+            if isinstance(secret, str) and secret and secret not in self._secrets:
+                self._secrets = (*self._secrets, secret)
+        for prompt in prompts or ():
+            if isinstance(prompt, str) and prompt and prompt not in self._prompts:
+                self._prompts = (*self._prompts, prompt)
+
     def mark_stale(self, message: str = "source or target SHA moved") -> StageRecord:
         """Record a stale-check failure (re-evaluate before publish)."""
         return self.record_stage(
@@ -847,12 +869,25 @@ class DiagnosticSession:
         exc: BaseException,
         *,
         message: str = "",
+        status: ExecutionStatus = ExecutionStatus.FAILED,
         duration_ms: int | None = None,
         extra: Mapping[str, Any] | None = None,
     ) -> StageRecord:
-        """Normalize a client / adapter exception into a FAILED stage."""
+        """Normalize a client / adapter exception into a stage record.
+
+        Adapter metadata is preserved where present: HTTP status,
+        finish reason (allowlisted ``extra``), requested/actual model
+        and request ID, plus the adapter's own stage name. ``status``
+        defaults to FAILED; callers whose failure is genuinely
+        incomplete coverage (e.g. a truncated LLM response) pass
+        INCOMPLETE so it is not promoted to FAILED.
+        """
+        if not isinstance(status, ExecutionStatus):
+            raise ValueError("status must be an ExecutionStatus")
         http_status = getattr(exc, "http_status", None)
-        if http_status is not None and not isinstance(http_status, int):
+        if http_status is not None and (
+            isinstance(http_status, bool) or not isinstance(http_status, int)
+        ):
             http_status = None
         request_id = getattr(exc, "request_id", "") or ""
         model = getattr(exc, "model", "") or ""
@@ -885,11 +920,14 @@ class DiagnosticSession:
                             adapter_trusted[key] = raw_t[key]
             except Exception:  # noqa: BLE001
                 pass
+        finish_reason = getattr(exc, "finish_reason", "")
+        if isinstance(finish_reason, str) and finish_reason:
+            adapter_extra.setdefault("finish_reason", finish_reason)
         if extra:
             adapter_extra.update(dict(extra))
         return self.record_stage(
             stage,
-            ExecutionStatus.FAILED,
+            status,
             message=public_msg,
             http_status=http_status,
             request_id=request_id if isinstance(request_id, str) else "",
