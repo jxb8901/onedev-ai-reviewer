@@ -1,16 +1,24 @@
 """Command-line entry point for OAR.
 
-Bootstrap scope (OAR-01): ``--help`` and ``--version`` only. Subcommands
-are added by the issues that implement them; none are speculatively
-declared here.
+Subcommands are added only by the issues that implement them.
 """
 
 from __future__ import annotations
 
 import argparse
+import sys
 from collections.abc import Sequence
+from pathlib import Path
 
 from oar import __version__
+from oar.clients.onedev_probe import (
+    ENV_BASE_URL,
+    ProbeTargets,
+    credentials_from_env,
+    format_console_summary,
+    run_probe,
+    write_report,
+)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -18,7 +26,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="oar",
         description=(
             "OneDev AI Reviewer: advisory AI code review for self-hosted "
-            "OneDev. Bootstrap build; review commands are not yet available."
+            "OneDev. Review orchestration is not yet available."
         ),
     )
     parser.add_argument(
@@ -27,15 +35,87 @@ def build_parser() -> argparse.ArgumentParser:
         version=f"oar {__version__}",
         help="show the OAR version and exit",
     )
+    subparsers = parser.add_subparsers(dest="command")
+
+    probe = subparsers.add_parser(
+        "onedev-probe",
+        help=(
+            "Probe OneDev REST auth, project/PR identity, SHAs, comments "
+            "and optional publish (OAR-02). Credentials from env only."
+        ),
+    )
+    probe.add_argument(
+        "--base-url",
+        default=None,
+        help=f"OneDev base URL (default: env {ENV_BASE_URL})",
+    )
+    probe.add_argument(
+        "--project-path",
+        required=True,
+        help='Project path as used in OneDev URLs (e.g. "group/name")',
+    )
+    probe.add_argument(
+        "--pr-number",
+        required=True,
+        type=int,
+        help="Pull request number (UI number, not internal id)",
+    )
+    probe.add_argument(
+        "--timeout",
+        type=float,
+        default=30.0,
+        help="HTTP timeout in seconds (default: 30)",
+    )
+    probe.add_argument(
+        "--insecure",
+        action="store_true",
+        help="Disable TLS certificate verification (not for production)",
+    )
+    probe.add_argument(
+        "--write-comment",
+        action="store_true",
+        help=(
+            "Also create and update a synthetic probe comment "
+            "(requires comment write permission)"
+        ),
+    )
+    probe.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="Write sanitized JSON report to this path",
+    )
     return parser
+
+
+def _run_onedev_probe(args: argparse.Namespace) -> int:
+    base_url, credentials = credentials_from_env(base_url=args.base_url)
+    targets = ProbeTargets(
+        base_url=base_url,
+        project_path=args.project_path,
+        pr_number=args.pr_number,
+        write_comment=args.write_comment,
+        timeout_s=args.timeout,
+        verify_tls=not args.insecure,
+    )
+    report = run_probe(targets, credentials)
+    sys.stdout.write(format_console_summary(report))
+    if args.output is not None:
+        write_report(report, args.output)
+        sys.stdout.write(f"wrote_sanitized_report={args.output}\n")
+    return 0 if report.get("status") == "COMPLETED" else 1
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
-    parser.parse_args(argv)
-    # No subcommands exist yet; show help rather than doing nothing silently.
-    parser.print_help()
-    return 0
+    args = parser.parse_args(argv)
+    if args.command is None:
+        parser.print_help()
+        return 0
+    if args.command == "onedev-probe":
+        return _run_onedev_probe(args)
+    parser.error(f"unknown command: {args.command}")
+    return 2
 
 
 if __name__ == "__main__":

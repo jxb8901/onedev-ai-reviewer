@@ -1,7 +1,7 @@
 # OneDev AI Reviewer (OAR)
 Lightweight, memory-aware and knowledge-aware AI code reviewer for self-hosted OneDev.
 
-**Status:** V0.1.0 development. Bootstrap CLI only (`--help` / `--version`); not yet a working reviewer.
+**Status:** V0.1.0 development. CLI bootstrap plus OneDev REST client/probe (`onedev-probe`); not yet a working reviewer.
 
 Python CLI for native Linux, initially targeting OneDev 16.5.8 Community and configurable enterprise LLM gateways. No Docker, database or agent framework. Advisory review only; humans merge.
 
@@ -10,6 +10,7 @@ V1 goals: external knowledge, shared PR memory, bounded read-only source expansi
 - [Architecture baseline](docs/architecture.md)
 - [Architecture decisions](docs/adr/README.md)
 - [Roadmap](docs/roadmap.md)
+- [OneDev API probe notes](docs/onedev-api.md) (provisional; unverified internally)
 - [Development epic](https://github.com/jxb8901/onedev-ai-reviewer/issues/1)
 - [Contributor instructions](AGENTS.md)
 
@@ -24,7 +25,11 @@ Run from a checkout without installing:
 ```sh
 PYTHONPATH=src python3 -m oar --help
 PYTHONPATH=src python3 -m oar --version
+PYTHONPATH=src python3 -m oar onedev-probe --help
 ```
+
+Live OneDev probing (internal host only; never commit credentials or real
+payloads) is documented in [docs/onedev-api.md](docs/onedev-api.md).
 
 Or install the `oar` console script. Offline installation requires
 pre-provisioned build tooling in the environment: pip, setuptools>=61 and a
