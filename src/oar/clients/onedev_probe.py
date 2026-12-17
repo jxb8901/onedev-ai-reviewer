@@ -164,16 +164,17 @@ def run_probe(
         ],
     }
 
-    # Version endpoints — fail closed if neither path yields a version shape.
+    # Version endpoints — need a parseable version; target match is separate.
     version_probe = od.probe_version_endpoints()
-    version_ok = any(
+    version_any_ok = any(
         isinstance(row, Mapping) and row.get("ok")
         for row in version_probe.values()
     )
+    version_target_match = bool(version_probe.get("16.5.x", {}).get("ok"))
     steps.append(
         _step(
             "version_endpoints",
-            version_ok,
+            version_any_ok,
             results={
                 label: {
                     "path": row.get("path"),
@@ -188,22 +189,20 @@ def run_probe(
             },
         )
     )
-    if version_probe.get("17.x", {}).get("ok") and not version_probe.get(
-        "16.5.x", {}
-    ).get("ok"):
+    report["server_version_obtained"] = version_any_ok
+    report["version_target_match"] = version_target_match
+    if version_any_ok and not version_target_match:
         steps.append(
             _step(
                 "version_path_warning",
                 True,
                 detail=(
-                    "17.x path responded; 16.5.8 path did not. "
-                    "Confirm server version before treating contracts as "
-                    "matching the 16.5.8 target."
+                    "A non-16.5.x version path responded; 16.5.8 path did not. "
+                    "version_target_match=false."
                 ),
             )
         )
-    report["server_version_obtained"] = version_ok
-    if not version_ok:
+    if not version_any_ok:
         report["status"] = "FAILED"
         return report
 
@@ -296,7 +295,14 @@ def run_probe(
 
     try:
         updates = od.get_pull_request_updates(request_id)
-        identity = extract_commit_identity(pr, updates)
+        identity = extract_commit_identity(
+            pr, updates, expected_request_id=request_id
+        )
+        candidate_keys = (
+            "merge_base_candidate",
+            "source_tip_candidate",
+            "target_tip_at_update_candidate",
+        )
         steps.append(
             _step(
                 "pr_updates",
@@ -305,22 +311,27 @@ def run_probe(
                 update_count=len(updates),
                 field_shape=sanitize_keys_only(updates),
                 commit_identity_keys_present={
-                    key: True for key in identity
+                    key: True for key in candidate_keys
                 },
                 commit_identity_sha_lengths={
-                    key: len(value) for key, value in identity.items()
+                    key: len(identity[key]) for key in candidate_keys
                 },
                 path="/pulls/{requestId}/updates",
+                detail="provisional_historical_candidates",
             )
         )
-        report["commit_identity_present"] = {
-            key: True for key in identity
+        report["commit_identity"] = {
+            "status": identity["status"],
+            "verified_for_review": False,
+            "keys_present": {key: True for key in candidate_keys},
+            "semantics": identity["semantics"],
         }
     except OneDevError as exc:
         steps.append(_step("pr_updates", False, **exc.public_dict()))
         report["status"] = "FAILED"
         return report
 
+    merge_preview_ok = True
     try:
         preview = od.get_merge_preview(request_id)
         steps.append(
@@ -334,6 +345,7 @@ def run_probe(
             )
         )
     except OneDevError as exc:
+        merge_preview_ok = False
         steps.append(_step("pr_merge_preview", False, **exc.public_dict()))
 
     try:
@@ -369,7 +381,7 @@ def run_probe(
         if not fixed_ids:
             linked_coverage = "empty"
         else:
-            linked_coverage = "ids_only"
+            linked_coverage = "ids_sampled"
             issue_id = fixed_ids[0]
             issue_ok = True
             try:
@@ -416,13 +428,13 @@ def run_probe(
             except OneDevError as exc:
                 issue_ok = False
                 steps.append(_step("issue_pulls", False, **exc.public_dict()))
-            linked_coverage = "full" if issue_ok else "partial"
+            linked_coverage = "sampled_ok" if issue_ok else "sampled_partial"
     except OneDevError as exc:
         steps.append(_step("pr_fixed_issue_ids", False, **exc.public_dict()))
         linked_coverage = "failed"
     report["linked_issue_coverage"] = linked_coverage
 
-    # Optional publish (create + update) — fail if readback mismatches
+    # Optional publish: verify ownership/content before and after update.
     if targets.write_comment:
         try:
             comment_id = od.create_pull_request_comment(
@@ -437,6 +449,30 @@ def run_probe(
                     path="/pull-request-comments",
                 )
             )
+            before = od.get_pull_request_comment(comment_id)
+            before_ok = (
+                before.get("id") == comment_id
+                and before.get("requestId") == request_id
+                and before.get("content") == targets.comment_marker
+            )
+            steps.append(
+                _step(
+                    "pr_comment_get_before_update",
+                    before_ok,
+                    http_status=200,
+                    content_matches_marker=before.get("content")
+                    == targets.comment_marker,
+                    field_shape=sanitize_keys_only(before),
+                    path="/pull-request-comments/{commentId}",
+                    detail=None
+                    if before_ok
+                    else "comment ownership/content mismatch before update",
+                )
+            )
+            if not before_ok:
+                report["status"] = "FAILED"
+                return report
+
             updated_marker = targets.comment_marker + " [updated]"
             od.update_pull_request_comment(comment_id, updated_marker)
             steps.append(
@@ -447,19 +483,24 @@ def run_probe(
                     path="/pull-request-comments/{commentId}",
                 )
             )
-            fetched = od.get_pull_request_comment(comment_id)
-            content_matches = fetched.get("content") == updated_marker
+            after = od.get_pull_request_comment(comment_id)
+            after_ok = (
+                after.get("id") == comment_id
+                and after.get("requestId") == request_id
+                and after.get("content") == updated_marker
+            )
             steps.append(
                 _step(
                     "pr_comment_get_after_update",
-                    content_matches,
+                    after_ok,
                     http_status=200,
-                    content_matches_marker=content_matches,
-                    field_shape=sanitize_keys_only(fetched),
+                    content_matches_marker=after.get("content")
+                    == updated_marker,
+                    field_shape=sanitize_keys_only(after),
                     path="/pull-request-comments/{commentId}",
                 )
             )
-            if not content_matches:
+            if not after_ok:
                 report["status"] = "FAILED"
                 return report
         except OneDevError as exc:
@@ -483,18 +524,27 @@ def run_probe(
         str(s.get("step", "")).startswith("pr_comment") and not s.get("ok")
         for s in steps
     )
+    report["merge_preview_ok"] = merge_preview_ok
+    report["linked_issue_coverage"] = linked_coverage
     if core_failed or write_failed:
         report["status"] = "FAILED"
-    elif linked_coverage in {"failed", "partial"}:
+    elif (
+        not version_target_match
+        or not merge_preview_ok
+        or linked_coverage in {"failed", "sampled_partial"}
+    ):
         report["status"] = "PARTIAL"
         report["contract_status"] = (
-            "PROBED_PARTIAL — linked-issue coverage incomplete; "
-            "still not a public verified contract"
+            "PROBED_PARTIAL — version match, merge-preview, and/or "
+            "linked-issue sample incomplete; still not a public "
+            "verified contract"
         )
     else:
+        # linked_issue_coverage may be none/empty/sampled_ok — never "full".
         report["status"] = "COMPLETED"
         report["contract_status"] = (
             "PROBED_LOCALLY — still not a public verified contract; "
+            "commit identity remains provisional_historical_candidates; "
             "sanitize before any public paste"
         )
 
@@ -522,7 +572,9 @@ def format_console_summary(report: Mapping[str, Any]) -> str:
         f"onedev-probe status={report.get('status')}",
         f"contract_status={report.get('contract_status')}",
         f"server_version_obtained={report.get('server_version_obtained')}",
+        f"version_target_match={report.get('version_target_match')}",
         f"linked_issue_coverage={report.get('linked_issue_coverage')}",
+        f"merge_preview_ok={report.get('merge_preview_ok')}",
     ]
     for step in report.get("steps", []):
         if not isinstance(step, Mapping):
@@ -532,7 +584,12 @@ def format_console_summary(report: Mapping[str, Any]) -> str:
         if not step.get("ok") and step.get("http_status") is not None:
             extra = f" http={step.get('http_status')} stage={step.get('stage')}"
         lines.append(f"  [{flag}] {step.get('step')}{extra}")
-    identity = report.get("commit_identity_present")
+    identity = report.get("commit_identity")
     if isinstance(identity, Mapping):
-        lines.append("commit_identity_present=" + json.dumps(dict(identity)))
+        lines.append(
+            "commit_identity_status="
+            + str(identity.get("status"))
+            + " verified_for_review="
+            + str(identity.get("verified_for_review"))
+        )
     return "\n".join(lines) + "\n"

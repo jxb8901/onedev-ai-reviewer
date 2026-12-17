@@ -18,10 +18,6 @@ from oar.clients.onedev import (
 from oar.clients.onedev_probe import ProbeTargets, run_probe
 
 
-def _empty_ok(request: object, timeout: float | None = None) -> FakeResponse:
-    return FakeResponse(b"", status=200)
-
-
 def _install_success_routes(router: Router) -> None:
     router.add("GET", "/version/server", json_response("16.5.8"))
     router.add("GET", "/server/version", http_error(404, "nope"))
@@ -109,19 +105,28 @@ def _install_success_routes(router: Router) -> None:
     router.add("GET", "/issues/100/links", json_response([]))
     router.add("GET", "/issues/100/pulls", json_response([{"id": 7}]))
     router.add("POST", "/pull-request-comments", json_response(55))
-    router.add("POST", "/pull-request-comments/55", _empty_ok)
-    router.add(
-        "GET",
-        "/pull-request-comments/55",
-        json_response(
+
+    comment_state = {"content": "OAR probe (synthetic)"}
+
+    def _comment_get(request: object, timeout: float | None = None) -> FakeResponse:
+        body = json.dumps(
             {
                 "id": 55,
                 "requestId": 7,
                 "userId": 1,
-                "content": "OAR probe (synthetic) [updated]",
+                "content": comment_state["content"],
             }
-        ),
-    )
+        ).encode("utf-8")
+        return FakeResponse(body, status=200)
+
+    def _comment_update(request: object, timeout: float | None = None) -> FakeResponse:
+        # Mirror client: POST body is a JSON string of the new content.
+        raw = getattr(request, "data", None) or b""
+        comment_state["content"] = json.loads(raw.decode("utf-8"))
+        return FakeResponse(b"", status=200)
+
+    router.add("GET", "/pull-request-comments/55", _comment_get)
+    router.add("POST", "/pull-request-comments/55", _comment_update)
 
 
 class ProbeRunnerTest(unittest.TestCase):
@@ -154,10 +159,27 @@ class ProbeRunnerTest(unittest.TestCase):
         self.assertNotIn('"value": "16.5.8"', blob)
         self.assertNotIn('"server_version":', blob)
         self.assertTrue(report["server_version_obtained"])
-        self.assertEqual(report["linked_issue_coverage"], "full")
-        self.assertIn("commit_identity_present", report)
-        self.assertNotIn("commit_identity", report)
+        self.assertTrue(report["version_target_match"])
+        self.assertTrue(report["merge_preview_ok"])
+        self.assertEqual(report["linked_issue_coverage"], "sampled_ok")
+        identity = report["commit_identity"]
+        self.assertEqual(
+            identity["status"], "provisional_historical_candidates"
+        )
+        self.assertFalse(identity["verified_for_review"])
         self.assertNotIn("host", report)
+        self.assertTrue(
+            any(
+                s["step"] == "pr_comment_get_before_update" and s["ok"]
+                for s in report["steps"]
+            )
+        )
+        self.assertTrue(
+            any(
+                s["step"] == "pr_comment_get_after_update" and s["ok"]
+                for s in report["steps"]
+            )
+        )
 
     def test_version_both_fail_marks_failed(self) -> None:
         router = Router()
@@ -298,7 +320,55 @@ class ProbeRunnerTest(unittest.TestCase):
             client=client,
         )
         self.assertEqual(report["status"], "PARTIAL")
-        self.assertEqual(report["linked_issue_coverage"], "partial")
+        self.assertEqual(report["linked_issue_coverage"], "sampled_partial")
+
+    def test_merge_preview_failure_marks_partial(self) -> None:
+        router = Router()
+        _install_success_routes(router)
+        router.add("GET", "/pulls/7/merge-preview", http_error(500, "boom"))
+        client = OneDevClient(
+            OneDevClientConfig(
+                base_url="https://onedev.example.test",
+                credentials=OneDevCredentials("bot", "tok"),
+            ),
+            opener=router.open,
+        )
+        report = run_probe(
+            ProbeTargets(
+                base_url="https://onedev.example.test",
+                project_path="acme/demo",
+                pr_number=3,
+            ),
+            OneDevCredentials("bot", "tok"),
+            client=client,
+        )
+        self.assertEqual(report["status"], "PARTIAL")
+        self.assertFalse(report["merge_preview_ok"])
+
+    def test_non_target_version_marks_partial(self) -> None:
+        router = Router()
+        _install_success_routes(router)
+        router.add("GET", "/version/server", http_error(404, "nope"))
+        router.add("GET", "/server/version", json_response("17.0.0"))
+        client = OneDevClient(
+            OneDevClientConfig(
+                base_url="https://onedev.example.test",
+                credentials=OneDevCredentials("bot", "tok"),
+            ),
+            opener=router.open,
+        )
+        report = run_probe(
+            ProbeTargets(
+                base_url="https://onedev.example.test",
+                project_path="acme/demo",
+                pr_number=3,
+            ),
+            OneDevCredentials("bot", "tok"),
+            client=client,
+        )
+        self.assertEqual(report["status"], "PARTIAL")
+        self.assertTrue(report["server_version_obtained"])
+        self.assertFalse(report["version_target_match"])
 
 
 class ProbeCliTest(unittest.TestCase):

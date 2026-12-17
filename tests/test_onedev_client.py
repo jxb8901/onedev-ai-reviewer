@@ -82,26 +82,90 @@ class BaseUrlValidationTest(unittest.TestCase):
             validate_base_url("https://user:pass@onedev.example.test")
 
 
+
+class ConfigValidationTest(unittest.TestCase):
+    def test_timeout_nan_rejected(self) -> None:
+        with self.assertRaises(ValueError):
+            _config(timeout_s=float("nan"))
+        with self.assertRaises(ValueError):
+            _config(timeout_s=float("inf"))
+
+    def test_error_diagnostics_preserve_concrete_path(self) -> None:
+        # Amended review: keep API/project paths for troubleshooting.
+        router = Router()
+        router.add(
+            "GET",
+            "/projects/ids/acme/demo",
+            http_error(404, "not found SECRET_BODY"),
+        )
+        client = OneDevClient(_config(), opener=router.open)
+        with self.assertRaises(OneDevNotFoundError) as ctx:
+            client.get_project_id("acme/demo")
+        public = ctx.exception.public_dict()
+        self.assertEqual(public["path"], "/projects/ids/acme/demo")
+        self.assertNotIn("SECRET_BODY", str(ctx.exception))
+        self.assertNotIn("SECRET_BODY", json.dumps(public))
+
+
 class ExtractCommitIdentityTest(unittest.TestCase):
     def test_maps_16_5_fields_using_highest_id(self) -> None:
         pr = {"baseCommitHash": "a" * 40}
         updates = [
             {
                 "id": 2,
+                "requestId": 7,
                 "headCommitHash": "b" * 40,
                 "targetHeadCommitHash": "c" * 40,
             },
             {
                 "id": 1,
+                "requestId": 7,
                 "headCommitHash": "d" * 40,
                 "targetHeadCommitHash": "e" * 40,
             },
         ]
         # List order is reverse of id order; must still pick id=2.
-        identity = extract_commit_identity(pr, updates)
-        self.assertEqual(identity["merge_base_sha"], "a" * 40)
-        self.assertEqual(identity["source_sha"], "b" * 40)
-        self.assertEqual(identity["target_sha"], "c" * 40)
+        identity = extract_commit_identity(
+            pr, updates, expected_request_id=7
+        )
+        self.assertEqual(identity["merge_base_candidate"], "a" * 40)
+        self.assertEqual(identity["source_tip_candidate"], "b" * 40)
+        self.assertEqual(identity["target_tip_at_update_candidate"], "c" * 40)
+        self.assertFalse(identity["verified_for_review"])
+        self.assertEqual(
+            identity["status"], "provisional_historical_candidates"
+        )
+
+    def test_reject_duplicate_update_ids(self) -> None:
+        pr = {"baseCommitHash": "a" * 40}
+        updates = [
+            {
+                "id": 1,
+                "requestId": 7,
+                "headCommitHash": "b" * 40,
+                "targetHeadCommitHash": "c" * 40,
+            },
+            {
+                "id": 1,
+                "requestId": 7,
+                "headCommitHash": "d" * 40,
+                "targetHeadCommitHash": "e" * 40,
+            },
+        ]
+        with self.assertRaises(OneDevError):
+            extract_commit_identity(pr, updates, expected_request_id=7)
+
+    def test_reject_missing_update_id(self) -> None:
+        pr = {"baseCommitHash": "a" * 40}
+        updates = [
+            {
+                "requestId": 7,
+                "headCommitHash": "b" * 40,
+                "targetHeadCommitHash": "c" * 40,
+            }
+        ]
+        with self.assertRaises(OneDevError):
+            extract_commit_identity(pr, updates, expected_request_id=7)
 
     def test_fail_closed_on_missing_sha(self) -> None:
         with self.assertRaises(OneDevError):
@@ -223,8 +287,11 @@ class OneDevClientSuccessTest(unittest.TestCase):
         self.assertEqual(pr["id"], 7)
         full = self.client.get_pull_request(7)
         updates = self.client.get_pull_request_updates(7)
-        identity = extract_commit_identity(full, updates)
-        self.assertEqual(identity["source_sha"], "b" * 40)
+        identity = extract_commit_identity(
+            full, updates, expected_request_id=7
+        )
+        self.assertEqual(identity["source_tip_candidate"], "b" * 40)
+        self.assertFalse(identity["verified_for_review"])
         comments = self.client.get_pull_request_comments(7)
         self.assertEqual(len(comments), 1)
         self.assertEqual(self.client.get_fixed_issue_ids(7), [100])
@@ -309,6 +376,18 @@ class OneDevClientErrorTest(unittest.TestCase):
         with self.assertRaises(OneDevTimeoutError) as ctx:
             self.client.get_pull_request(1)
         self.assertEqual(ctx.exception.stage, "onedev_pr_get")
+
+    def test_http_exception_normalized(self) -> None:
+        import http.client
+
+        def boom(request: object, timeout: float | None = None) -> FakeResponse:
+            raise http.client.IncompleteRead(b"partial")
+
+        self.router.add("GET", "/pulls/1", boom)
+        with self.assertRaises(OneDevError) as ctx:
+            self.client.get_pull_request(1)
+        self.assertEqual(ctx.exception.stage, "onedev_pr_get")
+        self.assertEqual(ctx.exception.public_dict()["cause_type"], "IncompleteRead")
 
     def test_generic_http_error(self) -> None:
         self.router.add("GET", "/pulls/1", http_error(500, "boom"))

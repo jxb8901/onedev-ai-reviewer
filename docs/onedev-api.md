@@ -28,9 +28,12 @@ Trusted configuration only (never from PR content):
 | `OAR_ONEDEV_USER` | Bot username |
 | `OAR_ONEDEV_TOKEN` | Access token (or password) |
 
-Probe reports are allowlisted: statuses, path templates, field-key shapes,
-SHA presence/lengths. They omit host, raw version strings, full SHAs, HTTP
-error bodies, and enterprise text.
+Probe reports are allowlisted: statuses, field-key shapes, SHA presence/lengths,
+and coverage flags. They omit host, raw version strings, full SHAs, HTTP error
+bodies, and enterprise text. Exception diagnostics keep concrete API/project
+paths and resource IDs for troubleshooting, but still omit credentials,
+Authorization headers, and sensitive payloads. Local probe output must not be
+committed to the public repository.
 
 ## API prefix
 
@@ -67,16 +70,21 @@ Pull request **id** differs from pull request **number**. 16.5.8 help:
 
 or project-key form `"Number" is "PROJECTKEY-100"`.
 
-### Commit identity mapping (provisional)
+### Commit identity mapping (provisional historical candidates)
 
-| OAR term | Provisional field | Source |
+These fields are **historical OneDev candidates only**. They are not established
+as the current target HEAD or the git merge-base. Downstream review must not
+treat them as verified identity until a live 16.5.8 probe plus git verification.
+
+| Candidate label | OneDev field | Source |
 |---|---|---|
-| Merge base SHA | `baseCommitHash` | PR object |
-| Source SHA | latest update `headCommitHash` | `/pulls/{id}/updates` |
-| Target SHA | latest update `targetHeadCommitHash` | `/pulls/{id}/updates` |
+| `merge_base_candidate` | `baseCommitHash` | PR object |
+| `source_tip_candidate` | latest update `headCommitHash` (highest update `id`) | `/pulls/{id}/updates` |
+| `target_tip_at_update_candidate` | latest update `targetHeadCommitHash` | `/pulls/{id}/updates` |
 
-Architecture requires immutable source/target SHAs and merge base; this mapping
-must be confirmed by the internal probe before review publish logic trusts it.
+Updates without unique integer `id` values, or with mismatched `requestId`,
+fail closed. Architecture still requires immutable verified source/target SHAs
+and merge base before review publish trusts identity.
 
 ## Comment update
 

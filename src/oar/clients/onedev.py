@@ -11,7 +11,9 @@ Stdlib only: ``urllib``, ``json``, ``ssl``, ``base64``, ``re``.
 from __future__ import annotations
 
 import base64
+import http.client
 import json
+import math
 import re
 import ssl
 import urllib.error
@@ -102,10 +104,16 @@ class OneDevClientConfig:
     def __post_init__(self) -> None:
         if not self.base_url:
             raise ValueError("OneDev base_url must be non-empty")
-        if self.timeout_s <= 0:
-            raise ValueError("timeout_s must be positive")
-        if self.max_response_bytes <= 0:
-            raise ValueError("max_response_bytes must be positive")
+        if not isinstance(self.timeout_s, (int, float)) or not math.isfinite(
+            float(self.timeout_s)
+        ) or float(self.timeout_s) <= 0:
+            raise ValueError("timeout_s must be a finite positive number")
+        if (
+            not isinstance(self.max_response_bytes, int)
+            or isinstance(self.max_response_bytes, bool)
+            or self.max_response_bytes <= 0
+        ):
+            raise ValueError("max_response_bytes must be a positive int")
         validate_base_url(self.base_url, allow_http=self.allow_http)
 
 
@@ -333,11 +341,17 @@ class OneDevClient:
         except urllib.error.HTTPError as exc:
             # Drain/bound error body then discard — never embed in diagnostics.
             try:
-                _read_bounded(exc, MAX_ERROR_BODY_BYTES)
-            except OneDevError:
-                pass
-            except Exception:  # noqa: BLE001
-                pass
+                try:
+                    _read_bounded(exc, MAX_ERROR_BODY_BYTES)
+                except OneDevError:
+                    pass
+                except Exception:  # noqa: BLE001
+                    pass
+            finally:
+                try:
+                    exc.close()
+                except Exception:  # noqa: BLE001
+                    pass
             if exc.code in (301, 302, 303, 307, 308):
                 raise OneDevRedirectError(
                     f"OneDev redirect rejected for {method.upper()} {path}",
@@ -401,9 +415,9 @@ class OneDevClient:
                 path=path,
                 cause=exc,
             ) from exc
-        except OSError as exc:
+        except (http.client.HTTPException, OSError) as exc:
             raise OneDevError(
-                f"OneDev OS error for {method.upper()} {path}",
+                f"OneDev HTTP/OS error for {method.upper()} {path}",
                 stage=stage,
                 method=method.upper(),
                 path=path,
@@ -838,59 +852,98 @@ class OneDevClient:
         return value
 
 
-def _update_sort_key(update: Mapping[str, Any]) -> tuple[int, str, int]:
-    """Order updates: prefer numeric id, then date, then stable fallback.
-
-    16.5.8 ``getSortedUpdates`` is chronological; without a live probe we
-    treat ascending ``id`` as the best available proxy, then ``date``.
-    """
-    raw_id = update.get("id")
-    uid = raw_id if isinstance(raw_id, int) and not isinstance(raw_id, bool) else -1
-    date = update.get("date")
-    date_s = date if isinstance(date, str) else ""
-    return (uid, date_s, id(update) % 10_000_000)
-
-
 def extract_commit_identity(
-    pr: Mapping[str, Any], updates: Sequence[Mapping[str, Any]]
-) -> dict[str, str]:
-    """Map provisional fields to source / target / merge-base SHAs.
+    pr: Mapping[str, Any],
+    updates: Sequence[Mapping[str, Any]],
+    *,
+    expected_request_id: int | None = None,
+) -> dict[str, Any]:
+    """Extract provisional historical SHA *candidates* from OneDev fields.
 
-    Fail closed if any SHA is missing or malformed. Latest update is the
-    highest ``id`` (then ``date``), not ``updates[-1]`` list order.
+    These values are **not** established as the current target HEAD or the
+    git merge-base. Downstream review must not treat them as verified
+    identity until a live 16.5.8 probe plus git verification.
+
+    Fail closed on missing/duplicate update ids, invalid SHAs, or requestId
+    mismatch when the field is present / expected.
     """
     base = pr.get("baseCommitHash")
     if not is_git_sha(base):
         raise OneDevError(
-            "Missing or invalid merge-base SHA (baseCommitHash)",
+            "Missing or invalid merge-base candidate (baseCommitHash)",
             stage="onedev_commit_identity",
             path="/pulls/{requestId}",
         )
     if not updates:
         raise OneDevError(
-            "No pull request updates available for source/target SHAs",
+            "No pull request updates available for tip candidates",
             stage="onedev_commit_identity",
             path="/pulls/{requestId}/updates",
         )
-    latest = sorted(updates, key=_update_sort_key)[-1]
+
+    seen_ids: set[int] = set()
+    normalized: list[tuple[int, Mapping[str, Any]]] = []
+    for update in updates:
+        if not isinstance(update, Mapping):
+            raise OneDevError(
+                "Malformed pull request update row",
+                stage="onedev_commit_identity",
+                path="/pulls/{requestId}/updates",
+            )
+        uid = require_int_id(
+            update.get("id"),
+            stage="onedev_commit_identity",
+            path="/pulls/{requestId}/updates",
+            field="id",
+        )
+        if uid in seen_ids:
+            raise OneDevError(
+                "Ambiguous pull request updates: duplicate id",
+                stage="onedev_commit_identity",
+                path="/pulls/{requestId}/updates",
+            )
+        seen_ids.add(uid)
+        if "requestId" in update or expected_request_id is not None:
+            rid = require_int_id(
+                update.get("requestId"),
+                stage="onedev_commit_identity",
+                path="/pulls/{requestId}/updates",
+                field="requestId",
+            )
+            if expected_request_id is not None and rid != expected_request_id:
+                raise OneDevError(
+                    "Update requestId mismatch",
+                    stage="onedev_commit_identity",
+                    path="/pulls/{requestId}/updates",
+                )
+        normalized.append((uid, update))
+
+    latest = max(normalized, key=lambda item: item[0])[1]
     source = latest.get("headCommitHash")
     target = latest.get("targetHeadCommitHash")
     if not is_git_sha(source):
         raise OneDevError(
-            "Missing or invalid source SHA (headCommitHash)",
+            "Missing or invalid source tip candidate (headCommitHash)",
             stage="onedev_commit_identity",
             path="/pulls/{requestId}/updates",
         )
     if not is_git_sha(target):
         raise OneDevError(
-            "Missing or invalid target SHA (targetHeadCommitHash)",
+            "Missing or invalid target tip candidate (targetHeadCommitHash)",
             stage="onedev_commit_identity",
             path="/pulls/{requestId}/updates",
         )
     return {
-        "merge_base_sha": str(base),
-        "source_sha": str(source),
-        "target_sha": str(target),
+        "status": "provisional_historical_candidates",
+        "verified_for_review": False,
+        "merge_base_candidate": str(base),
+        "source_tip_candidate": str(source),
+        "target_tip_at_update_candidate": str(target),
+        "semantics": (
+            "baseCommitHash and update tip hashes are historical OneDev "
+            "fields only; not current target HEAD or git merge-base until "
+            "live contract + git verification"
+        ),
     }
 
 
