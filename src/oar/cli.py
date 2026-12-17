@@ -2,7 +2,8 @@
 
 Subcommands are added only by the issues that implement them: OAR-02
 adds ``onedev-probe`` and OAR-03 adds ``doctor`` for the LLM gateway
-probe; review orchestration is not yet available.
+probe; OAR-05 adds trusted configuration/model-alias selection to
+``doctor``. Review orchestration is not yet available.
 """
 
 from __future__ import annotations
@@ -21,7 +22,8 @@ from oar.clients.onedev_probe import (
     run_probe,
     write_report,
 )
-from oar.llm import MODEL_ALIASES, MockLLMClient, doctor_probe
+from oar.config import ENV_CONFIG, ENV_MODEL, ConfigError, load_config, resolve_model
+from oar.llm import MockLLMClient, doctor_probe
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -114,10 +116,20 @@ def build_parser() -> argparse.ArgumentParser:
     )
     doctor.add_argument(
         "--model",
-        default="qwen",
-        help="model alias or ID to request (aliases: "
-        + ", ".join(MODEL_ALIASES)
-        + "; actual gateway IDs are unverified)",
+        default=None,
+        help=(
+            "explicit model alias; unknown/disabled aliases fail with no "
+            f"fallback (default: env {ENV_MODEL}, then config "
+            "default_model, then built-in qwen)"
+        ),
+    )
+    doctor.add_argument(
+        "--config",
+        default=None,
+        help=(
+            "path to trusted JSON config "
+            f"(default: env {ENV_CONFIG}; no implicit discovery)"
+        ),
     )
     return parser
 
@@ -143,20 +155,24 @@ def _run_onedev_probe(args: argparse.Namespace) -> int:
 
 
 def _run_doctor(args: argparse.Namespace) -> int:
+    try:
+        config = load_config(args.config)
+        selected = resolve_model(config, explicit=args.model)
+    except ConfigError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    print(f"config_source: {config.source}")
+    print(f"model_alias: {selected.alias} (selection: {selected.source})")
     if args.llm == "live":
-        # No verified endpoint/protocol exists yet (config is a later
-        # issue); report unverified instead of inventing a gateway call.
+        # Configured endpoint/alias do not verify the gateway protocol;
+        # report unverified instead of inventing a gateway call.
         print("llm doctor: mode=unverified ok=false")
         print(
             "detail: gateway protocol, model IDs and limits are not "
             "verified; live probe is disabled"
         )
         return 2
-    try:
-        report = doctor_probe(MockLLMClient(), model=args.model)
-    except ValueError:
-        print("error: --model must not be empty", file=sys.stderr)
-        return 2
+    report = doctor_probe(MockLLMClient(), model=selected.alias)
     print(report.render())
     return 0 if report.ok else 1
 
