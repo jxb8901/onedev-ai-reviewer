@@ -235,14 +235,6 @@ class OfflineTarballTests(unittest.TestCase):
             data_dir = root / "data-oar"
             log_dir = root / "log-oar"
             bin_dir = root / "bin"
-            config_dir.mkdir(parents=True)
-            existing = config_dir / "config.json"
-            existing.write_text(
-                '{"version":1,"models":{"qwen":{}}}\n', encoding="utf-8"
-            )
-            marker = data_dir / "knowledge" / "keep-me.md"
-            marker.parent.mkdir(parents=True)
-            marker.write_text("preserve\n", encoding="utf-8")
 
             # Foreign prefix without ownership marker must be refused.
             foreign = root / "foreign-prefix"
@@ -255,11 +247,11 @@ class OfflineTarballTests(unittest.TestCase):
                     "--prefix",
                     str(foreign),
                     "--config-dir",
-                    str(config_dir),
+                    str(root / "cfg-new"),
                     "--data-dir",
-                    str(data_dir),
+                    str(root / "data-new"),
                     "--log-dir",
-                    str(log_dir),
+                    str(root / "log-new"),
                     "--bin-dir",
                     str(bin_dir),
                 ],
@@ -271,6 +263,7 @@ class OfflineTarballTests(unittest.TestCase):
             self.assertEqual(refuse.returncode, 2, refuse.stdout + refuse.stderr)
             self.assertIn("without .oar-owned", refuse.stderr)
 
+            # Fresh/empty external dirs may be claimed with .oar-owned.
             install = subprocess.run(
                 [
                     "bash",
@@ -301,10 +294,15 @@ class OfflineTarballTests(unittest.TestCase):
             self.assertTrue((bin_dir / "oar").is_file())
             wrapper = (bin_dir / "oar").read_text(encoding="utf-8")
             self.assertIn("OAR_OWNED_WRAPPER", wrapper)
-            self.assertEqual(
-                existing.read_text(encoding="utf-8"),
-                '{"version":1,"models":{"qwen":{}}}\n',
+
+            existing = config_dir / "config.json"
+            existing.write_text(
+                '{"version":1,"models":{"qwen":{}}}\n', encoding="utf-8"
             )
+            keep = data_dir / "knowledge" / "keep-me.md"
+            keep.parent.mkdir(parents=True, exist_ok=True)
+            keep.write_text("preserve\n", encoding="utf-8")
+
             smoke = subprocess.run(
                 [str(bin_dir / "oar"), "--version"],
                 capture_output=True,
@@ -345,6 +343,37 @@ class OfflineTarballTests(unittest.TestCase):
             self.assertIn("unrelated wrapper", clash.stderr)
             self.assertEqual(alien.read_text(encoding="utf-8"), "#!/bin/sh\necho alien\n")
 
+            # Reinstall preserves operator config and already-owned markers.
+            reinstall = subprocess.run(
+                [
+                    "bash",
+                    str(stage / "install.sh"),
+                    "--prefix",
+                    str(prefix),
+                    "--config-dir",
+                    str(config_dir),
+                    "--data-dir",
+                    str(data_dir),
+                    "--log-dir",
+                    str(log_dir),
+                    "--bin-dir",
+                    str(bin_dir),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            self.assertEqual(
+                reinstall.returncode, 0, reinstall.stdout + reinstall.stderr
+            )
+            self.assertEqual(
+                existing.read_text(encoding="utf-8"),
+                '{"version":1,"models":{"qwen":{}}}\n',
+            )
+            self.assertTrue(keep.is_file())
+            self.assertTrue((config_dir / ".oar-owned").is_file())
+
             uninstall = subprocess.run(
                 [
                     "bash",
@@ -372,14 +401,11 @@ class OfflineTarballTests(unittest.TestCase):
             )
             self.assertFalse(prefix.exists())
             self.assertTrue(existing.is_file())
-            self.assertTrue(marker.is_file())
+            self.assertTrue(keep.is_file())
             self.assertTrue((config_dir / ".oar-owned").is_file())
 
-            # Purge without reinstalling PREFIX: still requires markers on
-            # every existing external dir, and preflight before any rm.
-            # First, reinstall so PREFIX + markers exist, then strip the
-            # config marker and prove purge refuses without deleting PREFIX.
-            reinstall = subprocess.run(
+            # Reinstall for purge checks; strip config marker → refuse, no rm.
+            reinstall2 = subprocess.run(
                 [
                     "bash",
                     str(stage / "install.sh"),
@@ -400,7 +426,7 @@ class OfflineTarballTests(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(
-                reinstall.returncode, 0, reinstall.stdout + reinstall.stderr
+                reinstall2.returncode, 0, reinstall2.stdout + reinstall2.stderr
             )
             (config_dir / ".oar-owned").unlink()
             bad_purge = subprocess.run(
@@ -426,7 +452,6 @@ class OfflineTarballTests(unittest.TestCase):
             )
             self.assertNotEqual(bad_purge.returncode, 0)
             self.assertIn("missing .oar-owned", bad_purge.stderr)
-            # Preflight must leave PREFIX and wrapper untouched.
             self.assertTrue(prefix.exists())
             self.assertTrue((bin_dir / "oar").is_file())
             self.assertTrue(existing.is_file())
@@ -492,6 +517,78 @@ class OfflineTarballTests(unittest.TestCase):
             self.assertFalse(config_dir.exists())
             self.assertFalse(data_dir.exists())
             self.assertFalse(log_dir.exists())
+
+            # Regression: preexisting unowned nonempty external dir must not
+            # receive .oar-owned; purge must then refuse with no deletions.
+            foreign_cfg = root / "foreign-cfg"
+            foreign_cfg.mkdir()
+            foreign_file = foreign_cfg / "operator.json"
+            foreign_file.write_text('{"keep":true}\n', encoding="utf-8")
+            prefix2 = root / "opt-oar-2"
+            bin2 = root / "bin-2"
+            data2 = root / "data-oar-2"
+            log2 = root / "log-oar-2"
+            claim_install = subprocess.run(
+                [
+                    "bash",
+                    str(stage / "install.sh"),
+                    "--prefix",
+                    str(prefix2),
+                    "--config-dir",
+                    str(foreign_cfg),
+                    "--data-dir",
+                    str(data2),
+                    "--log-dir",
+                    str(log2),
+                    "--bin-dir",
+                    str(bin2),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            self.assertEqual(
+                claim_install.returncode,
+                0,
+                claim_install.stdout + "\n" + claim_install.stderr,
+            )
+            self.assertIn("preserving unowned nonempty", claim_install.stdout)
+            self.assertFalse((foreign_cfg / ".oar-owned").exists())
+            self.assertTrue((prefix2 / ".oar-owned").is_file())
+            self.assertTrue((data2 / ".oar-owned").is_file())
+            self.assertTrue((log2 / ".oar-owned").is_file())
+            self.assertEqual(foreign_file.read_text(encoding="utf-8"), '{"keep":true}\n')
+
+            claim_purge = subprocess.run(
+                [
+                    "bash",
+                    str(stage / "uninstall.sh"),
+                    "--prefix",
+                    str(prefix2),
+                    "--bin-dir",
+                    str(bin2),
+                    "--config-dir",
+                    str(foreign_cfg),
+                    "--data-dir",
+                    str(data2),
+                    "--log-dir",
+                    str(log2),
+                    "--purge",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            self.assertNotEqual(claim_purge.returncode, 0)
+            self.assertIn("missing .oar-owned", claim_purge.stderr)
+            self.assertTrue(prefix2.exists())
+            self.assertTrue((bin2 / "oar").is_file())
+            self.assertTrue(foreign_cfg.exists())
+            self.assertTrue(foreign_file.is_file())
+            self.assertTrue(data2.exists())
+            self.assertTrue(log2.exists())
 
 
 if __name__ == "__main__":

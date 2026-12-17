@@ -130,6 +130,32 @@ if paths_overlap "${CONFIG_DIR}" "${DATA_DIR}" \
   exit 2
 fi
 
+dir_is_empty() {
+  local d="$1"
+  shopt -s nullglob dotglob
+  local entries=("${d}"/*)
+  shopt -u nullglob dotglob
+  ((${#entries[@]} == 0))
+}
+
+# Classify external dirs before mkdir so nonempty unowned trees are never
+# claimed via .oar-owned (which would authorize a later --purge).
+# 1 = new, empty, or already OAR-owned → may write marker after install.
+# 0 = existing nonempty without marker → preserve, do not grant purge ownership.
+external_may_claim() {
+  local d="$1"
+  if [[ -f "${d}/${MARKER_NAME}" ]]; then
+    return 0
+  fi
+  if [[ ! -e "${d}" ]]; then
+    return 0
+  fi
+  if [[ -d "${d}" ]] && dir_is_empty "${d}"; then
+    return 0
+  fi
+  return 1
+}
+
 MARKER_PATH="${PREFIX}/${MARKER_NAME}"
 if [[ -e "${PREFIX}" ]]; then
   if [[ ! -d "${PREFIX}" ]]; then
@@ -138,15 +164,29 @@ if [[ -e "${PREFIX}" ]]; then
   fi
   if [[ ! -f "${MARKER_PATH}" ]]; then
     # Allow empty new prefix; refuse foreign non-empty trees.
-    shopt -s nullglob dotglob
-    entries=("${PREFIX}"/*)
-    shopt -u nullglob dotglob
-    if ((${#entries[@]} > 0)); then
+    if ! dir_is_empty "${PREFIX}"; then
       echo "error: PREFIX=${PREFIX} exists without ${MARKER_NAME}; refuse overwrite" >&2
       exit 2
     fi
   fi
 fi
+
+CLAIM_CONFIG=0
+CLAIM_DATA=0
+CLAIM_LOG=0
+if external_may_claim "${CONFIG_DIR}"; then CLAIM_CONFIG=1; fi
+if external_may_claim "${DATA_DIR}"; then CLAIM_DATA=1; fi
+if external_may_claim "${LOG_DIR}"; then CLAIM_LOG=1; fi
+for pair in \
+  "${CLAIM_CONFIG}:${CONFIG_DIR}" \
+  "${CLAIM_DATA}:${DATA_DIR}" \
+  "${CLAIM_LOG}:${LOG_DIR}"; do
+  claim="${pair%%:*}"
+  path="${pair#*:}"
+  if [[ "${claim}" -eq 0 ]]; then
+    echo "preserving unowned nonempty ${path} (no ${MARKER_NAME} / no purge claim)"
+  fi
+done
 
 write_owned_marker() {
   local path="$1" role="$2"
@@ -186,11 +226,18 @@ cp -a "${SCRIPT_DIR}/PACKAGE_META.txt" "${PREFIX}/" 2>/dev/null || true
 cp -a "${SCRIPT_DIR}/install.sh" "${PREFIX}/"
 cp -a "${SCRIPT_DIR}/uninstall.sh" "${PREFIX}/"
 
-# Ownership markers for safe future upgrade/uninstall/purge.
+# PREFIX is always claimed (validated above). External markers only when
+# the directory was new, empty, or already OAR-owned before this install.
 write_owned_marker "${MARKER_PATH}" "prefix"
-write_owned_marker "${CONFIG_DIR}/${MARKER_NAME}" "config"
-write_owned_marker "${DATA_DIR}/${MARKER_NAME}" "data"
-write_owned_marker "${LOG_DIR}/${MARKER_NAME}" "log"
+if [[ "${CLAIM_CONFIG}" -eq 1 ]]; then
+  write_owned_marker "${CONFIG_DIR}/${MARKER_NAME}" "config"
+fi
+if [[ "${CLAIM_DATA}" -eq 1 ]]; then
+  write_owned_marker "${DATA_DIR}/${MARKER_NAME}" "data"
+fi
+if [[ "${CLAIM_LOG}" -eq 1 ]]; then
+  write_owned_marker "${LOG_DIR}/${MARKER_NAME}" "log"
+fi
 
 # Example config only when absent — never overwrite operator config.
 if [[ ! -e "${CONFIG_DIR}/config.json" ]]; then
