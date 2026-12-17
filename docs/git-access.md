@@ -24,13 +24,21 @@ Diff is **merge-base → source** (`git diff <merge-base> <source>`), with:
 
 - `--no-ext-diff` and empty `diff.external` / `diff.textconv`
 - `--no-textconv`
-- built-in rename detection (`-M`) only
+- built-in rename detection (`-M`) only (same setting for name-status,
+  numstat, and unified diff)
+- `-c diff.ignoreSubmodules=none` so local config cannot shrink coverage
 - `core.hooksPath=/dev/null` so repository hooks never run
+- `GIT_NO_REPLACE_OBJECTS=1` and `GIT_NO_LAZY_FETCH=1`
+- partial/promisor clones rejected at open
+- multiple merge bases fail closed (ambiguous identity)
 - no working-tree checkout of reviewed SHAs
+- concurrent bounded stdout/stderr under a whole-command deadline
 
 Binary paths are detected via `--numstat` (`-` placeholders) and marked on
-`FileChange.binary`. Oversized unified diffs set `truncated=True` and must be
-treated as incomplete coverage (architecture V0.1).
+`FileChange.binary`; unified diff uses `--binary` (patch body in-budget).
+Oversized unified diffs set `truncated=True` (CLI exit 1) and must be treated
+as incomplete coverage (architecture V0.1). Nonzero git failures are never
+returned as a successful truncated diff.
 
 ## Bare cache interface
 

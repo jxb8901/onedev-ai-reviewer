@@ -114,7 +114,18 @@ class ValidationTest(unittest.TestCase):
             validate_repo_relative_path("../secret")
         with self.assertRaises(GitError):
             validate_repo_relative_path("/etc/passwd")
+        with self.assertRaises(GitError):
+            validate_repo_relative_path(r"..\secret")
         self.assertEqual(validate_repo_relative_path("src/a.py"), "src/a.py")
+        # Preserve whitespace and backslashes; do not rewrite.
+        self.assertEqual(
+            validate_repo_relative_path("docs/my file.txt"),
+            "docs/my file.txt",
+        )
+        self.assertEqual(
+            validate_repo_relative_path(r"weird\name.txt"),
+            r"weird\name.txt",
+        )
 
 
 @unittest.skipUnless(_have_git(), "git executable required")
@@ -519,6 +530,189 @@ class ConfigValidationTest(GitFixtureTestCase):
         with self.assertRaises(GitError) as ctx:
             GitRepository(GitRepoConfig(path=self.root / "nope"))
         self.assertEqual(ctx.exception.stage, "open_repo")
+
+
+@unittest.skipUnless(_have_git(), "git executable required")
+class ReviewRegressionTest(GitFixtureTestCase):
+    """Focused regressions for PR #18 review P1/P2."""
+
+    def _write_fake_git(self, body: str) -> Path:
+        """Fake git that delegates rev-parse/config to the real binary."""
+        path = self.root / "fake-git"
+        real = shutil.which("git") or "/usr/bin/git"
+        script = (
+            "#!/bin/sh\n"
+            f'RealGit="{real}"\n'
+            'for a in "$@"; do\n'
+            '  if [ "$a" = "rev-parse" ] || [ "$a" = "config" ]; then\n'
+            '    exec "$RealGit" "$@"\n'
+            "  fi\n"
+            "done\n"
+            + body
+            + "\n"
+        )
+        path.write_text(script, encoding="utf-8")
+        path.chmod(0o755)
+        return path
+
+    def test_timeout_terminates_hung_git(self):
+        fake = self._write_fake_git(
+            "dd if=/dev/zero bs=1024 count=1 2>/dev/null\n"
+            "sleep 30\n"
+        )
+        repo = self.init_repo()
+        client = GitRepository(
+            GitRepoConfig(path=repo, git_executable=str(fake), timeout_s=0.3)
+        )
+        with self.assertRaises(GitError) as ctx:
+            client._run(["status"], stage="timeout_probe")
+        self.assertEqual(ctx.exception.stage, "timeout_probe")
+        self.assertIsNotNone(ctx.exception.argv)
+        self.assertEqual(ctx.exception.repo_path, str(repo.resolve()))
+
+    def test_stderr_budget_terminates_without_deadlock(self):
+        # Flood stderr while holding stdout open briefly — concurrent readers
+        # must not deadlock; stderr budget must terminate.
+        fake = self._write_fake_git(
+            "dd if=/dev/zero bs=1024 count=256 >&2\n"
+            "sleep 5\n"
+        )
+        repo = self.init_repo()
+        client = GitRepository(
+            GitRepoConfig(
+                path=repo,
+                git_executable=str(fake),
+                timeout_s=10.0,
+                max_stderr_bytes=4096,
+            )
+        )
+        with self.assertRaises(GitError) as ctx:
+            client._run(["status"], stage="stderr_probe")
+        self.assertEqual(ctx.exception.stage, "stderr_budget")
+        self.assertTrue(ctx.exception.terminated_for_budget)
+
+    def test_literal_path_with_whitespace(self):
+        repo = self.init_repo()
+        self.write(repo, "docs/my file.txt", "hello\n")
+        sha = self.commit_all(repo, "space name")
+        client = self.open_repo(repo)
+        self.assertEqual(client.read_blob(sha, "docs/my file.txt"), b"hello\n")
+        self.assertTrue(client.path_exists_at(sha, "docs/my file.txt"))
+
+    def test_binary_rename_numstat(self):
+        repo = self.init_repo()
+        self.write(repo, "old.bin", b"same content for rename detection\n\x00\xff")
+        target = self.commit_all(repo, "target")
+        self.git(repo, "checkout", "-b", "feature")
+        self.git(repo, "mv", "old.bin", "new.bin")
+        self.write(repo, "new.bin", b"same content for rename detection\n\x00\xfe")
+        source = self.commit_all(repo, "rename binary")
+        client = self.open_repo(repo)
+        result = client.diff_merge_base_to_source(source_sha=source, target_sha=target)
+        renames = [c for c in result.changes if c.status == "R"]
+        self.assertEqual(len(renames), 1)
+        self.assertEqual(renames[0].old_path, "old.bin")
+        self.assertEqual(renames[0].path, "new.bin")
+        self.assertTrue(renames[0].binary)
+
+    def test_replace_refs_ignored(self):
+        repo = self.init_repo()
+        self.write(repo, "a.txt", "v1\n")
+        target = self.commit_all(repo, "t")
+        self.git(repo, "checkout", "-b", "feature")
+        self.write(repo, "a.txt", "v2\n")
+        source = self.commit_all(repo, "s")
+        # Create a replacement that would rewrite source content if honored.
+        self.write(repo, "a.txt", "REPLACED\n")
+        decoy = self.commit_all(repo, "decoy replace target")
+        self.git(repo, "replace", source, decoy)
+        # Move HEAD away from decoy so identity uses explicit SHAs.
+        self.git(repo, "checkout", "--detach", source)
+        client = self.open_repo(repo)
+        # resolve_commit must return the real source id, not the replacement.
+        self.assertEqual(client.resolve_commit(source), source)
+        blob = client.read_blob(source, "a.txt")
+        self.assertEqual(blob, b"v2\n")
+        self.assertNotIn(b"REPLACED", blob)
+
+    def test_ignore_submodules_config_cannot_drop_coverage(self):
+        repo = self.init_repo()
+        self.write(repo, "tracked.txt", "t\n")
+        target = self.commit_all(repo, "t")
+        self.git(repo, "checkout", "-b", "feature")
+        self.write(repo, "tracked.txt", "u\n")
+        source = self.commit_all(repo, "s")
+        # Local config that would otherwise alter submodule diff coverage.
+        self.git(repo, "config", "diff.ignoreSubmodules", "all")
+        client = self.open_repo(repo)
+        result = client.diff_merge_base_to_source(source_sha=source, target_sha=target)
+        self.assertIn("tracked.txt", [c.path for c in result.changes])
+
+    def test_multiple_merge_bases_fail_closed(self):
+        repo = self.init_repo()
+        self.write(repo, "root.txt", "r\n")
+        root = self.commit_all(repo, "root")
+        # Build a criss-cross history with two merge bases.
+        self.git(repo, "checkout", "-b", "left")
+        self.write(repo, "left.txt", "l\n")
+        left = self.commit_all(repo, "left")
+        self.git(repo, "checkout", "-b", "right", root)
+        self.write(repo, "right.txt", "r\n")
+        right = self.commit_all(repo, "right")
+        self.git(repo, "checkout", "-b", "left2", left)
+        self.git(repo, "merge", "--no-ff", "-m", "left merges right", right)
+        left2 = self.git(repo, "rev-parse", "HEAD").stdout.strip()
+        self.git(repo, "checkout", "-b", "right2", right)
+        self.git(repo, "merge", "--no-ff", "-m", "right merges left", left)
+        right2 = self.git(repo, "rev-parse", "HEAD").stdout.strip()
+        # Confirm git sees multiple merge bases between left2 and right2.
+        mb = self.git(repo, "merge-base", "--all", left2, right2)
+        bases = [line for line in mb.stdout.splitlines() if line.strip()]
+        if len(bases) < 2:
+            self.skipTest("criss-cross fixture did not yield multiple merge bases")
+        client = self.open_repo(repo)
+        with self.assertRaises(GitError) as ctx:
+            client.merge_base(left2, right2)
+        self.assertEqual(ctx.exception.stage, "merge_base")
+        self.assertIn("multiple merge bases", str(ctx.exception))
+
+    def test_trusted_dict_preserves_stderr_and_argv(self):
+        repo = self.init_repo()
+        self.write(repo, "a.txt", "1\n")
+        target = self.commit_all(repo, "t")
+        missing = "c" * 40
+        client = self.open_repo(repo)
+        with self.assertRaises(GitError) as ctx:
+            client.resolve_commit(missing, what="source")
+        trusted = ctx.exception.trusted_dict()
+        self.assertEqual(trusted["stage"], "resolve_commit")
+        self.assertIsInstance(trusted["argv"], list)
+        self.assertEqual(trusted["repo_path"], str(repo.resolve()))
+        public = ctx.exception.public_dict()
+        self.assertNotIn("argv", public)
+        self.assertNotIn("repo_path", public)
+        self.assertNotIn("stderr", public)
+
+    def test_numstat_parser_rename_grammar_unit(self):
+        from oar.clients.git import _parse_binary_paths_numstat_z
+
+        data = b"-\t-\t\x00old.bin\x00new.bin\x00"
+        paths = _parse_binary_paths_numstat_z(data)
+        self.assertEqual(paths, {"old.bin", "new.bin"})
+        with self.assertRaises(GitError):
+            _parse_binary_paths_numstat_z(b"-\t-\t\x00only-one\x00")
+
+    def test_nonzero_git_failure_not_truncated_success(self):
+        fake = self._write_fake_git("echo boom >&2\nexit 2\n")
+        repo = self.init_repo()
+        client = GitRepository(
+            GitRepoConfig(path=repo, git_executable=str(fake), timeout_s=5.0)
+        )
+        with self.assertRaises(GitError) as ctx:
+            client._run(["diff"], stage="unified_diff", max_stdout_bytes=100)
+        self.assertEqual(ctx.exception.stage, "unified_diff")
+        self.assertFalse(ctx.exception.terminated_for_budget)
+        self.assertIsNotNone(ctx.exception.stderr)
 
 
 if __name__ == "__main__":

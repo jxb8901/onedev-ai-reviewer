@@ -207,34 +207,34 @@ def _format_git_diff_summary(result: DiffResult) -> str:
 
 
 def _run_git_diff(args: argparse.Namespace) -> int:
-    config = GitRepoConfig(
-        path=args.repo,
-        git_executable=args.git,
-        timeout_s=args.timeout,
-        max_diff_bytes=args.max_diff_bytes,
-    )
     try:
+        config = GitRepoConfig(
+            path=args.repo,
+            git_executable=args.git,
+            timeout_s=args.timeout,
+            max_diff_bytes=args.max_diff_bytes,
+        )
         repo = GitRepository(config)
         result = repo.diff_merge_base_to_source(
             source_sha=args.source,
             target_sha=args.target,
         )
-    except (GitError, ValueError) as exc:
+        sys.stdout.write(_format_git_diff_summary(result))
+        if args.output is not None:
+            args.output.write_text(
+                json.dumps(diff_result_to_summary(result), indent=2, sort_keys=True)
+                + "\n",
+                encoding="utf-8",
+            )
+            sys.stdout.write(f"wrote_sanitized_summary={args.output}\n")
+        if args.show_diff:
+            sys.stdout.write(result.unified_diff)
+            if result.unified_diff and not result.unified_diff.endswith("\n"):
+                sys.stdout.write("\n")
+    except (GitError, ValueError, OSError) as exc:
         stage = getattr(exc, "stage", "git_diff")
         sys.stderr.write(f"git-diff failed stage={stage}: {exc}\n")
         return 1
-    sys.stdout.write(_format_git_diff_summary(result))
-    if args.output is not None:
-        args.output.write_text(
-            json.dumps(diff_result_to_summary(result), indent=2, sort_keys=True)
-            + "\n",
-            encoding="utf-8",
-        )
-        sys.stdout.write(f"wrote_sanitized_summary={args.output}\n")
-    if args.show_diff:
-        sys.stdout.write(result.unified_diff)
-        if result.unified_diff and not result.unified_diff.endswith("\n"):
-            sys.stdout.write("\n")
     # Truncated diffs are incomplete coverage — non-zero for automation.
     return 1 if result.truncated else 0
 
