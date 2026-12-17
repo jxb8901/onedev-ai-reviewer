@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "default_model": "qwen",
+  "models": {
+    "qwen": {
+      "enabled": true,
+      "model_id": null,
+      "endpoint": "https://gateway.example.invalid/v1",
+      "api_key_env": "OAR_QWEN_API_KEY",
+      "context_limit_tokens": null,
+      "timeout_seconds": 60
+    },
+    "deepseek": {
+      "enabled": false,
+      "model_id": null,
+      "endpoint": "https://gateway.example.invalid/v1",
+      "api_key_env": "OAR_DEEPSEEK_API_KEY",
+      "context_limit_tokens": null,
+      "timeout_seconds": 60
+    }
+  }
+}
