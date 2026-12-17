@@ -6,10 +6,18 @@ on:
 permissions:
   contents: read
 jobs:
-  bootstrap:
+  test:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # Python 3.10+ is provisional pending deployment checks (AGENTS.md).
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
       - name: Check baseline documents
         run: |
           test -s README.md
@@ -17,10 +25,10 @@ jobs:
           test -s docs/architecture.md
           test -s docs/adr/README.md
           test -s docs/roadmap.md
-      - name: Run synthetic unit tests when package is introduced
+      # Offline, synthetic tests only; no runtime dependencies to install.
+      - name: Run unit tests
+        run: PYTHONPATH=src python3 -m unittest discover -s tests -v
+      - name: CLI smoke tests
         run: |
-          if test -d tests; then
-            PYTHONPATH=src python3 -m unittest discover -s tests -v
-          else
-            echo "Bootstrap only: OAR-01 must add tests and make this gate unconditional."
-          fi
+          PYTHONPATH=src python3 -m oar --help
+          PYTHONPATH=src python3 -m oar --version
