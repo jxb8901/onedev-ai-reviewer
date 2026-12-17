@@ -259,8 +259,13 @@ def _run_onedev_probe(args: argparse.Namespace) -> int:
     if args.output is not None:
         write_report(report, args.output)
         sys.stdout.write(f"wrote_sanitized_report={args.output}\n")
-    # COMPLETED = core + linked coverage ok; PARTIAL/FAILED are non-zero.
-    return 0 if report.get("status") == "COMPLETED" else 1
+    # Architecture execution statuses (OAR-06): COMPLETED=0, INCOMPLETE=1,
+    # FAILED=2, STALE=3. Unknown status fails closed as FAILED.
+    status = report.get("status")
+    try:
+        return exit_code_for(str(status) if status is not None else "FAILED")
+    except ValueError:
+        return exit_code_for("FAILED")
 
 
 def _format_git_diff_summary(result: DiffResult) -> str:

@@ -27,8 +27,10 @@ treated as success. A completed run with no findings is still
 | `FAILED` | 2 |
 | `STALE` | 3 |
 
-Existing subcommands (`onedev-probe`, `git-diff`, `doctor`) keep their
-own exit conventions until the review orchestrator adopts this mapping.
+`oar diagnostics-demo` and `oar onedev-probe` use this mapping today.
+`git-diff` and `doctor` keep narrower conventions until the review
+orchestrator adopts the shared table (truncated → non-zero; doctor
+unverified → 2).
 
 ## Correlated fields
 
