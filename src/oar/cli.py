@@ -1,18 +1,26 @@
 """Command-line entry point for OAR.
 
 Subcommands are added only by the issues that implement them: OAR-02
-adds ``onedev-probe`` and OAR-03 adds ``doctor`` for the LLM gateway
-probe; review orchestration is not yet available.
+adds ``onedev-probe``, OAR-03 adds ``doctor`` for the LLM gateway probe,
+and OAR-04 adds ``git-diff``; review orchestration is not yet available.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from collections.abc import Sequence
 from pathlib import Path
 
 from oar import __version__
+from oar.clients.git import (
+    DiffResult,
+    GitError,
+    GitRepoConfig,
+    GitRepository,
+    diff_result_to_summary,
+)
 from oar.clients.onedev_probe import (
     ENV_BASE_URL,
     ProbeTargets,
@@ -96,6 +104,67 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Write sanitized JSON report to this path",
     )
+
+    git_diff = subparsers.add_parser(
+        "git-diff",
+        help=(
+            "Compute merge-base-to-source diff for explicit SHAs in a local "
+            "repository (OAR-04). Never checks out reviewed commits."
+        ),
+        description=(
+            "Compute a merge-base-to-source unified diff from explicit "
+            "source/target commit object ids in a local Git repository. "
+            "Never checks out reviewed commits or runs repository hooks."
+        ),
+    )
+    git_diff.add_argument(
+        "--repo",
+        type=Path,
+        required=True,
+        help="Path to an existing local Git repository (worktree or bare)",
+    )
+    git_diff.add_argument(
+        "--source",
+        required=True,
+        help="Source / PR head commit object id",
+    )
+    git_diff.add_argument(
+        "--target",
+        required=True,
+        help="Target branch tip commit object id",
+    )
+    git_diff.add_argument(
+        "--git",
+        default="git",
+        help="Trusted git executable (default: git on PATH)",
+    )
+    git_diff.add_argument(
+        "--timeout",
+        type=float,
+        default=60.0,
+        help="Git subprocess timeout in seconds (default: 60)",
+    )
+    git_diff.add_argument(
+        "--max-diff-bytes",
+        type=int,
+        default=8 * 1024 * 1024,
+        help="Unified diff byte budget before truncation (default: 8MiB)",
+    )
+    git_diff.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="Write sanitized JSON summary to this path",
+    )
+    git_diff.add_argument(
+        "--show-diff",
+        action="store_true",
+        help=(
+            "Also print the unified diff body (synthetic fixtures only; "
+            "do not paste enterprise diffs into public logs)"
+        ),
+    )
+
     doctor = subparsers.add_parser(
         "doctor",
         help="probe the LLM gateway adapter (mock by default)",
@@ -142,6 +211,61 @@ def _run_onedev_probe(args: argparse.Namespace) -> int:
     return 0 if report.get("status") == "COMPLETED" else 1
 
 
+def _format_git_diff_summary(result: DiffResult) -> str:
+    summary = diff_result_to_summary(result)
+    lines = [
+        "oar git-diff",
+        f"change_count={summary['change_count']}",
+        f"empty={summary['empty']}",
+        f"truncated={summary['truncated']}",
+        f"byte_length={summary['byte_length']}",
+        f"binary_change_count={summary['binary_change_count']}",
+        f"statuses={','.join(summary['statuses']) or '-'}",
+        (
+            "identity "
+            f"source_len={summary['identity']['source_sha_len']} "
+            f"target_len={summary['identity']['target_sha_len']} "
+            f"merge_base_len={summary['identity']['merge_base_sha_len']}"
+        ),
+    ]
+    for path in summary["paths"]:
+        lines.append(f"path={path}")
+    return "\n".join(lines) + "\n"
+
+
+def _run_git_diff(args: argparse.Namespace) -> int:
+    try:
+        config = GitRepoConfig(
+            path=args.repo,
+            git_executable=args.git,
+            timeout_s=args.timeout,
+            max_diff_bytes=args.max_diff_bytes,
+        )
+        repo = GitRepository(config)
+        result = repo.diff_merge_base_to_source(
+            source_sha=args.source,
+            target_sha=args.target,
+        )
+        sys.stdout.write(_format_git_diff_summary(result))
+        if args.output is not None:
+            args.output.write_text(
+                json.dumps(diff_result_to_summary(result), indent=2, sort_keys=True)
+                + "\n",
+                encoding="utf-8",
+            )
+            sys.stdout.write(f"wrote_sanitized_summary={args.output}\n")
+        if args.show_diff:
+            sys.stdout.write(result.unified_diff)
+            if result.unified_diff and not result.unified_diff.endswith("\n"):
+                sys.stdout.write("\n")
+    except (GitError, ValueError, OSError) as exc:
+        stage = getattr(exc, "stage", "git_diff")
+        sys.stderr.write(f"git-diff failed stage={stage}: {exc}\n")
+        return 1
+    # Truncated diffs are incomplete coverage — non-zero for automation.
+    return 1 if result.truncated else 0
+
+
 def _run_doctor(args: argparse.Namespace) -> int:
     if args.llm == "live":
         # No verified endpoint/protocol exists yet (config is a later
@@ -169,6 +293,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
     if args.command == "onedev-probe":
         return _run_onedev_probe(args)
+    if args.command == "git-diff":
+        return _run_git_diff(args)
     if args.command == "doctor":
         return _run_doctor(args)
     parser.error(f"unknown command: {args.command}")
