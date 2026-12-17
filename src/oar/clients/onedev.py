@@ -209,6 +209,18 @@ def is_version_string(value: Any) -> bool:
     return isinstance(value, str) and bool(_VERSION_RE.fullmatch(value.strip()))
 
 
+def is_target_onedev_version(value: Any) -> bool:
+    """True when *value* is a parseable 16.5.x version (goal family 16.5.8).
+
+    Compared locally from the response payload; never rely on which version
+    endpoint path succeeded.
+    """
+    if not is_version_string(value):
+        return False
+    parts = str(value).strip().split(".")
+    return len(parts) >= 2 and parts[0] == "16" and parts[1] == "5"
+
+
 def require_int_id(value: Any, *, stage: str, path: str, field: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         if isinstance(value, str) and value.isdigit():
@@ -488,7 +500,11 @@ class OneDevClient:
         )
 
     def probe_version_endpoints(self) -> dict[str, Any]:
-        """Try 16.5.8 and 17.x version paths; record allowlisted outcomes."""
+        """Try 16.5.8 and 17.x version paths; record allowlisted outcomes.
+
+        ``matches_target`` compares the actual returned version string to the
+        16.5.x goal family locally. Raw version values are never included.
+        """
         results: dict[str, Any] = {}
         for label, path in (
             ("16.5.x", VERSION_PATH_16_5),
@@ -497,12 +513,14 @@ class OneDevClient:
             try:
                 value = self.request("GET", path, stage="onedev_version_probe")
                 ok = is_version_string(value)
+                matches_target = is_target_onedev_version(value)
                 results[label] = {
                     "path": path,
                     "ok": ok,
                     "http_status": 200,
                     "value_type": type(value).__name__,
                     "version_shape_ok": ok,
+                    "matches_target": matches_target,
                 }
                 if not ok:
                     results[label]["error"] = "OneDevError"
@@ -511,6 +529,7 @@ class OneDevClient:
                 results[label] = {
                     "path": path,
                     "ok": False,
+                    "matches_target": False,
                     **exc.public_dict(),
                 }
         return results

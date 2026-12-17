@@ -370,6 +370,34 @@ class ProbeRunnerTest(unittest.TestCase):
         self.assertTrue(report["server_version_obtained"])
         self.assertFalse(report["version_target_match"])
 
+    def test_legacy_endpoint_with_17_version_not_target_match(self) -> None:
+        # 17.x server still serving /version/server must not match 16.5.8.
+        router = Router()
+        _install_success_routes(router)
+        router.add("GET", "/version/server", json_response("17.1.0"))
+        router.add("GET", "/server/version", json_response("17.1.0"))
+        client = OneDevClient(
+            OneDevClientConfig(
+                base_url="https://onedev.example.test",
+                credentials=OneDevCredentials("bot", "tok"),
+            ),
+            opener=router.open,
+        )
+        report = run_probe(
+            ProbeTargets(
+                base_url="https://onedev.example.test",
+                project_path="acme/demo",
+                pr_number=3,
+            ),
+            OneDevCredentials("bot", "tok"),
+            client=client,
+        )
+        self.assertEqual(report["status"], "PARTIAL")
+        self.assertTrue(report["server_version_obtained"])
+        self.assertFalse(report["version_target_match"])
+        blob = json.dumps(report)
+        self.assertNotIn("17.1.0", blob)
+
 
 class ProbeCliTest(unittest.TestCase):
     def test_help_lists_onedev_probe(self) -> None:
