@@ -286,7 +286,6 @@ print(f"receipt={report2.publish_receipt_id}")
             root = Path(tmp)
             dist = root / "dist"
             env = dict(os.environ)
-            env["SOURCE_COMMIT"] = "synthetic-acceptance"
             build = subprocess.run(
                 [
                     sys.executable,

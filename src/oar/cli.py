@@ -5,10 +5,12 @@ adds ``onedev-probe``, OAR-03 adds ``doctor`` for the LLM gateway probe,
 OAR-04 adds ``git-diff``, OAR-05 adds trusted configuration/model-alias
 selection to ``doctor``, OAR-06 adds ``diagnostics-demo``, OAR-07 adds
 ``review`` (minimal dry-run-by-default engine; mock LLM until the gateway
-protocol is verified; ``--publish`` fails closed until OAR-09), OAR-08
-adds ``validate-result``, OAR-10 adds ``knowledge-load``, and OAR-11
-expands ``doctor`` with prerequisites, config and optional OneDev checks
-plus offline packaging.
+protocol is verified; ``--publish`` fails closed in the CLI until a
+publisher/SHA provider is wired — OAR-09 ``CommentPublisher`` exists as
+a library), OAR-08 adds ``validate-result``, OAR-09 adds the publisher
+library, OAR-10 adds ``knowledge-load``, and OAR-11 expands ``doctor``
+with prerequisites, config and optional OneDev checks plus offline
+packaging.
 """
 
 from __future__ import annotations
@@ -434,8 +436,9 @@ def build_parser() -> argparse.ArgumentParser:
             "the LLM into one advisory review. Dry-run is the default "
             "and nothing is published. The LLM is the synthetic mock "
             "until the gateway protocol is verified. --publish is "
-            "explicit-only and fails closed until the OAR-09 publisher "
-            "is configured; it never writes in this build."
+            "explicit-only and fails closed in the CLI until a publisher "
+            "and SHA provider are wired (OAR-09 CommentPublisher exists "
+            "as a library; see docs/publisher.md)."
         ),
     )
     review.add_argument("--project", required=True, help="project path")
@@ -486,7 +489,10 @@ def build_parser() -> argparse.ArgumentParser:
     review.add_argument(
         "--publish",
         action="store_true",
-        help="explicitly request publication (fails closed: no publisher yet)",
+        help=(
+            "explicitly request publication (fails closed in CLI: "
+            "publisher/SHA provider not wired yet)"
+        ),
     )
     review.add_argument(
         "--knowledge-root",

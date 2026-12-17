@@ -16,6 +16,29 @@ BUILDER = REPO_ROOT / "packaging" / "build_offline_tarball.py"
 
 
 class OfflineTarballTests(unittest.TestCase):
+    def test_refuse_mismatched_source_commit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env = dict(os.environ)
+            env["SOURCE_COMMIT"] = "0" * 40
+            completed = subprocess.run(
+                [
+                    sys.executable,
+                    str(BUILDER),
+                    "--version",
+                    "0.1.0-test",
+                    "--dist-dir",
+                    str(Path(tmp) / "dist"),
+                ],
+                capture_output=True,
+                text=True,
+                cwd=str(REPO_ROOT),
+                env=env,
+                timeout=60,
+                check=False,
+            )
+            self.assertNotEqual(completed.returncode, 0)
+            self.assertIn("does not match HEAD", completed.stderr)
+
     def test_build_excludes_untracked_secret_and_symlinks(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             dist = Path(tmp) / "dist"
@@ -32,7 +55,15 @@ class OfflineTarballTests(unittest.TestCase):
                 created.append(link)
 
                 env = dict(os.environ)
-                env["SOURCE_COMMIT"] = "synthetic-commit"
+                # Verified builds require SOURCE_COMMIT to match HEAD when set.
+                head = subprocess.run(
+                    ["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD"],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                    timeout=30,
+                ).stdout.strip()
+                env["SOURCE_COMMIT"] = head
                 completed = subprocess.run(
                     [
                         sys.executable,
@@ -82,7 +113,7 @@ class OfflineTarballTests(unittest.TestCase):
                     encoding="utf-8"
                 )
                 self.assertIn("runtime_version=", meta)
-                self.assertIn("source_commit=synthetic-commit", meta)
+                self.assertIn(f"source_commit={head}", meta)
             finally:
                 for path in created:
                     try:

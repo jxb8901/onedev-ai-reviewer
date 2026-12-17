@@ -98,6 +98,71 @@ def _git_tracked_files() -> list[str]:
     return files
 
 
+def _assert_verified_tracked_commit() -> str:
+    """Require HEAD and a clean index/worktree for tracked files.
+
+    Untracked files are ignored here (they are already excluded by
+    ``git ls-files``); modified or staged tracked files would make the
+    archive differ from the stamped commit, so refuse the build.
+    """
+    try:
+        head = subprocess.run(
+            ["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD"],
+            capture_output=True,
+            check=True,
+            text=True,
+            timeout=30,
+        ).stdout.strip()
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise SystemExit(f"git rev-parse HEAD failed: {exc}") from exc
+    if not head:
+        raise SystemExit("git rev-parse HEAD returned empty")
+
+    env_commit = os.environ.get("SOURCE_COMMIT", "").strip()
+    if env_commit and env_commit != head:
+        raise SystemExit(
+            f"SOURCE_COMMIT={env_commit} does not match HEAD={head}; "
+            "refusing unverified packaging stamp"
+        )
+
+    if os.environ.get("OAR_PACKAGE_ALLOW_DIRTY", "").strip() == "1":
+        return head
+
+    try:
+        # -uno: do not list untracked (packaging tests plant untracked
+        # secrets to prove exclusion; those must not block the build).
+        porcelain = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(REPO_ROOT),
+                "status",
+                "--porcelain",
+                "-uno",
+                "-z",
+            ],
+            capture_output=True,
+            check=True,
+            timeout=60,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise SystemExit(f"git status failed: {exc}") from exc
+    dirty = [p for p in porcelain.stdout.decode("utf-8").split("\0") if p]
+    # Only fail when a dirty tracked path is allowlisted for the archive.
+    offending: list[str] = []
+    for entry in dirty:
+        # porcelain -z entries look like " M path" or "M  path" (XY + space).
+        path = entry[3:] if len(entry) > 3 else entry
+        if _is_allowlisted(path) and not _reject_name(path):
+            offending.append(entry)
+    if offending:
+        raise SystemExit(
+            "refusing package build: tracked allowlisted files differ "
+            "from HEAD (commit first):\n  " + "\n  ".join(offending[:20])
+        )
+    return head
+
+
 def _is_allowlisted(rel: str) -> bool:
     for prefix in INCLUDE_PREFIXES:
         if prefix.endswith("/"):
@@ -232,29 +297,12 @@ def _tar_filter(tarinfo: tarfile.TarInfo) -> tarfile.TarInfo | None:
     return tarinfo
 
 
-def _resolve_source_commit() -> str:
-    env = os.environ.get("SOURCE_COMMIT", "").strip()
-    if env:
-        return env
-    try:
-        completed = subprocess.run(
-            ["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD"],
-            capture_output=True,
-            check=True,
-            text=True,
-            timeout=30,
-        )
-        return completed.stdout.strip() or "unknown"
-    except (OSError, subprocess.SubprocessError):
-        return "unknown"
-
-
 def build(version: str, dist_dir: Path) -> Path:
     dist_dir.mkdir(parents=True, exist_ok=True)
     archive_stem = f"oar-{version}-linux"
     stage_root = dist_dir / archive_stem
     archive_path = dist_dir / f"{archive_stem}.tar.gz"
-    source_commit = _resolve_source_commit()
+    source_commit = _assert_verified_tracked_commit()
 
     _stage_package(stage_root, version, source_commit)
 
@@ -297,7 +345,12 @@ def main(argv: list[str] | None = None) -> int:
     print(f"wrote {sums}")
     print(f"sha256 {sums.read_text(encoding='utf-8').split()[0]}")
     print(f"runtime_version {_read_runtime_version()}")
-    print(f"source_commit {_resolve_source_commit()}")
+    meta = (args.dist_dir.resolve() / f"oar-{version}-linux" / "PACKAGE_META.txt")
+    if meta.is_file():
+        for line in meta.read_text(encoding="utf-8").splitlines():
+            if line.startswith("source_commit="):
+                print(line)
+                break
     return 0
 
 
