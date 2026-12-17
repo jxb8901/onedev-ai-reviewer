@@ -1,0 +1,128 @@
+# Architecture decision records
+Approved baseline; implementation details and feasibility remain subject to tests.
+
+## ADR-001: Stateless engine
+**Status:** Accepted
+
+**Decision:** Single process per review; persistent state external; no daemon or database.
+
+**Consequence:** Keep the implementation within the approved baseline; verify relevant failure modes and document limitations before release.
+
+## ADR-002: PR-owned review memory
+**Status:** Accepted
+
+**Decision:** PR identity owns memory across models; local JSON is authoritative for machine state, OneDev comments human-facing. Supersedes comment-only storage.
+
+**Consequence:** Keep the implementation within the approved baseline; verify relevant failure modes and document limitations before release.
+
+## ADR-003: External file-based knowledge
+**Status:** Accepted
+
+**Decision:** Local Markdown, optional internal Git only, no app RBAC in V1, samples only in package. Human-approved maintenance; structured suggestions; selection and digest manifest.
+
+**Consequence:** Keep the implementation within the approved baseline; verify relevant failure modes and document limitations before release.
+
+## ADR-004: Gateway adapter
+**Status:** Accepted
+
+**Decision:** Model-independent interface; mock first; actual protocol verified before live adapter.
+
+**Consequence:** Keep the implementation within the approved baseline; verify relevant failure modes and document limitations before release.
+
+## ADR-005: Commit-based identity
+**Status:** Accepted
+
+**Decision:** Source/target SHA and merge base, profile/model and run identity; stale check before publish.
+
+**Consequence:** Keep the implementation within the approved baseline; verify relevant failure modes and document limitations before release.
+
+## ADR-006: Structured results
+**Status:** Accepted
+
+**Decision:** Validated JSON, evidence, coverage, execution status separate from verdict; invalid output never passes.
+
+**Consequence:** Keep the implementation within the approved baseline; verify relevant failure modes and document limitations before release.
+
+## ADR-007: No model execution
+**Status:** Accepted
+
+**Decision:** No model shell, arbitrary filesystem, code execution or write tools.
+
+**Consequence:** Keep the implementation within the approved baseline; verify relevant failure modes and document limitations before release.
+
+## ADR-008: Diagnostics first
+**Status:** Accepted
+
+**Decision:** Preserve exception cause, stage and correlation; redact secrets and avoid raw prompts.
+
+**Consequence:** Keep the implementation within the approved baseline; verify relevant failure modes and document limitations before release.
+
+## ADR-009: Human merge
+**Status:** Accepted
+
+**Decision:** Advisory findings only initially; never auto-merge or modify code.
+
+**Consequence:** Keep the implementation within the approved baseline; verify relevant failure modes and document limitations before release.
+
+## ADR-010: Trusted execution
+**Status:** Accepted
+
+**Decision:** Trusted config and CI, least privilege, untrusted PR data, internal gateway only.
+
+**Consequence:** Keep the implementation within the approved baseline; verify relevant failure modes and document limitations before release.
+
+## ADR-011: Local JSON state
+**Status:** Accepted
+
+**Decision:** Atomic writes, per-PR concurrency, publication recovery and retention; no database.
+
+**Consequence:** Keep the implementation within the approved baseline; verify relevant failure modes and document limitations before release.
+
+## ADR-012: Bounded context
+**Status:** Accepted
+
+**Decision:** Model limits, output reserve, mandatory context, manifest, chunking later; incomplete if coverage insufficient.
+
+**Consequence:** Keep the implementation within the approved baseline; verify relevant failure modes and document limitations before release.
+
+## ADR-013: Read-only expansion
+**Status:** Accepted
+
+**Decision:** Bounded model requests for commit-scoped files; validate paths and budgets; no commands.
+
+**Consequence:** Keep the implementation within the approved baseline; verify relevant failure modes and document limitations before release.
+
+## ADR-014: Human-controlled verdict
+**Status:** Accepted
+
+**Decision:** Separate execution and verdict; disputed findings remain open until evidence/human decision; no formal approval initially.
+
+**Consequence:** Keep the implementation within the approved baseline; verify relevant failure modes and document limitations before release.
+
+## ADR-015: Offline installation
+**Status:** Accepted
+
+**Decision:** Complete app package with documented host prerequisites; external data preserved; no production knowledge in archive.
+
+**Consequence:** Keep the implementation within the approved baseline; verify relevant failure modes and document limitations before release.
+
+## ADR-016: Git content access
+**Status:** Accepted
+
+**Decision:** Normal clone/fetch, bare cache later, immutable commit reads; no OneDev internal storage.
+
+**Consequence:** Keep the implementation within the approved baseline; verify relevant failure modes and document limitations before release.
+
+## ADR-017: External profiles
+**Status:** Accepted
+
+**Decision:** Trusted external profiles, mandatory/configured/optional knowledge, focus and budgets.
+
+**Consequence:** Keep the implementation within the approved baseline; verify relevant failure modes and document limitations before release.
+
+## ADR-018: Model-independent engine
+**Status:** Accepted
+
+**Decision:** Aliases and explicit precedence; actual model attribution; shared PR memory; optional fallback and second opinion.
+
+**Consequence:** Keep the implementation within the approved baseline; verify relevant failure modes and document limitations before release.
