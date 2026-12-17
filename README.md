@@ -1,7 +1,7 @@
 # OneDev AI Reviewer (OAR)
 Lightweight, memory-aware and knowledge-aware AI code reviewer for self-hosted OneDev.
 
-**Status:** V0.1.0 development. CLI bootstrap, OneDev REST client/probe (`onedev-probe`), local Git merge-base diff (`git-diff`), LLM gateway interface/mock with `doctor` probe, trusted configuration/model aliases, structured diagnostics (`diagnostics-demo`), and a minimal dry-run review engine (`review`, mock LLM); not yet a working live reviewer. Live gateway protocol is unverified.
+**Status:** V0.1.0 development. CLI bootstrap, OneDev REST client/probe (`onedev-probe`), local Git merge-base diff (`git-diff`), LLM gateway interface/mock with `doctor` probe, trusted configuration/model aliases, structured diagnostics (`diagnostics-demo`), structured review result validation (`validate-result`), and a minimal dry-run review engine (`review`, mock LLM); not yet a working live reviewer. Live gateway protocol is unverified.
 
 Python CLI for native Linux, initially targeting OneDev 16.5.8 Community and configurable enterprise LLM gateways. No Docker, database or agent framework. Advisory review only; humans merge.
 
@@ -15,6 +15,7 @@ V1 goals: external knowledge, shared PR memory, bounded read-only source expansi
 - [LLM gateway adapter](docs/llm-gateway.md)
 - [Configuration & model aliases](docs/configuration.md) (sample: `config.example.json`, fictional endpoint)
 - [Structured diagnostics](docs/diagnostics.md)
+- [Review result validation](docs/review-result.md)
 - [Review engine](docs/review-engine.md) (dry-run default; mock evidence only)
 - [Development epic](https://github.com/jxb8901/onedev-ai-reviewer/issues/1)
 - [Contributor instructions](AGENTS.md)
@@ -34,6 +35,7 @@ PYTHONPATH=src python3 -m oar onedev-probe --help
 PYTHONPATH=src python3 -m oar git-diff --help
 PYTHONPATH=src python3 -m oar doctor --help
 PYTHONPATH=src python3 -m oar diagnostics-demo --help
+PYTHONPATH=src python3 -m oar validate-result --help
 PYTHONPATH=src python3 -m oar review --help
 ```
 
@@ -69,6 +71,7 @@ until the gateway protocol is verified, and `--llm live` fails closed):
 PYTHONPATH=src python3 -m oar doctor
 PYTHONPATH=src python3 -m oar doctor --config config.example.json --model qwen
 PYTHONPATH=src python3 -m oar diagnostics-demo --scenario failed
+PYTHONPATH=src python3 -m oar validate-result --fixture empty-completed
 ```
 
 Run one synthetic mock review (dry-run; nothing is published):
