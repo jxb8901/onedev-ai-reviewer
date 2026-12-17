@@ -33,7 +33,16 @@ jobs:
           test -s docs/review-result.md
           test -s docs/configuration.md
           test -s docs/knowledge.md
+          test -s docs/install.md
+          test -s docs/acceptance.md
+          test -s docs/troubleshooting.md
           test -s samples/knowledge/always.md
+          test -s samples/acceptance/synthetic.patch
+          test -s packaging/build_offline_tarball.py
+          test -s packaging/install.sh
+          test -s packaging/uninstall.sh
+          test -s VERSION
+          test -s CHANGELOG.md
       # Offline, synthetic tests only; no runtime dependencies to install.
       - name: Run unit tests
         run: |
@@ -44,6 +53,7 @@ jobs:
         run: |
           PYTHONPATH=src python3 -m oar --help
           PYTHONPATH=src python3 -m oar --version
+          PYTHONPATH=src python3 -m oar doctor --check prereq --check config --check llm
       - name: Installed console script smoke test
         run: |
           # Pre-provision build tooling (newer setup-python images may not
@@ -53,3 +63,36 @@ jobs:
           cd /tmp
           oar --help
           oar --version
+          oar doctor --check prereq --check llm
+      # Build + upload the offline package once per workflow (Python 3.10
+      # only). CI artifacts are synthetic/mock evidence for reviewers —
+      # not a formal v0.1.0-rc1 GitHub prerelease.
+      - name: Offline tarball build
+        if: matrix.python-version == '3.10'
+        run: |
+          SOURCE_COMMIT="${GITHUB_SHA}" python3 packaging/build_offline_tarball.py --version 0.1.0-ci
+          test -s dist/oar-0.1.0-ci-linux.tar.gz
+          test -s dist/oar-0.1.0-ci-linux.tar.gz.sha256
+          # Guardrail: archive must not contain VCS or test trees.
+          ! tar -tzf dist/oar-0.1.0-ci-linux.tar.gz | grep -E '/(\.git|\.github|tests)/'
+          # Checksums name the basename only; verify from dist/.
+          ( cd dist && sha256sum -c oar-0.1.0-ci-linux.tar.gz.sha256 )
+          # Commit SHA in downloadable filenames (distinct from formal RC).
+          mv dist/oar-0.1.0-ci-linux.tar.gz \
+            "dist/oar-0.1.0-ci-linux-${GITHUB_SHA}.tar.gz"
+          printf '%s  %s\n' \
+            "$(awk '{print $1}' dist/oar-0.1.0-ci-linux.tar.gz.sha256)" \
+            "oar-0.1.0-ci-linux-${GITHUB_SHA}.tar.gz" \
+            > "dist/oar-0.1.0-ci-linux-${GITHUB_SHA}.tar.gz.sha256"
+          rm -f dist/oar-0.1.0-ci-linux.tar.gz.sha256
+          ( cd dist && sha256sum -c "oar-0.1.0-ci-linux-${GITHUB_SHA}.tar.gz.sha256" )
+      - name: Upload offline package CI artifact
+        if: matrix.python-version == '3.10'
+        uses: actions/upload-artifact@v4
+        with:
+          name: oar-offline-linux-${{ github.sha }}
+          path: |
+            dist/oar-0.1.0-ci-linux-${{ github.sha }}.tar.gz
+            dist/oar-0.1.0-ci-linux-${{ github.sha }}.tar.gz.sha256
+          retention-days: 3
+          if-no-files-found: error

@@ -76,6 +76,8 @@ An explicitly selected (CLI or env) alias that is unknown or disabled
 is a **hard error — no silent fallback** to another model. A configured
 default that is unknown or disabled fails the same way. `OAR_MODEL`
 set but empty (or blank) is also a hard error, distinct from unset. `oar doctor`
-prints the config source, selected alias and selection source; invalid
-config or selection exits 2. `--llm live` still fails closed as
-unverified: configuring an endpoint does not verify the protocol.
+prints a suite report including config source, selected alias and
+selection source; invalid config or selection exits 2. `--llm live`
+still fails closed as unverified: configuring an endpoint does not
+verify the protocol. See [install.md](install.md) and
+[troubleshooting.md](troubleshooting.md).

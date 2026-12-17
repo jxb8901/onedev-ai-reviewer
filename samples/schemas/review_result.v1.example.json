@@ -1,0 +1,15 @@
+{
+  "schema_id": "oar.review_result.v1",
+  "schema_version": 1,
+  "execution_status": "COMPLETED",
+  "verdict": "NO_FINDINGS",
+  "summary": "Synthetic example: no findings on the supplied diff.",
+  "coverage": {
+    "mandatory_complete": true,
+    "truncated": false,
+    "omitted": [],
+    "detail": ""
+  },
+  "findings": [],
+  "knowledge_suggestions": []
+}

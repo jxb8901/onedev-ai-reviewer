@@ -406,8 +406,9 @@ class DoctorTest(unittest.TestCase):
         stdout, stderr = io.StringIO(), io.StringIO()
         with redirect_stdout(stdout), redirect_stderr(stderr):
             self.assertEqual(main(["doctor", "--model", "  "]), 2)
-        self.assertIn("--model must not be empty", stderr.getvalue())
-        self.assertNotIn("Traceback", stderr.getvalue())
+        combined = stdout.getvalue() + stderr.getvalue()
+        self.assertIn("--model must not be empty", combined)
+        self.assertNotIn("Traceback", combined)
 
 
 if __name__ == "__main__":
