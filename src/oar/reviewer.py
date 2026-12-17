@@ -8,9 +8,9 @@ recheck immediately before publishing.
 
 Diagnostics are OAR-06 (:mod:`oar.diagnostics`): this module uses its
 ``ExecutionStatus``, ``DiagnosticSession`` and ``exit_code_for``
-rather than duplicating them. Seams for unfinished dependencies
-(minimal defaults only): knowledge OAR-10 (#11), result schema
-OAR-08 (#9), publication OAR-09 (#10). The engine independently
+rather than duplicating them. Seams: knowledge OAR-10 (#11; ``FileKnowledgeProvider`` or empty
+default), result schema OAR-08 (#9), publication OAR-09 (#10). The
+engine independently
 enforces validated-result coverage: an injected validator returning
 incomplete coverage or invalid findings can never yield
 COMPLETED/NO_FINDINGS or publication.
@@ -58,6 +58,8 @@ from oar.llm import (
 
 __all__ = [
     "BasicStructuralValidator",
+    "CONTEXT_OUTPUT_RESERVE_TOKENS",
+    "CONTEXT_SAFETY_MARGIN_TOKENS",
     "ExecutionStatus",
     "Finding",
     "KnowledgeItem",
@@ -68,6 +70,9 @@ __all__ = [
     "ReviewReport",
     "ValidatedResult",
     "Verdict",
+    "digest_knowledge",
+    "measure_prompt_bytes",
+    "prompt_fits_context",
 ]
 
 MAX_TITLE_CHARS = 500
@@ -88,6 +93,8 @@ MAX_PROMPT_BYTES = 512 * 1024
 # Conservative output reserve when checking a configured context limit
 # without a tokenizer: assume up to one token per prompt byte.
 CONTEXT_OUTPUT_RESERVE_TOKENS = 4096
+# Extra safety margin aligned with OAR-10 knowledge budget planning.
+CONTEXT_SAFETY_MARGIN_TOKENS = 512
 
 _SHA_RE = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 _SEVERITIES = frozenset({"critical", "major", "minor", "info"})
@@ -235,7 +242,7 @@ class KnowledgeProvider(Protocol):
 
 
 class EmptyKnowledgeProvider:
-    """Default until OAR-10: no knowledge, explicitly empty."""
+    """Default when no knowledge root/selection is configured (OAR-10)."""
 
     def load(self, review: ReviewInput) -> tuple[KnowledgeItem, ...]:
         return ()
@@ -413,6 +420,8 @@ class ReviewReport:
     coverage: str = ""
     knowledge_names: tuple[str, ...] = ()
     knowledge_digest: str = ""
+    knowledge_skipped: tuple[str, ...] = ()
+    knowledge_estimates: tuple[str, ...] = ()
     diff_evidence_source: str = ""
     published: bool = False
     publish_receipt_id: str = ""
@@ -499,6 +508,73 @@ _SYSTEM_PROMPT = (
 )
 
 
+def measure_prompt_bytes(
+    review: ReviewInput,
+    knowledge: tuple[KnowledgeItem, ...] = (),
+) -> int:
+    """UTF-8 size of system prompt + serialized user JSON (no tokenizer)."""
+    payload = {
+        "identity": {
+            "project": review.project,
+            "pr_number": review.pr_number,
+            "source_sha": review.source_sha,
+            "target_sha": review.target_sha,
+            "merge_base_sha": review.merge_base_sha,
+            "changed_paths": list(review.changed_paths),
+            "diff_evidence_source": review.diff_evidence_source,
+        },
+        "requirements": review.requirements,
+        "knowledge": [
+            {"name": k.name, "mandatory": k.mandatory, "content": k.content}
+            for k in knowledge
+        ],
+        "untrusted_pr_data": {
+            "title": review.title,
+            "description": review.description,
+            "diff": review.diff,
+        },
+    }
+    prompt = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+    return len(prompt.encode("utf-8")) + len(_SYSTEM_PROMPT.encode("utf-8"))
+
+
+def prompt_fits_context(
+    prompt_bytes: int,
+    context_limit_tokens: int | None,
+    *,
+    output_reserve_tokens: int = CONTEXT_OUTPUT_RESERVE_TOKENS,
+    safety_margin_tokens: int = CONTEXT_SAFETY_MARGIN_TOKENS,
+) -> bool:
+    """True when prompt + aligned reserves fit the configured limit."""
+    if prompt_bytes > MAX_PROMPT_BYTES:
+        return False
+    if context_limit_tokens is None:
+        return True
+    if (
+        isinstance(context_limit_tokens, bool)
+        or not isinstance(context_limit_tokens, int)
+        or context_limit_tokens <= 0
+    ):
+        return False
+    return (
+        prompt_bytes + output_reserve_tokens + safety_margin_tokens
+        <= context_limit_tokens
+    )
+
+
+def digest_knowledge(knowledge: tuple[KnowledgeItem, ...]) -> str:
+    """SHA-256 of name+content+mandatory flag (OAR-10 unified digest)."""
+    h = hashlib.sha256()
+    for item in knowledge:
+        h.update(item.name.encode("utf-8"))
+        h.update(b"\0")
+        h.update(item.content.encode("utf-8"))
+        h.update(b"\0")
+        h.update(b"1" if item.mandatory else b"0")
+        h.update(b"\0")
+    return h.hexdigest()
+
+
 def _verdict(findings: tuple[Finding, ...]) -> Verdict:
     if any(f.severity in ("critical", "major") for f in findings):
         return Verdict.CHANGES_REQUIRED
@@ -519,6 +595,8 @@ class ReviewEngine:
         publisher: Publisher | None = None,
         sha_provider: ShaProvider | None = None,
         context_limit_tokens: int | None = None,
+        output_reserve_tokens: int = CONTEXT_OUTPUT_RESERVE_TOKENS,
+        safety_margin_tokens: int = CONTEXT_SAFETY_MARGIN_TOKENS,
         known_secrets: Any = (),
     ) -> None:
         if context_limit_tokens is not None and (
@@ -527,12 +605,24 @@ class ReviewEngine:
             or context_limit_tokens <= 0
         ):
             raise ValueError("context_limit_tokens must be a positive integer or None")
+        for name, value in (
+            ("output_reserve_tokens", output_reserve_tokens),
+            ("safety_margin_tokens", safety_margin_tokens),
+        ):
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, int)
+                or value < 0
+            ):
+                raise ValueError(f"{name} must be a non-negative integer")
         self._llm = llm
         self._knowledge = knowledge or EmptyKnowledgeProvider()
         self._validator = validator or BasicStructuralValidator()
         self._publisher = publisher
         self._sha_provider = sha_provider
         self._context_limit_tokens = context_limit_tokens
+        self._output_reserve_tokens = output_reserve_tokens
+        self._safety_margin_tokens = safety_margin_tokens
         # Credential values the caller knows (e.g. read via api_key_env)
         # so diagnostics can redact them; never rendered anywhere.
         self._known_secrets = tuple(
@@ -630,11 +720,25 @@ class ReviewEngine:
                     stage="publish",
                 )
             knowledge = self._load_knowledge(review)
-            session.record_stage("context", ExecutionStatus.COMPLETED,
-                                 message=f"knowledge items={len(knowledge)}")
+            knowledge, trimmed_skips = self._fit_optional_knowledge(
+                review, knowledge, limit
+            )
+            skipped, estimates = self._knowledge_skip_attribution(
+                trimmed_skips
+            )
+            session.record_stage(
+                "context",
+                ExecutionStatus.COMPLETED,
+                message=(
+                    f"knowledge items={len(knowledge)} "
+                    f"skipped={len(skipped)}"
+                ),
+            )
             attribution.update(
                 knowledge_names=tuple(k.name for k in knowledge),
-                knowledge_digest=self._digest(knowledge),
+                knowledge_digest=digest_knowledge(knowledge),
+                knowledge_skipped=skipped,
+                knowledge_estimates=estimates,
             )
             session.add_redaction_context(
                 prompts=tuple(k.content for k in knowledge)
@@ -661,9 +765,17 @@ class ReviewEngine:
             )
             session.record_stage("validate", ExecutionStatus.COMPLETED,
                                  message="coverage complete")
+            # Optional knowledge skips are recorded on the report, not in
+            # CoverageInfo.omitted (omitted implies incomplete coverage).
+            detail = "complete diff, validated complete coverage"
+            if skipped:
+                detail = (
+                    f"{detail}; optional_knowledge_omitted="
+                    f"{len(skipped)}"
+                )
             session.set_coverage(CoverageInfo(
                 mandatory_complete=True, truncated=False,
-                detail="complete diff, validated complete coverage",
+                detail=detail,
             ))
         except ReviewError as exc:
             return fail(exc)
@@ -1082,6 +1194,26 @@ class ReviewEngine:
         except ReviewError:
             raise
         except Exception as exc:
+            # OAR-10 KnowledgeError: map incomplete budget/mandatory
+            # failures without importing oar.knowledge (cycle avoidance).
+            # Preserve cause so OAR-06 can read public_dict/trusted_dict
+            # (path/root/stage) without logging file bodies.
+            if type(exc).__name__ == "KnowledgeError" and hasattr(
+                exc, "incomplete"
+            ):
+                status = (
+                    ExecutionStatus.INCOMPLETE
+                    if getattr(exc, "incomplete", False)
+                    else ExecutionStatus.FAILED
+                )
+                stage = getattr(exc, "stage", "knowledge") or "knowledge"
+                path = getattr(exc, "path", "") or ""
+                message = str(exc)
+                if path and path not in message:
+                    message = f"{message} (path={path})"
+                raise ReviewError(
+                    message, stage=stage, status=status
+                ) from exc
             # Includes encoding failures (surrogates) during processing.
             raise self._normalize(exc, stage="knowledge") from exc
         if total > MAX_KNOWLEDGE_BYTES:
@@ -1092,49 +1224,110 @@ class ReviewEngine:
             )
         return items
 
-    @staticmethod
-    def _digest(knowledge: tuple[KnowledgeItem, ...]) -> str:
-        h = hashlib.sha256()
-        for item in knowledge:
-            h.update(item.name.encode())
-            h.update(b"\0")
-            h.update(item.content.encode())
-            h.update(b"\0")
-        return h.hexdigest()
+    def _knowledge_skip_attribution(
+        self, extra_skips: tuple[str, ...]
+    ) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        """Merge provider manifest skips with engine trim skips."""
+        skipped: list[str] = list(extra_skips)
+        estimates: list[str] = []
+        manifest = getattr(self._knowledge, "last_manifest", None)
+        if manifest is not None:
+            skip_fn = getattr(manifest, "skip_summaries", None)
+            if callable(skip_fn):
+                for entry in skip_fn():
+                    if entry not in skipped:
+                        skipped.append(entry)
+            for skip in getattr(manifest, "skipped", ()) or ():
+                est = getattr(skip, "estimated_bytes", None)
+                path = getattr(skip, "path", "")
+                reason = getattr(skip, "reason", "")
+                if path and est is not None:
+                    estimates.append(f"{path}:{reason}:{est}")
+                elif path:
+                    estimates.append(f"{path}:{reason}:-")
+        return tuple(skipped), tuple(estimates)
 
-    @classmethod
+    def _fit_optional_knowledge(
+        self,
+        review: ReviewInput,
+        knowledge: tuple[KnowledgeItem, ...],
+        context_limit_tokens: int | None,
+    ) -> tuple[tuple[KnowledgeItem, ...], tuple[str, ...]]:
+        """Drop trailing optional items until the serialized prompt fits.
+
+        Defense in depth when a provider selected by raw size alone; the
+        OAR-10 file provider already measures the same framing.
+        """
+        items = list(knowledge)
+        trimmed: list[str] = []
+        while items:
+            try:
+                size = measure_prompt_bytes(review, tuple(items))
+            except (UnicodeEncodeError, ValueError, TypeError) as exc:
+                err = ReviewError(
+                    "prompt is not encodable text", stage="context"
+                )
+                err.__cause__ = exc
+                raise err from exc
+            if prompt_fits_context(
+                size,
+                context_limit_tokens,
+                output_reserve_tokens=self._output_reserve_tokens,
+                safety_margin_tokens=self._safety_margin_tokens,
+            ):
+                break
+            drop_idx = None
+            for i in range(len(items) - 1, -1, -1):
+                if not items[i].mandatory:
+                    drop_idx = i
+                    break
+            if drop_idx is None:
+                raise ReviewError(
+                    "aggregate prompt exceeds the configured context "
+                    "limit (conservative byte bound); not truncated",
+                    stage="context",
+                    status=ExecutionStatus.INCOMPLETE,
+                )
+            dropped = items.pop(drop_idx)
+            trimmed.append(f"{dropped.name}:budget")
+        return tuple(items), tuple(trimmed)
+
     def _build_prompt(
-        cls,
+        self,
         review: ReviewInput,
         knowledge: tuple[KnowledgeItem, ...],
         context_limit_tokens: int | None,
     ) -> str:
-        payload = {
-            "identity": {
-                "project": review.project,
-                "pr_number": review.pr_number,
-                "source_sha": review.source_sha,
-                "target_sha": review.target_sha,
-                "merge_base_sha": review.merge_base_sha,
-                "changed_paths": list(review.changed_paths),
-                "diff_evidence_source": review.diff_evidence_source,
-            },
-            "requirements": review.requirements,
-            "knowledge": [
-                {"name": k.name, "mandatory": k.mandatory, "content": k.content}
-                for k in knowledge
-            ],
-            "untrusted_pr_data": {
-                "title": review.title,
-                "description": review.description,
-                "diff": review.diff,
-            },
-        }
         try:
+            prompt_bytes = measure_prompt_bytes(review, knowledge)
+            # Rebuild text once for the LLM call (measure already validated
+            # encodability; rebuild keeps a single serialization path).
+            payload = {
+                "identity": {
+                    "project": review.project,
+                    "pr_number": review.pr_number,
+                    "source_sha": review.source_sha,
+                    "target_sha": review.target_sha,
+                    "merge_base_sha": review.merge_base_sha,
+                    "changed_paths": list(review.changed_paths),
+                    "diff_evidence_source": review.diff_evidence_source,
+                },
+                "requirements": review.requirements,
+                "knowledge": [
+                    {
+                        "name": k.name,
+                        "mandatory": k.mandatory,
+                        "content": k.content,
+                    }
+                    for k in knowledge
+                ],
+                "untrusted_pr_data": {
+                    "title": review.title,
+                    "description": review.description,
+                    "diff": review.diff,
+                },
+            }
             prompt = json.dumps(payload, ensure_ascii=False, sort_keys=True)
-            prompt_bytes = len(prompt.encode("utf-8")) + len(
-                _SYSTEM_PROMPT.encode("utf-8")
-            )
         except (UnicodeEncodeError, ValueError, TypeError) as exc:
             err = ReviewError("prompt is not encodable text", stage="context")
             err.__cause__ = exc
@@ -1155,9 +1348,13 @@ class ReviewEngine:
                 raise ReviewError(
                     "configured context limit is invalid", stage="config"
                 )
-            # No tokenizer: conservatively assume one token per byte
-            # plus an output reserve.
-            if prompt_bytes + CONTEXT_OUTPUT_RESERVE_TOKENS > context_limit_tokens:
+            # Same reserves as OAR-10 knowledge planning (output + safety).
+            if not prompt_fits_context(
+                prompt_bytes,
+                context_limit_tokens,
+                output_reserve_tokens=self._output_reserve_tokens,
+                safety_margin_tokens=self._safety_margin_tokens,
+            ):
                 raise ReviewError(
                     "aggregate prompt exceeds the configured context "
                     "limit (conservative byte bound); not truncated",

@@ -22,7 +22,8 @@ from unset — it does not fall back to built-in defaults.
 ## Schema
 
 See [`config.example.json`](../config.example.json) (mock/fictional).
-Top level: `version` (must be `1`), optional `default_model`, and a
+Top level: `version` (must be `1`), optional `default_model`, optional
+`knowledge` (OAR-10; see [knowledge.md](knowledge.md)), and a
 non-empty `models` object. Each model entry may set:
 
 - `enabled` (boolean, default `true`)
@@ -33,6 +34,13 @@ non-empty `models` object. Each model entry may set:
 - `api_key_env` (environment variable **name** or `null`)
 - `context_limit_tokens` (positive integer or `null`)
 - `timeout_seconds` (finite, in `(0, 600]`, default 60)
+
+Optional `knowledge` object (when present):
+
+- `root` (path string or `null`; required when path lists are non-empty)
+- `mandatory` / `optional` (arrays of root-relative `.md` paths, ≤64)
+- `max_file_bytes` / `max_total_bytes` (positive ints; file ≤ total ≤ 128 KiB)
+- `output_reserve_tokens` / `safety_margin_tokens` (non-negative ints)
 
 Unknown keys at any level are rejected, as are duplicate JSON keys and
 nonstandard JSON constants (`NaN`, `Infinity`). `version` must be the
