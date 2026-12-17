@@ -570,6 +570,27 @@ class ReviewRegressionTest(GitFixtureTestCase):
         self.assertIsNotNone(ctx.exception.argv)
         self.assertEqual(ctx.exception.repo_path, str(repo.resolve()))
 
+    def test_short_prefix_then_stall_respects_deadline(self):
+        # Regression: selector readiness must not use blocking BufferedReader
+        # reads — a short prefix then sleep would otherwise hang past timeout.
+        fake = self._write_fake_git(
+            "printf 'out-prefix'\n"
+            "printf 'err-prefix' >&2\n"
+            "sleep 30\n"
+        )
+        repo = self.init_repo()
+        client = GitRepository(
+            GitRepoConfig(path=repo, git_executable=str(fake), timeout_s=0.4)
+        )
+        started = __import__("time").monotonic()
+        with self.assertRaises(GitError) as ctx:
+            client._run(["status"], stage="stall_probe")
+        elapsed = __import__("time").monotonic() - started
+        self.assertEqual(ctx.exception.stage, "stall_probe")
+        self.assertLess(elapsed, 5.0)
+        self.assertIn(b"out-prefix", ctx.exception.partial_stdout or b"")
+        self.assertIn(b"err-prefix", ctx.exception.stderr or b"")
+
     def test_stderr_budget_terminates_without_deadlock(self):
         # Flood stderr while holding stdout open briefly — concurrent readers
         # must not deadlock; stderr budget must terminate.
@@ -694,13 +715,22 @@ class ReviewRegressionTest(GitFixtureTestCase):
         self.assertNotIn("stderr", public)
 
     def test_numstat_parser_rename_grammar_unit(self):
-        from oar.clients.git import _parse_binary_paths_numstat_z
+        from oar.clients.git import (
+            _parse_binary_paths_numstat_z,
+            _parse_name_status_z,
+        )
 
         data = b"-\t-\t\x00old.bin\x00new.bin\x00"
         paths = _parse_binary_paths_numstat_z(data)
         self.assertEqual(paths, {"old.bin", "new.bin"})
         with self.assertRaises(GitError):
             _parse_binary_paths_numstat_z(b"-\t-\t\x00only-one\x00")
+        with self.assertRaises(GitError):
+            _parse_binary_paths_numstat_z(b"1\t2\tpath")  # missing terminal NUL
+        with self.assertRaises(GitError):
+            _parse_binary_paths_numstat_z(b"nope\t2\tpath\x00")  # invalid count
+        with self.assertRaises(GitError):
+            _parse_name_status_z(b"M\x00path")  # missing terminal NUL
 
     def test_nonzero_git_failure_not_truncated_success(self):
         fake = self._write_fake_git("echo boom >&2\nexit 2\n")

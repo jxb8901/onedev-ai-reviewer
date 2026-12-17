@@ -681,12 +681,17 @@ class GitRepository:
                 max_stdout_bytes=self._config.max_diff_bytes,
             )
         except GitError as exc:
-            # Budget kill is the only path that may become truncated=True.
-            # Nonzero exits from real git failures never become "success".
+            # Truncation is incomplete coverage only when we intentionally
+            # stopped a still-running producer, or the process exited 0 after
+            # writing more than the budget. Already-exited nonzero failures
+            # never become a "successful" truncated diff.
             if (
                 exc.stage == "stdout_budget"
-                and exc.terminated_for_budget
                 and exc.partial_stdout is not None
+                and (
+                    exc.terminated_for_budget
+                    or exc.git_exit_code == 0
+                )
             ):
                 data = exc.partial_stdout
                 text = data.decode("utf-8", errors="replace")
@@ -752,13 +757,18 @@ class GitRepository:
             ) from exc
 
         try:
-            stdout_data, stderr_data, returncode, hit_stdout_budget, hit_stderr_budget = (
-                _communicate_bounded(
-                    proc,
-                    timeout_s=float(self._config.timeout_s),
-                    max_stdout_bytes=max_stdout_bytes,
-                    max_stderr_bytes=self._config.max_stderr_bytes,
-                )
+            (
+                stdout_data,
+                stderr_data,
+                returncode,
+                hit_stdout_budget,
+                hit_stderr_budget,
+                terminated_for_budget,
+            ) = _communicate_bounded(
+                proc,
+                timeout_s=float(self._config.timeout_s),
+                max_stdout_bytes=max_stdout_bytes,
+                max_stderr_bytes=self._config.max_stderr_bytes,
             )
         except _ProcessTimeout as exc:
             raise GitError(
@@ -780,7 +790,7 @@ class GitRepository:
                 repo_path=repo_path,
                 stderr=stderr_data,
                 partial_stdout=stdout_data,
-                terminated_for_budget=True,
+                terminated_for_budget=terminated_for_budget,
             )
 
         if hit_stdout_budget:
@@ -792,7 +802,7 @@ class GitRepository:
                 repo_path=repo_path,
                 stderr=stderr_data,
                 partial_stdout=stdout_data,
-                terminated_for_budget=True,
+                terminated_for_budget=terminated_for_budget,
             )
 
         result = _GitCommandResult(
@@ -855,19 +865,43 @@ def _terminate_and_reap(proc: subprocess.Popen[bytes]) -> int:
     return code if code is not None else -1
 
 
+def _budget_stop(
+    proc: subprocess.Popen[bytes],
+) -> tuple[int, bool]:
+    """Stop reading on budget overflow.
+
+    Returns ``(returncode, terminated_for_budget)``. Only True when we
+    terminate a still-running process; an already-exited child is not
+    treated as an intentional budget kill.
+    """
+    already = proc.poll()
+    if already is not None:
+        _close_pipes(proc)
+        return already, False
+    return _terminate_and_reap(proc), True
+
+
 def _communicate_bounded(
     proc: subprocess.Popen[bytes],
     *,
     timeout_s: float,
     max_stdout_bytes: int | None,
     max_stderr_bytes: int,
-) -> tuple[bytes, bytes, int, bool, bool]:
+) -> tuple[bytes, bytes, int, bool, bool, bool]:
     """Read stdout/stderr concurrently under a whole-command deadline.
 
-    On stdout/stderr budget overflow or timeout: terminate/reap immediately
-    (no indefinite drain). Returns collected prefixes plus budget flags.
+    Uses nonblocking ``os.read`` on the pipe FDs so a short prefix followed
+    by a stall cannot block inside ``BufferedReader.read``. On budget
+    overflow or timeout: terminate/reap only if still running (no indefinite
+    drain). Returns prefixes plus budget flags and whether we intentionally
+    terminated for budget.
     """
     assert proc.stdout is not None and proc.stderr is not None
+    stdout_fd = proc.stdout.fileno()
+    stderr_fd = proc.stderr.fileno()
+    os.set_blocking(stdout_fd, False)
+    os.set_blocking(stderr_fd, False)
+
     deadline = time.monotonic() + timeout_s
     stdout_chunks: list[bytes] = []
     stderr_chunks: list[bytes] = []
@@ -875,12 +909,13 @@ def _communicate_bounded(
     stderr_size = 0
     hit_stdout_budget = False
     hit_stderr_budget = False
+    terminated_for_budget = False
     stdout_open = True
     stderr_open = True
 
     selector = selectors.DefaultSelector()
-    selector.register(proc.stdout, selectors.EVENT_READ, "stdout")
-    selector.register(proc.stderr, selectors.EVENT_READ, "stderr")
+    selector.register(stdout_fd, selectors.EVENT_READ, "stdout")
+    selector.register(stderr_fd, selectors.EVENT_READ, "stderr")
 
     try:
         while stdout_open or stderr_open:
@@ -892,18 +927,17 @@ def _communicate_bounded(
                 raise _ProcessTimeout(stdout_data, stderr_data)
             events = selector.select(timeout=remaining)
             if not events:
-                # Spurious wake or timeout slice elapsed — loop checks deadline.
-                if proc.poll() is not None and not events:
-                    # Process exited; drain any remaining readable data quickly.
-                    continue
                 continue
             for key, _mask in events:
-                stream = key.fileobj
+                fd = key.fileobj
                 label = key.data
-                assert hasattr(stream, "read")
-                chunk = stream.read(_READ_CHUNK)
+                assert isinstance(fd, int)
+                try:
+                    chunk = os.read(fd, _READ_CHUNK)
+                except BlockingIOError:
+                    continue
                 if chunk == b"":
-                    selector.unregister(stream)
+                    selector.unregister(fd)
                     if label == "stdout":
                         stdout_open = False
                     else:
@@ -919,13 +953,14 @@ def _communicate_bounded(
                             stdout_chunks.append(chunk[:remain])
                             stdout_size += remain
                         hit_stdout_budget = True
-                        _terminate_and_reap(proc)
+                        code, terminated_for_budget = _budget_stop(proc)
                         return (
                             b"".join(stdout_chunks),
                             b"".join(stderr_chunks),
-                            proc.poll() if proc.poll() is not None else -1,
+                            code,
                             True,
                             hit_stderr_budget,
+                            terminated_for_budget,
                         )
                     stdout_chunks.append(chunk)
                     stdout_size += len(chunk)
@@ -936,13 +971,14 @@ def _communicate_bounded(
                             stderr_chunks.append(chunk[:remain])
                             stderr_size += remain
                         hit_stderr_budget = True
-                        _terminate_and_reap(proc)
+                        code, terminated_for_budget = _budget_stop(proc)
                         return (
                             b"".join(stdout_chunks),
                             b"".join(stderr_chunks),
-                            proc.poll() if proc.poll() is not None else -1,
+                            code,
                             hit_stdout_budget,
                             True,
+                            terminated_for_budget,
                         )
                     stderr_chunks.append(chunk)
                     stderr_size += len(chunk)
@@ -966,6 +1002,7 @@ def _communicate_bounded(
             b"".join(stdout_chunks),
             b"".join(stderr_chunks),
             returncode,
+            False,
             False,
             False,
         )
@@ -1026,10 +1063,23 @@ def _classify_git_failure(stage: str, returncode: int, stderr: bytes) -> str:
     return f"{detail} (stage={stage}, exit={returncode})"
 
 
+def _require_terminal_nul(data: bytes, *, stage: str) -> None:
+    if data and not data.endswith(b"\0"):
+        raise GitError(
+            f"malformed {stage} output: missing terminal NUL",
+            stage=stage,
+        )
+
+
+def _valid_numstat_count(value: str) -> bool:
+    return value == "-" or value.isdigit()
+
+
 def _parse_name_status_z(data: bytes) -> list[dict[str, Any]]:
     """Parse ``git diff --name-status -z``; fail closed on malformed records."""
     if not data:
         return []
+    _require_terminal_nul(data, stage="name_status")
     parts = data.split(b"\0")
     if parts and parts[-1] == b"":
         parts.pop()
@@ -1105,6 +1155,7 @@ def _parse_binary_paths_numstat_z(data: bytes) -> set[str]:
     """
     if not data:
         return set()
+    _require_terminal_nul(data, stage="numstat")
     parts = data.split(b"\0")
     if parts and parts[-1] == b"":
         parts.pop()
@@ -1164,6 +1215,11 @@ def _parse_binary_paths_numstat_z(data: bytes) -> set[str]:
                     stage="numstat",
                 )
             paths = [path]
+        if not _valid_numstat_count(added) or not _valid_numstat_count(deleted):
+            raise GitError(
+                "malformed numstat record: invalid added/deleted count",
+                stage="numstat",
+            )
         if added == "-" and deleted == "-":
             for p in paths:
                 if p:
