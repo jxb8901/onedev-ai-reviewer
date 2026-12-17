@@ -1,6 +1,15 @@
 {
   "version": 1,
   "default_model": "qwen",
+  "knowledge": {
+    "root": null,
+    "mandatory": [],
+    "optional": [],
+    "max_file_bytes": 65536,
+    "max_total_bytes": 131072,
+    "output_reserve_tokens": 4096,
+    "safety_margin_tokens": 512
+  },
   "models": {
     "qwen": {
       "enabled": true,

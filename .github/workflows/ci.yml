@@ -32,6 +32,8 @@ jobs:
           test -s docs/review-engine.md
           test -s docs/review-result.md
           test -s docs/configuration.md
+          test -s docs/knowledge.md
+          test -s samples/knowledge/always.md
       # Offline, synthetic tests only; no runtime dependencies to install.
       - name: Run unit tests
         run: |

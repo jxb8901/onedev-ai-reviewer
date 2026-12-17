@@ -5,8 +5,8 @@ adds ``onedev-probe``, OAR-03 adds ``doctor`` for the LLM gateway probe,
 OAR-04 adds ``git-diff``, OAR-05 adds trusted configuration/model-alias
 selection to ``doctor``, OAR-06 adds ``diagnostics-demo``, OAR-07 adds
 ``review`` (minimal dry-run-by-default engine; mock LLM until the gateway
-protocol is verified; ``--publish`` fails closed until OAR-09), and
-OAR-08 adds ``validate-result``.
+protocol is verified; ``--publish`` fails closed until OAR-09), OAR-08
+adds ``validate-result``, and OAR-10 adds ``knowledge-load``.
 """
 
 from __future__ import annotations
@@ -34,7 +34,15 @@ from oar.clients.onedev_probe import (
     run_probe,
     write_report,
 )
-from oar.config import ENV_CONFIG, ENV_MODEL, ConfigError, load_config, resolve_model
+from oar.config import (
+    ENV_CONFIG,
+    ENV_MODEL,
+    Config,
+    ConfigError,
+    KnowledgeConfig,
+    load_config,
+    resolve_model,
+)
 from oar.diagnostics import (
     SCENARIO_NAMES,
     build_scenario,
@@ -43,6 +51,14 @@ from oar.diagnostics import (
     format_log_line,
     safe_message,
     write_public_report,
+)
+from oar.knowledge import (
+    ContextBudget,
+    FileKnowledgeProvider,
+    KnowledgeError,
+    KnowledgeSpec,
+    estimate_review_overhead_bytes,
+    manifest_to_summary,
 )
 from oar.llm import MockLLMClient, doctor_probe
 from oar.result import (
@@ -294,6 +310,89 @@ def build_parser() -> argparse.ArgumentParser:
         help="Print validated JSON on stdout (valid docs only)",
     )
 
+    knowledge = subparsers.add_parser(
+        "knowledge-load",
+        help=(
+            "Load explicitly selected Markdown knowledge under a trusted "
+            "root with context budget (OAR-10). Synthetic fixtures only; "
+            "no network."
+        ),
+        description=(
+            "Read mandatory/optional Markdown under a knowledge root, "
+            "apply output/safety reserves, reject oversized mandatory "
+            "context (never truncate), and omit optional files when the "
+            "remaining budget is insufficient. Prints a digest manifest "
+            "(selected/skipped + estimates). Paths are root-relative; "
+            "traversal and symlinks fail closed."
+        ),
+    )
+    knowledge.add_argument(
+        "--root",
+        type=Path,
+        default=None,
+        help="trusted knowledge root directory (overrides config)",
+    )
+    knowledge.add_argument(
+        "--mandatory",
+        action="append",
+        default=[],
+        help="root-relative mandatory .md path (repeatable)",
+    )
+    knowledge.add_argument(
+        "--optional",
+        action="append",
+        default=[],
+        help="root-relative optional .md path (repeatable)",
+    )
+    knowledge.add_argument(
+        "--config",
+        default=None,
+        help="trusted JSON config path (knowledge section + model limit)",
+    )
+    knowledge.add_argument(
+        "--model",
+        default=None,
+        help="model alias whose context_limit_tokens feeds the budget",
+    )
+    knowledge.add_argument(
+        "--context-limit-tokens",
+        type=int,
+        default=None,
+        help="override context limit for budget planning",
+    )
+    knowledge.add_argument(
+        "--already-used-bytes",
+        type=int,
+        default=0,
+        help=(
+            "bytes already consumed by non-knowledge context "
+            "(e.g. oversized diff simulation; default 0)"
+        ),
+    )
+    knowledge.add_argument(
+        "--output-reserve-tokens",
+        type=int,
+        default=None,
+        help="override output reserve (default from config or 4096)",
+    )
+    knowledge.add_argument(
+        "--safety-margin-tokens",
+        type=int,
+        default=None,
+        help="override safety margin (default from config or 512)",
+    )
+    knowledge.add_argument(
+        "--json",
+        action="store_true",
+        help="Print manifest JSON on stdout (in addition to summary)",
+    )
+    knowledge.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="Write manifest JSON to this path",
+    )
+
     review = subparsers.add_parser(
         "review",
         help="run one advisory review (dry-run, mock LLM; OAR-07)",
@@ -356,7 +455,92 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="explicitly request publication (fails closed: no publisher yet)",
     )
+    review.add_argument(
+        "--knowledge-root",
+        type=Path,
+        default=None,
+        help="trusted knowledge root (overrides config; OAR-10)",
+    )
+    review.add_argument(
+        "--knowledge-mandatory",
+        action="append",
+        default=[],
+        dest="knowledge_mandatory",
+        help="root-relative mandatory .md path (repeatable; OAR-10)",
+    )
+    review.add_argument(
+        "--knowledge-optional",
+        action="append",
+        default=[],
+        dest="knowledge_optional",
+        help="root-relative optional .md path (repeatable; OAR-10)",
+    )
     return parser
+
+
+def _merge_knowledge_config(
+    config: Config,
+    *,
+    root: Path | None,
+    mandatory: list[str],
+    optional: list[str],
+    output_reserve_tokens: int | None = None,
+    safety_margin_tokens: int | None = None,
+) -> KnowledgeConfig:
+    """CLI overrides layered on trusted config knowledge section."""
+    base = config.knowledge
+    chosen_root = str(root) if root is not None else base.root
+    chosen_mandatory = tuple(mandatory) if mandatory else base.mandatory
+    chosen_optional = tuple(optional) if optional else base.optional
+    if chosen_root is None and (chosen_mandatory or chosen_optional):
+        raise ConfigError(
+            "knowledge root is required when mandatory or optional "
+            "paths are set"
+        )
+    return KnowledgeConfig(
+        root=chosen_root,
+        mandatory=chosen_mandatory,
+        optional=chosen_optional,
+        max_file_bytes=base.max_file_bytes,
+        max_total_bytes=base.max_total_bytes,
+        output_reserve_tokens=(
+            base.output_reserve_tokens
+            if output_reserve_tokens is None
+            else output_reserve_tokens
+        ),
+        safety_margin_tokens=(
+            base.safety_margin_tokens
+            if safety_margin_tokens is None
+            else safety_margin_tokens
+        ),
+    )
+
+
+def _build_knowledge_provider(
+    knowledge: KnowledgeConfig,
+    *,
+    context_limit_tokens: int | None,
+    already_used_bytes: int = 0,
+) -> FileKnowledgeProvider | None:
+    if knowledge.root is None:
+        return None
+    if not knowledge.mandatory and not knowledge.optional:
+        # Root alone with empty selection: explicit empty load.
+        pass
+    spec = KnowledgeSpec(
+        root=Path(knowledge.root),
+        mandatory=knowledge.mandatory,
+        optional=knowledge.optional,
+        max_file_bytes=knowledge.max_file_bytes,
+        max_total_bytes=knowledge.max_total_bytes,
+    )
+    budget = ContextBudget(
+        context_limit_tokens=context_limit_tokens,
+        output_reserve_tokens=knowledge.output_reserve_tokens,
+        safety_margin_tokens=knowledge.safety_margin_tokens,
+        already_used_bytes=already_used_bytes,
+    )
+    return FileKnowledgeProvider(spec=spec, budget=budget)
 
 
 def _run_onedev_probe(args: argparse.Namespace) -> int:
@@ -503,6 +687,69 @@ def _read_bounded(path: Path, limit: int) -> str:
     return data.decode("utf-8")
 
 
+def _run_knowledge_load(args: argparse.Namespace) -> int:
+    try:
+        config = load_config(args.config)
+        selected = resolve_model(config, explicit=args.model)
+        knowledge_cfg = _merge_knowledge_config(
+            config,
+            root=args.root,
+            mandatory=args.mandatory,
+            optional=args.optional,
+            output_reserve_tokens=args.output_reserve_tokens,
+            safety_margin_tokens=args.safety_margin_tokens,
+        )
+        if knowledge_cfg.root is None:
+            raise ConfigError(
+                "knowledge root is required "
+                "(--root or config knowledge.root)"
+            )
+        limit = (
+            args.context_limit_tokens
+            if args.context_limit_tokens is not None
+            else selected.model.context_limit_tokens
+        )
+        if args.already_used_bytes < 0:
+            raise ConfigError("--already-used-bytes must be non-negative")
+        provider = _build_knowledge_provider(
+            knowledge_cfg,
+            context_limit_tokens=limit,
+            already_used_bytes=args.already_used_bytes,
+        )
+        assert provider is not None
+        _items, manifest = provider.load_with_manifest()
+    except (ConfigError, KnowledgeError, ValueError, OSError) as exc:
+        stage = getattr(exc, "stage", "knowledge")
+        incomplete = bool(getattr(exc, "incomplete", False))
+        sys.stderr.write(
+            f"knowledge-load failed stage={stage}: {exc}\n"
+        )
+        # Incomplete coverage (missing/oversized mandatory, budget) → 1;
+        # usage/config/path errors → 2.
+        return 1 if incomplete else 2
+
+    sys.stdout.write(manifest_to_summary(manifest))
+    payload = manifest.to_public_dict()
+    if args.json:
+        sys.stdout.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+    if args.output is not None:
+        try:
+            args.output.write_text(
+                json.dumps(payload, indent=2, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+        except OSError as exc:
+            path_s = safe_message(str(args.output), limit=200)
+            reason = safe_message(exc, limit=160)
+            sys.stderr.write(
+                "knowledge-load failed to write output "
+                f"path={path_s} error={type(exc).__name__}: {reason}\n"
+            )
+            return 2
+        sys.stdout.write(f"wrote_manifest={args.output}\n")
+    return 0
+
+
 def _run_review(args: argparse.Namespace) -> int:
     try:
         config = load_config(args.config)
@@ -533,7 +780,19 @@ def _run_review(args: argparse.Namespace) -> int:
                 "caller-supplied synthetic CLI evidence (unverified)"
             ),
         )
-    except (ConfigError, ValueError, OSError, UnicodeDecodeError) as exc:
+        knowledge_cfg = _merge_knowledge_config(
+            config,
+            root=args.knowledge_root,
+            mandatory=args.knowledge_mandatory,
+            optional=args.knowledge_optional,
+        )
+        already_used = estimate_review_overhead_bytes(review)
+        provider = _build_knowledge_provider(
+            knowledge_cfg,
+            context_limit_tokens=selected.model.context_limit_tokens,
+            already_used_bytes=already_used,
+        )
+    except (ConfigError, KnowledgeError, ValueError, OSError, UnicodeDecodeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     # Known credential value (if configured and present) is passed
@@ -546,6 +805,7 @@ def _run_review(args: argparse.Namespace) -> int:
             known_secrets = (value,)
     engine = ReviewEngine(
         MockLLMClient(content=mock_content),
+        knowledge=provider,
         context_limit_tokens=selected.model.context_limit_tokens,
         known_secrets=known_secrets,
     )
@@ -563,6 +823,15 @@ def _run_review(args: argparse.Namespace) -> int:
         "diff_evidence: caller-supplied synthetic CLI evidence "
         "(unverified; not OAR-04 git-diff)\n"
     )
+    if provider is not None and provider.last_manifest is not None:
+        manifest = provider.last_manifest
+        sys.stderr.write(
+            f"knowledge_selected={len(manifest.selected)} "
+            f"knowledge_skipped={len(manifest.skipped)} "
+            f"knowledge_digest={manifest.content_digest}\n"
+        )
+    else:
+        sys.stderr.write("knowledge: none configured\n")
     sys.stderr.write(report.render_diagnostics())
     sys.stdout.write(report.render_result())
     return exit_code_for(report.status)
@@ -635,6 +904,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _run_diagnostics_demo(args)
     if args.command == "validate-result":
         return _run_validate_result(args)
+    if args.command == "knowledge-load":
+        return _run_knowledge_load(args)
     if args.command == "review":
         return _run_review(args)
     parser.error(f"unknown command: {args.command}")

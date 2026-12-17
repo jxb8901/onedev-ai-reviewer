@@ -71,7 +71,7 @@ _SECRET_KEYS = frozenset(
         "token",
     }
 )
-_TOP_KEYS = frozenset({"version", "default_model", "models"})
+_TOP_KEYS = frozenset({"version", "default_model", "models", "knowledge"})
 _MODEL_KEYS = frozenset(
     {
         "enabled",
@@ -82,6 +82,22 @@ _MODEL_KEYS = frozenset(
         "timeout_seconds",
     }
 )
+_KNOWLEDGE_KEYS = frozenset(
+    {
+        "root",
+        "mandatory",
+        "optional",
+        "max_file_bytes",
+        "max_total_bytes",
+        "output_reserve_tokens",
+        "safety_margin_tokens",
+    }
+)
+# Defaults aligned with oar.knowledge / oar.reviewer bounds.
+_DEFAULT_MAX_FILE_BYTES = 64 * 1024
+_DEFAULT_MAX_TOTAL_BYTES = 128 * 1024
+_DEFAULT_OUTPUT_RESERVE_TOKENS = 4096
+_DEFAULT_SAFETY_MARGIN_TOKENS = 512
 
 
 class ConfigError(ValueError):
@@ -129,9 +145,39 @@ class ModelConfig:
 
 
 @dataclass(frozen=True)
+class KnowledgeConfig:
+    """Trusted external knowledge selection (OAR-10). Paths are data only."""
+
+    root: str | None = None
+    mandatory: tuple[str, ...] = ()
+    optional: tuple[str, ...] = ()
+    max_file_bytes: int = _DEFAULT_MAX_FILE_BYTES
+    max_total_bytes: int = _DEFAULT_MAX_TOTAL_BYTES
+    output_reserve_tokens: int = _DEFAULT_OUTPUT_RESERVE_TOKENS
+    safety_margin_tokens: int = _DEFAULT_SAFETY_MARGIN_TOKENS
+
+    def redacted_summary(self) -> dict[str, object]:
+        return {
+            "root": self.root,
+            "mandatory": list(self.mandatory),
+            "optional": list(self.optional),
+            "max_file_bytes": self.max_file_bytes,
+            "max_total_bytes": self.max_total_bytes,
+            "output_reserve_tokens": self.output_reserve_tokens,
+            "safety_margin_tokens": self.safety_margin_tokens,
+        }
+
+    @property
+    def configured(self) -> bool:
+        """True when a root is set (selection may still be empty)."""
+        return self.root is not None
+
+
+@dataclass(frozen=True)
 class Config:
     models: Mapping[str, ModelConfig]
     default_model: str | None = None
+    knowledge: KnowledgeConfig = KnowledgeConfig()
     source: str = "built-in defaults"
 
     def __post_init__(self) -> None:
@@ -141,6 +187,7 @@ class Config:
         return {
             "source": self.source,
             "default_model": self.default_model,
+            "knowledge": self.knowledge.redacted_summary(),
             "models": {
                 alias: model.redacted_summary()
                 for alias, model in sorted(self.models.items())
@@ -286,6 +333,94 @@ def _parse_model(alias: str, raw: object) -> ModelConfig:
     )
 
 
+def _parse_path_list(raw: object, where: str) -> tuple[str, ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, list) or not all(isinstance(p, str) for p in raw):
+        raise ConfigError(f"{where}: must be an array of strings")
+    if len(raw) > 64:
+        raise ConfigError(f"{where}: exceeds 64 entries")
+    for path in raw:
+        if not path or len(path) > 256 or any(ord(c) < 0x20 for c in path):
+            raise ConfigError(
+                f"{where}: each path must be non-empty bounded text"
+            )
+    return tuple(raw)
+
+
+def _parse_knowledge(raw: object) -> KnowledgeConfig:
+    where = "knowledge"
+    if raw is None:
+        return KnowledgeConfig()
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{where}: must be an object")
+    _check_unknown(set(raw), _KNOWLEDGE_KEYS, where)
+
+    root = raw.get("root")
+    if root is not None and (
+        not isinstance(root, str)
+        or not root.strip()
+        or len(root) > 4096
+        or any(ord(c) < 0x20 for c in root)
+    ):
+        raise ConfigError(f"{where}.root: must be a non-empty path string or null")
+
+    mandatory = _parse_path_list(raw.get("mandatory"), f"{where}.mandatory")
+    optional = _parse_path_list(raw.get("optional"), f"{where}.optional")
+
+    def bound_int(
+        key: str, default: int, *, lo: int, hi: int
+    ) -> int:
+        value = raw.get(key, default)
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, int)
+            or not lo <= value <= hi
+        ):
+            raise ConfigError(
+                f"{where}.{key}: must be an integer in {lo}..{hi}"
+            )
+        return value
+
+    max_file = bound_int(
+        "max_file_bytes", _DEFAULT_MAX_FILE_BYTES, lo=1, hi=_DEFAULT_MAX_TOTAL_BYTES
+    )
+    max_total = bound_int(
+        "max_total_bytes", _DEFAULT_MAX_TOTAL_BYTES, lo=1, hi=_DEFAULT_MAX_TOTAL_BYTES
+    )
+    if max_file > max_total:
+        raise ConfigError(
+            f"{where}.max_file_bytes: must not exceed max_total_bytes"
+        )
+    output_reserve = bound_int(
+        "output_reserve_tokens",
+        _DEFAULT_OUTPUT_RESERVE_TOKENS,
+        lo=0,
+        hi=10_000_000,
+    )
+    safety = bound_int(
+        "safety_margin_tokens",
+        _DEFAULT_SAFETY_MARGIN_TOKENS,
+        lo=0,
+        hi=10_000_000,
+    )
+
+    if root is None and (mandatory or optional):
+        raise ConfigError(
+            f"{where}.root: required when mandatory or optional paths are set"
+        )
+
+    return KnowledgeConfig(
+        root=root,
+        mandatory=mandatory,
+        optional=optional,
+        max_file_bytes=max_file,
+        max_total_bytes=max_total,
+        output_reserve_tokens=output_reserve,
+        safety_margin_tokens=safety,
+    )
+
+
 def parse_config(raw: object, *, source: str) -> Config:
     """Validate already-decoded JSON. Raises ConfigError; never echoes values
     of credential-like fields (they are rejected by name only)."""
@@ -308,7 +443,13 @@ def parse_config(raw: object, *, source: str) -> Config:
     if not isinstance(raw_models, dict) or not raw_models:
         raise ConfigError("config.models: must be a non-empty object")
     models = {alias: _parse_model(alias, entry) for alias, entry in raw_models.items()}
-    return Config(models=models, default_model=default_model, source=source)
+    knowledge = _parse_knowledge(raw.get("knowledge"))
+    return Config(
+        models=models,
+        default_model=default_model,
+        knowledge=knowledge,
+        source=source,
+    )
 
 
 def load_config(

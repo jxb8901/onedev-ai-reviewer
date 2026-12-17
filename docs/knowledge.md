@@ -1,0 +1,103 @@
+# Knowledge loader & context budget (OAR-10)
+
+Status: basic loader implemented with synthetic fixtures only. No live
+model or OneDev calls. Enterprise knowledge stays outside the public
+repository (samples under `samples/knowledge/` are fictional).
+
+## Trust boundary
+
+Only trusted operator configuration and explicit CLI flags select the
+knowledge root and file lists. PR content cannot choose paths, expand
+the root, or override budgets. The loader never executes Markdown,
+follows shell instructions, or writes knowledge.
+
+## Selection
+
+Explicit paths only (V0.1 — no AI catalog selection):
+
+- **mandatory** — must load completely or the review is `INCOMPLETE`
+- **optional** — may be omitted when the remaining budget is tight;
+  omissions are recorded with reasons (never silently dropped without
+  a manifest entry)
+
+Paths are **knowledge-root-relative** `.md` files. Absolute paths,
+`..` / `.` segments, empty segments, control characters, non-`.md`
+names, and duplicates fail closed. Symlinks (leaf or intermediate
+under the root) are rejected. File bodies are read with a hard byte
+cap; oversized content is **never truncated**.
+
+## Context budget
+
+Conservative planning without a tokenizer (same assumption as the
+review engine: up to one token per byte):
+
+```
+available ≈ context_limit_tokens
+          - output_reserve_tokens
+          - safety_margin_tokens
+          - already_used_bytes
+```
+
+Also capped by `max_total_bytes` / `max_file_bytes`. When
+`context_limit_tokens` is unset, only the byte caps apply. Defaults:
+output reserve `4096`, safety margin `512`, max file `64 KiB`, max
+total `128 KiB` (aligned with the review engine knowledge bound).
+
+If mandatory knowledge cannot fit the remaining budget, the load
+fails as incomplete. Optional files that do not fit are skipped with
+`reason=budget` (or `oversized_file` / `missing` / `symlink` / …).
+
+## Digest manifest
+
+Each load produces a manifest of selected paths (byte length +
+per-file SHA-256), skipped paths with reasons, overall content
+digest (name+content+mandatory flag), and budget estimates. The
+digest is not recoverable history.
+
+## Config
+
+Optional `knowledge` object in trusted JSON (see
+[`config.example.json`](../config.example.json)):
+
+| Field | Meaning |
+|---|---|
+| `root` | Absolute or operator path to the knowledge directory (`null` = unset) |
+| `mandatory` / `optional` | Arrays of root-relative `.md` paths |
+| `max_file_bytes` / `max_total_bytes` | Hard read/selection caps |
+| `output_reserve_tokens` / `safety_margin_tokens` | Budget reserves |
+
+`root` is required when any path list is non-empty.
+
+## CLI
+
+```sh
+PYTHONPATH=src python3 -m oar knowledge-load \
+  --root samples/knowledge \
+  --mandatory always.md \
+  --optional style.md
+
+# Simulate an oversized diff consuming the budget (optional omitted):
+PYTHONPATH=src python3 -m oar knowledge-load \
+  --root samples/knowledge \
+  --mandatory always.md \
+  --optional style.md \
+  --context-limit-tokens 9000 \
+  --already-used-bytes 4000
+```
+
+Exit `0` on successful load (including optional omissions), `1` when
+mandatory coverage is incomplete, `2` for usage/config/path errors.
+
+`oar review` accepts `--knowledge-root`, `--knowledge-mandatory`, and
+`--knowledge-optional` (layered on config) and records
+selected/skipped counts on stderr.
+
+## Limitations
+
+- No profile-based or AI-assisted selection (later roadmap).
+- No knowledge suggestions publication (structured suggestions are
+  OAR-08 schema / later publisher work).
+- Context limit and token estimates are unverified against real
+  gateway tokenizers.
+- Real acceptance requires an internal knowledge root; public CI uses
+  synthetic samples only.

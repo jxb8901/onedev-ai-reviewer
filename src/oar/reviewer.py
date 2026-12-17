@@ -8,9 +8,9 @@ recheck immediately before publishing.
 
 Diagnostics are OAR-06 (:mod:`oar.diagnostics`): this module uses its
 ``ExecutionStatus``, ``DiagnosticSession`` and ``exit_code_for``
-rather than duplicating them. Seams for unfinished dependencies
-(minimal defaults only): knowledge OAR-10 (#11), result schema
-OAR-08 (#9), publication OAR-09 (#10). The engine independently
+rather than duplicating them. Seams: knowledge OAR-10 (#11; ``FileKnowledgeProvider`` or empty
+default), result schema OAR-08 (#9), publication OAR-09 (#10). The
+engine independently
 enforces validated-result coverage: an injected validator returning
 incomplete coverage or invalid findings can never yield
 COMPLETED/NO_FINDINGS or publication.
@@ -235,7 +235,7 @@ class KnowledgeProvider(Protocol):
 
 
 class EmptyKnowledgeProvider:
-    """Default until OAR-10: no knowledge, explicitly empty."""
+    """Default when no knowledge root/selection is configured (OAR-10)."""
 
     def load(self, review: ReviewInput) -> tuple[KnowledgeItem, ...]:
         return ()
@@ -1082,6 +1082,20 @@ class ReviewEngine:
         except ReviewError:
             raise
         except Exception as exc:
+            # OAR-10 KnowledgeError: map incomplete budget/mandatory
+            # failures without importing oar.knowledge (cycle avoidance).
+            if type(exc).__name__ == "KnowledgeError" and hasattr(
+                exc, "incomplete"
+            ):
+                status = (
+                    ExecutionStatus.INCOMPLETE
+                    if getattr(exc, "incomplete", False)
+                    else ExecutionStatus.FAILED
+                )
+                stage = getattr(exc, "stage", "knowledge") or "knowledge"
+                raise ReviewError(
+                    str(exc), stage=stage, status=status
+                ) from exc
             # Includes encoding failures (surrogates) during processing.
             raise self._normalize(exc, stage="knowledge") from exc
         if total > MAX_KNOWLEDGE_BYTES:
