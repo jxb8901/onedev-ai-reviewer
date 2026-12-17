@@ -1,8 +1,8 @@
 """Command-line entry point for OAR.
 
-Subcommands are added by the issues that implement them. OAR-03 adds
-``doctor`` for the LLM gateway probe; review commands are not yet
-available.
+Subcommands are added only by the issues that implement them: OAR-02
+adds ``onedev-probe`` and OAR-03 adds ``doctor`` for the LLM gateway
+probe; review orchestration is not yet available.
 """
 
 from __future__ import annotations
@@ -10,8 +10,17 @@ from __future__ import annotations
 import argparse
 import sys
 from collections.abc import Sequence
+from pathlib import Path
 
 from oar import __version__
+from oar.clients.onedev_probe import (
+    ENV_BASE_URL,
+    ProbeTargets,
+    credentials_from_env,
+    format_console_summary,
+    run_probe,
+    write_report,
+)
 from oar.llm import MODEL_ALIASES, MockLLMClient, doctor_probe
 
 
@@ -20,7 +29,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="oar",
         description=(
             "OneDev AI Reviewer: advisory AI code review for self-hosted "
-            "OneDev. Review commands are not yet available."
+            "OneDev. Review orchestration is not yet available."
         ),
     )
     parser.add_argument(
@@ -30,6 +39,63 @@ def build_parser() -> argparse.ArgumentParser:
         help="show the OAR version and exit",
     )
     subparsers = parser.add_subparsers(dest="command")
+
+    probe = subparsers.add_parser(
+        "onedev-probe",
+        help=(
+            "Probe OneDev REST auth, project/PR identity, SHAs, comments "
+            "and optional publish (OAR-02). Credentials from env only."
+        ),
+    )
+    probe.add_argument(
+        "--base-url",
+        default=None,
+        help=f"OneDev base URL (default: env {ENV_BASE_URL})",
+    )
+    probe.add_argument(
+        "--project-path",
+        required=True,
+        help='Project path as used in OneDev URLs (e.g. "group/name")',
+    )
+    probe.add_argument(
+        "--pr-number",
+        required=True,
+        type=int,
+        help="Pull request number (UI number, not internal id)",
+    )
+    probe.add_argument(
+        "--timeout",
+        type=float,
+        default=30.0,
+        help="HTTP timeout in seconds (default: 30)",
+    )
+    probe.add_argument(
+        "--insecure",
+        action="store_true",
+        help="Disable TLS certificate verification (not for production)",
+    )
+    probe.add_argument(
+        "--allow-http",
+        action="store_true",
+        help=(
+            "Allow http:// base URLs (lab only). HTTPS is required by "
+            "default; there is no silent TLS downgrade."
+        ),
+    )
+    probe.add_argument(
+        "--write-comment",
+        action="store_true",
+        help=(
+            "Also create and update a synthetic probe comment "
+            "(requires comment write permission)"
+        ),
+    )
+    probe.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="Write sanitized JSON report to this path",
+    )
     doctor = subparsers.add_parser(
         "doctor",
         help="probe the LLM gateway adapter (mock by default)",
@@ -56,28 +122,57 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _run_onedev_probe(args: argparse.Namespace) -> int:
+    base_url, credentials = credentials_from_env(base_url=args.base_url)
+    targets = ProbeTargets(
+        base_url=base_url,
+        project_path=args.project_path,
+        pr_number=args.pr_number,
+        write_comment=args.write_comment,
+        timeout_s=args.timeout,
+        verify_tls=not args.insecure,
+        allow_http=args.allow_http,
+    )
+    report = run_probe(targets, credentials)
+    sys.stdout.write(format_console_summary(report))
+    if args.output is not None:
+        write_report(report, args.output)
+        sys.stdout.write(f"wrote_sanitized_report={args.output}\n")
+    # COMPLETED = core + linked coverage ok; PARTIAL/FAILED are non-zero.
+    return 0 if report.get("status") == "COMPLETED" else 1
+
+
+def _run_doctor(args: argparse.Namespace) -> int:
+    if args.llm == "live":
+        # No verified endpoint/protocol exists yet (config is a later
+        # issue); report unverified instead of inventing a gateway call.
+        print("llm doctor: mode=unverified ok=false")
+        print(
+            "detail: gateway protocol, model IDs and limits are not "
+            "verified; live probe is disabled"
+        )
+        return 2
+    try:
+        report = doctor_probe(MockLLMClient(), model=args.model)
+    except ValueError:
+        print("error: --model must not be empty", file=sys.stderr)
+        return 2
+    print(report.render())
+    return 0 if report.ok else 1
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.command is None:
+        parser.print_help()
+        return 0
+    if args.command == "onedev-probe":
+        return _run_onedev_probe(args)
     if args.command == "doctor":
-        if args.llm == "live":
-            # No verified endpoint/protocol exists yet (config is a later
-            # issue); report unverified instead of inventing a gateway call.
-            print("llm doctor: mode=unverified ok=false")
-            print(
-                "detail: gateway protocol, model IDs and limits are not "
-                "verified; live probe is disabled"
-            )
-            return 2
-        try:
-            report = doctor_probe(MockLLMClient(), model=args.model)
-        except ValueError:
-            print("error: --model must not be empty", file=sys.stderr)
-            return 2
-        print(report.render())
-        return 0 if report.ok else 1
-    parser.print_help()
-    return 0
+        return _run_doctor(args)
+    parser.error(f"unknown command: {args.command}")
+    return 2
 
 
 if __name__ == "__main__":
