@@ -18,13 +18,10 @@ V1 goals: external knowledge, shared PR memory, bounded read-only source expansi
 - [Review result validation](docs/review-result.md)
 - [Knowledge loader & context budget](docs/knowledge.md) (samples: `samples/knowledge/`)
 - [Review engine](docs/review-engine.md) (dry-run default; mock evidence only)
-<<<<<<< HEAD
 - [PR summary publisher](docs/publisher.md) (advisory Markdown, dry-run default; mock transport only)
-=======
 - [Offline installation](docs/install.md)
 - [Acceptance (mock vs real)](docs/acceptance.md)
 - [Troubleshooting](docs/troubleshooting.md)
->>>>>>> 727217c (feat: offline package, expanded doctor, acceptance (OAR-11))
 - [Development epic](https://github.com/jxb8901/onedev-ai-reviewer/issues/1)
 - [Contributor instructions](AGENTS.md)
 

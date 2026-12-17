@@ -20,7 +20,7 @@ Foundation work toward v0.1.0-rc1 (issue #12 / OAR-11).
 
 ### Notes
 
-- Formal GitHub prerelease `v0.1.0-rc1` waits until development issues
-  #2–#11 (including publisher OAR-09 / #10) are merged and a maintainer
-  publishes the asset. Mock evidence alone is not a production release.
+- Formal GitHub prerelease `v0.1.0-rc1` waits until packaging lands and a
+  maintainer publishes the asset (OAR-09 publisher is on main). Mock
+  evidence alone is not a production release.
 - Live gateway protocol and OneDev REST contracts are **unverified**.
