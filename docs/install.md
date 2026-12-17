@@ -45,6 +45,11 @@ Outputs under `dist/`:
 - `oar-<version>-linux.tar.gz`
 - `oar-<version>-linux.tar.gz.sha256`
 
+CI also uploads the same pair as a downloadable Actions artifact named
+`oar-offline-linux-<commit>` (retention 3 days) after the Python 3.10
+job. Treat CI artifacts as synthetic review evidence only — not the
+formal GitHub prerelease asset.
+
 Verify:
 
 ```sh

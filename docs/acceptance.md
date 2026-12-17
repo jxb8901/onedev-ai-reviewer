@@ -63,9 +63,13 @@ Covered by `tests/test_acceptance.py` / `tests/test_packaging.py`:
 
 OAR-09 / PR #27 is merged: `tests/test_acceptance.py` includes an
 installed-archive end-to-end dry-run/publish using the real
-`CommentPublisher` + `MockTransport` (mock evidence only). Formal
-`v0.1.0-rc1` GitHub prerelease still waits on packaging merge and
-authorized maintainer publication.
+`CommentPublisher` + `MockTransport` (mock evidence only).
+
+Successful CI uploads a synthetic offline Linux tar.gz + SHA256 as a
+GitHub Actions artifact (`oar-offline-linux-<commit>`, retention 3
+days). That artifact is **not** a formal `v0.1.0-rc1` prerelease —
+formal RC still waits on packaging merge and authorized maintainer
+publication.
 
 ## Real internal acceptance (#13 only)
 
