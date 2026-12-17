@@ -25,6 +25,8 @@ jobs:
           test -s docs/architecture.md
           test -s docs/adr/README.md
           test -s docs/roadmap.md
+          test -s docs/onedev-api.md
+          test -s docs/git-access.md
       # Offline, synthetic tests only; no runtime dependencies to install.
       - name: Run unit tests
         run: |
