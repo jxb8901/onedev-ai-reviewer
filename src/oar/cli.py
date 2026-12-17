@@ -37,18 +37,14 @@ from oar.config import ENV_CONFIG, ENV_MODEL, ConfigError, load_config, resolve_
 from oar.diagnostics import (
     SCENARIO_NAMES,
     build_scenario,
+    display_identifier,
     exit_code_for,
     format_log_line,
     safe_message,
     write_public_report,
 )
 from oar.llm import MockLLMClient, doctor_probe
-from oar.reviewer import (
-    MAX_DIFF_BYTES,
-    ExecutionStatus,
-    ReviewEngine,
-    ReviewInput,
-)
+from oar.reviewer import MAX_DIFF_BYTES, ReviewEngine, ReviewInput
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -294,6 +290,20 @@ def build_parser() -> argparse.ArgumentParser:
         help="synthetic mock model JSON response file (bounded read)",
     )
     review.add_argument(
+        "--diff-complete",
+        action="store_true",
+        help=(
+            "caller asserts the diff file is the complete merge-base "
+            "diff (synthetic CLI evidence, unverified; without this the "
+            "review is INCOMPLETE and the LLM is not called)"
+        ),
+    )
+    review.add_argument(
+        "--diff-truncated",
+        action="store_true",
+        help="caller labels the diff truncated (review will be INCOMPLETE)",
+    )
+    review.add_argument(
         "--publish",
         action="store_true",
         help="explicitly request publication (fails closed: no publisher yet)",
@@ -463,22 +473,40 @@ def _run_review(args: argparse.Namespace) -> int:
             merge_base_sha=args.merge_base_sha,
             diff=diff,
             changed_paths=tuple(args.changed_path),
+            # Synthetic CLI: evidence is caller-supplied and explicitly
+            # labelled unverified -- it is not OAR-04 git-diff evidence.
+            diff_complete=args.diff_complete and not args.diff_truncated,
+            diff_truncated=args.diff_truncated,
+            diff_empty=not diff.strip(),
+            diff_byte_length=len(diff.encode("utf-8")),
+            diff_evidence_source=(
+                "caller-supplied synthetic CLI evidence (unverified)"
+            ),
         )
     except (ConfigError, ValueError, OSError, UnicodeDecodeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
-    engine = ReviewEngine(MockLLMClient(content=mock_content))
+    engine = ReviewEngine(
+        MockLLMClient(content=mock_content),
+        context_limit_tokens=selected.model.context_limit_tokens,
+    )
     report = engine.run(review, model=selected.alias, publish=args.publish)
-    print(f"config_source: {config.source}")
-    print(f"model_alias: {selected.alias} (selection: {selected.source})")
-    print("dry_run: " + ("false" if args.publish else "true"))
-    sys.stdout.write(report.render())
-    if report.summary:
-        print(f"summary: {report.summary}")
-    for finding in report.findings:
-        location = finding.path + (f":{finding.line}" if finding.line else "")
-        print(f"finding: {finding.severity} {location} {finding.message}")
-    return 0 if report.status is ExecutionStatus.COMPLETED else 1
+    # Result output on stdout; diagnostics/config on stderr (OAR-06).
+    sys.stderr.write(
+        f"config_source: {display_identifier(config.source, limit=200)}\n"
+    )
+    sys.stderr.write(
+        f"model_alias: {display_identifier(selected.alias)} "
+        f"(selection: {display_identifier(selected.source)})\n"
+    )
+    sys.stderr.write("dry_run: " + ("false" if args.publish else "true") + "\n")
+    sys.stderr.write(
+        "diff_evidence: caller-supplied synthetic CLI evidence "
+        "(unverified; not OAR-04 git-diff)\n"
+    )
+    sys.stderr.write(report.render_diagnostics())
+    sys.stdout.write(report.render_result())
+    return exit_code_for(report.status)
 
 
 def main(argv: Sequence[str] | None = None) -> int:

@@ -10,10 +10,17 @@ are synthetic.
 `ReviewEngine.run(review, model=..., publish=False)`:
 
 1. Validate immutable identity (project, PR number, full source /
-   target / merge-base commit ids) and bounds. Oversized title,
-   description, requirements, diff, changed-path count, or knowledge
-   is `INCOMPLETE` — never silently truncated, and the LLM is not
-   called. An empty diff is incomplete coverage, not "no findings".
+   target / merge-base commit ids), OAR-04 diff evidence, and bounds.
+   Truncated, unlabelled/incomplete, byte-length-mismatched or empty
+   diffs, and empty changed-path lists, are `INCOMPLETE` before any
+   LLM call; `ReviewInput.from_diff_result` carries identity,
+   truncation/empty flags, byte length and paths from OAR-04.
+   Oversized title, description, requirements, diff, changed-path
+   count/size, knowledge items/names, or the aggregate serialized
+   prompt is `INCOMPLETE` — never silently truncated. The aggregate
+   prompt is also checked against the configured model context limit
+   conservatively without a tokenizer (one token per byte plus an
+   output reserve).
 2. Load knowledge through the `KnowledgeProvider` seam (OAR-10, #11;
    default is explicitly empty). Selected names and a SHA-256 digest
    of name+content are recorded.
@@ -29,19 +36,27 @@ are synthetic.
 5. Validate model output through the `ResultValidator` seam
    (OAR-08, #9; default `BasicStructuralValidator` accepts only
    version-1 JSON with summary, `coverage: "complete"`, and bounded
-   findings with valid severity, changed path, and line).
+   findings with valid severity, changed path, and line). The engine
+   independently enforces coverage and finding validity, so an
+   injected validator returning incomplete coverage or invalid
+   findings can never yield `COMPLETED`/`NO_FINDINGS` or publish.
+   Finding path checks are unconditional: empty changed paths
+   disable nothing. Ordinary LLM/knowledge/publisher exceptions and
+   malformed publisher receipts are normalized into structured
+   reports with the original cause preserved.
 6. Derive the verdict from findings only after successful
    validation: critical/major → `CHANGES_REQUIRED`, other findings →
    `CHANGES_SUGGESTED`, none with complete coverage → `NO_FINDINGS`.
 
-Execution status (`COMPLETED`/`INCOMPLETE`/`FAILED`/`STALE`) is
-separate from verdict. Every failure — knowledge, LLM, validation,
-stale check, publication — yields verdict `UNDETERMINED`; an error
-is never reported as no findings. Stage, run ID, SHAs, model, and
-request ID are preserved on the report, with the original exception
-chained as `__cause__` for trusted local diagnostics (structured
-diagnostics proper are OAR-06, #7). Report rendering contains no PR
-content.
+Execution status and structured diagnostics are OAR-06
+(`oar.diagnostics.ExecutionStatus`/`DiagnosticSession`/
+`exit_code_for`), integrated rather than duplicated; the report
+carries the `DiagnosticReport`. Status is separate from verdict.
+Every failure yields verdict `UNDETERMINED`; an error is never
+reported as no findings. Result output (escaped summary/findings,
+legitimate paths/SHAs preserved) is separate from the OAR-06 public
+diagnostic summary; log fields are display-escaped/redacted by
+OAR-06 helpers.
 
 ## Publication
 
@@ -63,11 +78,17 @@ PYTHONPATH=src python3 -m oar review \
   --project group/name --pr-number 7 \
   --source-sha <40-hex> --target-sha <40-hex> \
   --merge-base-sha <40-hex> \
-  --diff-file synthetic.patch --changed-path app.py
+  --diff-file synthetic.patch --changed-path app.py --diff-complete
 ```
+
+The synthetic CLI's diff evidence is caller-supplied and explicitly
+labelled unverified (not OAR-04 git-diff evidence); without
+`--diff-complete` the review is `INCOMPLETE` and the LLM is not
+called. Result goes to stdout, diagnostics/config to stderr.
 
 Uses trusted config/model-alias selection (OAR-05) and the synthetic
 mock LLM (optionally `--mock-response-file` with a synthetic JSON
 response). `--publish` is explicit-only and currently fails closed
-because no publisher is configured. Exit codes: 0 completed, 1
-incomplete/failed/stale, 2 usage/config/input errors.
+because no publisher is configured. Exit codes follow OAR-06
+`exit_code_for`: 0 completed, 1 incomplete, 2 failed (and
+usage/config/input errors), 3 stale.

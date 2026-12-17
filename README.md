@@ -76,5 +76,8 @@ Run one synthetic mock review (dry-run; nothing is published):
 ```sh
 PYTHONPATH=src python3 -m oar review --project group/name --pr-number 7 \
   --source-sha <40-hex> --target-sha <40-hex> --merge-base-sha <40-hex> \
-  --diff-file synthetic.patch --changed-path app.py
+  --diff-file synthetic.patch --changed-path app.py --diff-complete
 ```
+
+(`--diff-complete` is caller-supplied synthetic evidence, explicitly
+unverified; without it the review is INCOMPLETE.)

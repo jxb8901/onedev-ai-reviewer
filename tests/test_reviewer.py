@@ -9,13 +9,17 @@ from pathlib import Path
 
 from oar.cli import main
 from oar.llm import LLMTimeoutError, MockLLMClient
+from oar.diagnostics import ExecutionStatus as DiagStatus
+from oar.diagnostics import exit_code_for
 from oar.reviewer import (
     BasicStructuralValidator,
     ExecutionStatus,
+    Finding,
     KnowledgeItem,
     PublishReceipt,
     ReviewEngine,
     ReviewInput,
+    ValidatedResult,
     Verdict,
 )
 
@@ -37,6 +41,9 @@ def make_input(**overrides: object) -> ReviewInput:
         diff=DIFF,
         changed_paths=("app.py",),
         requirements="Must not break synthetic behaviour.",
+        diff_complete=True,
+        diff_byte_length=len(DIFF.encode()),
+        diff_evidence_source="synthetic-test-evidence",
     )
     values.update(overrides)
     return ReviewInput(**values)  # type: ignore[arg-type]
@@ -189,9 +196,9 @@ class ReviewEngineTests(unittest.TestCase):
 
     def test_oversized_and_empty_inputs_incomplete_without_llm_call(self) -> None:
         for review in (
-            make_input(diff="x" * (256 * 1024 + 1)),
+            make_input(diff="x" * (256 * 1024 + 1), diff_byte_length=256 * 1024 + 1),
             make_input(description="x" * (32 * 1024 + 1)),
-            make_input(diff="  \n"),
+            make_input(diff="  \n", diff_byte_length=3),
         ):
             llm = MockLLMClient(content=result_json())
             report = ReviewEngine(llm).run(review, model="qwen")
@@ -244,6 +251,7 @@ class ReviewCliTests(unittest.TestCase):
             "--merge-base-sha", BASE,
             "--diff-file", str(diff_file),
             "--changed-path", "app.py",
+            "--diff-complete",
             *extra,
         ]
 
@@ -253,13 +261,213 @@ class ReviewCliTests(unittest.TestCase):
             diff_file.write_text(DIFF)
             self.assertEqual(main(self._args(diff_file)), 0)
             # Explicit publish, but no OAR-09 publisher configured.
-            self.assertEqual(main(self._args(diff_file, "--publish")), 1)
+            self.assertEqual(main(self._args(diff_file, "--publish")), 2)  # FAILED
 
     def test_cli_unknown_model_exit_2(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             diff_file = Path(tmp) / "diff.patch"
             diff_file.write_text(DIFF)
             self.assertEqual(main(self._args(diff_file, "--model", "nope")), 2)
+
+
+class ReviewP1RegressionTests(unittest.TestCase):
+    def test_diagnostics_integrated_not_duplicated(self) -> None:
+        self.assertIs(ExecutionStatus, DiagStatus)
+        report = ReviewEngine(MockLLMClient(content=result_json())).run(
+            make_input(), model="qwen", run_id="run-diag"
+        )
+        self.assertIsNotNone(report.diagnostics)
+        assert report.diagnostics is not None
+        self.assertEqual(report.diagnostics.run_id, "run-diag")
+        self.assertIs(report.diagnostics.status, report.status)
+        self.assertTrue(report.diagnostics.coverage.mandatory_complete)
+        self.assertEqual(report.exit_code, exit_code_for(report.status))
+        stages = [s.stage for s in report.diagnostics.stages]
+        self.assertIn("llm", stages)
+        self.assertIn("validate", stages)
+
+    def test_injected_validator_incomplete_never_completes_or_publishes(self) -> None:
+        class IncompleteValidator:
+            def validate(self, content, review):
+                return ValidatedResult(summary="ok", findings=(), coverage="incomplete")
+
+        publisher = RecordingPublisher()
+        engine = ReviewEngine(
+            MockLLMClient(content=result_json()),
+            validator=IncompleteValidator(),
+            publisher=publisher,
+            sha_provider=StaticShas(),
+        )
+        report = engine.run(make_input(), model="qwen", publish=True)
+        self.assertIs(report.status, ExecutionStatus.INCOMPLETE)
+        self.assertIs(report.verdict, Verdict.UNDETERMINED)
+        self.assertFalse(report.published)
+        self.assertEqual(publisher.calls, [])
+
+    def test_injected_validator_invalid_finding_rejected_by_engine(self) -> None:
+        class BadValidator:
+            def validate(self, content, review):
+                return ValidatedResult(
+                    summary="ok",
+                    findings=(Finding("major", "other.py", 1, "m", "e"),),
+                    coverage="complete",
+                )
+
+        report = ReviewEngine(
+            MockLLMClient(content=result_json()), validator=BadValidator()
+        ).run(make_input(), model="qwen")
+        self.assertIs(report.status, ExecutionStatus.FAILED)
+        self.assertIs(report.verdict, Verdict.UNDETERMINED)
+
+    def test_ordinary_llm_exception_normalized_with_cause(self) -> None:
+        class Boom:
+            def complete(self, request):
+                raise RuntimeError("synthetic boom secret=abc")
+
+        report = ReviewEngine(Boom()).run(make_input(), model="qwen")
+        self.assertIs(report.status, ExecutionStatus.FAILED)
+        self.assertIs(report.verdict, Verdict.UNDETERMINED)
+        self.assertIsInstance(report.error.__cause__, RuntimeError)
+        self.assertNotIn("secret=abc", report.render())
+
+    def test_knowledge_processing_and_encoding_normalized(self) -> None:
+        class Surrogate:
+            def load(self, review):
+                return (KnowledgeItem("bad.md", "bad \ud800 content"),)
+
+        class NotItems:
+            def load(self, review):
+                return [object()]
+
+        report = ReviewEngine(
+            MockLLMClient(content=result_json()), knowledge=Surrogate()
+        ).run(make_input(), model="qwen")
+        self.assertIs(report.status, ExecutionStatus.FAILED)
+        self.assertIsInstance(report.error.__cause__, UnicodeEncodeError)
+        report = ReviewEngine(
+            MockLLMClient(content=result_json()), knowledge=NotItems()
+        ).run(make_input(), model="qwen")
+        self.assertIs(report.status, ExecutionStatus.FAILED)
+        self.assertIs(report.verdict, Verdict.UNDETERMINED)
+
+    def test_malformed_publisher_receipt_normalized(self) -> None:
+        class BadReceipt:
+            def publish(self, report):
+                return {"receipt": 1}
+
+        class BadReceiptId:
+            def publish(self, report):
+                return PublishReceipt(receipt_id="bad\nid")
+
+        for publisher in (BadReceipt(), BadReceiptId()):
+            engine = ReviewEngine(
+                MockLLMClient(content=result_json()),
+                publisher=publisher,
+                sha_provider=StaticShas(),
+            )
+            report = engine.run(make_input(), model="qwen", publish=True)
+            self.assertIs(report.status, ExecutionStatus.FAILED)
+            self.assertFalse(report.published)
+            self.assertIsNotNone(report.error.__cause__)
+
+    def test_diff_evidence_gate_before_llm(self) -> None:
+        for review in (
+            make_input(diff_complete=False),
+            make_input(diff_truncated=True, diff_complete=False),
+            make_input(diff_byte_length=999),
+            make_input(changed_paths=()),
+        ):
+            llm = MockLLMClient(content=result_json())
+            report = ReviewEngine(llm).run(review, model="qwen")
+            self.assertIs(report.status, ExecutionStatus.INCOMPLETE)
+            self.assertEqual(llm.requests, [])
+
+    def test_empty_changed_paths_finding_path_check_not_disabled(self) -> None:
+        with self.assertRaises(Exception):
+            BasicStructuralValidator().validate(
+                result_json([FINDING]), make_input(changed_paths=())
+            )
+
+    def test_from_diff_result_carries_evidence(self) -> None:
+        from types import SimpleNamespace
+
+        diff_result = SimpleNamespace(
+            identity=SimpleNamespace(
+                source_sha=SRC, target_sha=TGT, merge_base_sha=BASE
+            ),
+            changes=(SimpleNamespace(path="app.py"),),
+            unified_diff=DIFF,
+            truncated=True,
+            empty=False,
+            byte_length=len(DIFF.encode()),
+        )
+        review = ReviewInput.from_diff_result(
+            diff_result, project="group/name", pr_number=7,
+            title="t", description="d",
+        )
+        self.assertTrue(review.diff_truncated)
+        self.assertFalse(review.diff_complete)
+        self.assertEqual(review.diff_evidence_source, "oar-04-git-diff")
+        llm = MockLLMClient(content=result_json())
+        report = ReviewEngine(llm).run(review, model="qwen")
+        self.assertIs(report.status, ExecutionStatus.INCOMPLETE)
+        self.assertEqual(llm.requests, [])
+
+    def test_aggregate_prompt_and_context_limit_bounds(self) -> None:
+        # Each part under its own bound, aggregate over context limit.
+        review = make_input(description="x" * 30000)
+        llm = MockLLMClient(content=result_json())
+        report = ReviewEngine(llm, context_limit_tokens=8000).run(
+            review, model="qwen"
+        )
+        self.assertIs(report.status, ExecutionStatus.INCOMPLETE)
+        self.assertEqual(llm.requests, [])
+        # Knowledge name/item bounds.
+        class ManyItems:
+            def load(self, review):
+                return tuple(
+                    KnowledgeItem(f"k{i}.md", "x") for i in range(65)
+                )
+
+        report = ReviewEngine(
+            MockLLMClient(content=result_json()), knowledge=ManyItems()
+        ).run(make_input(), model="qwen")
+        self.assertIs(report.status, ExecutionStatus.INCOMPLETE)
+
+    def test_result_and_diagnostics_separated_and_escaped(self) -> None:
+        finding = dict(FINDING, message="line1\nforged: COMPLETED")
+        report = ReviewEngine(
+            MockLLMClient(content=result_json([finding]))
+        ).run(make_input(), model="qwen")
+        result = report.render_result()
+        self.assertIn("app.py:1", result)  # legitimate path preserved
+        self.assertIn(SRC, result)  # legitimate SHA preserved
+        self.assertNotIn("\nforged:", result)
+        self.assertIn("\\x0aforged:", result)
+        diagnostics = report.render_diagnostics()
+        self.assertIn("status=COMPLETED", diagnostics)
+        self.assertNotIn("Synthetic summary", diagnostics)
+
+    def test_cli_without_diff_complete_is_incomplete_and_labelled(self) -> None:
+        import contextlib
+        import io
+
+        with tempfile.TemporaryDirectory() as tmp:
+            diff_file = Path(tmp) / "diff.patch"
+            diff_file.write_text(DIFF)
+            args = [
+                "review", "--project", "group/name", "--pr-number", "7",
+                "--source-sha", SRC, "--target-sha", TGT,
+                "--merge-base-sha", BASE, "--diff-file", str(diff_file),
+                "--changed-path", "app.py",
+            ]
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = main(args)
+            self.assertEqual(code, exit_code_for(ExecutionStatus.INCOMPLETE))
+            self.assertIn("caller-supplied synthetic CLI evidence", err.getvalue())
+            self.assertIn("INCOMPLETE", out.getvalue())
+            self.assertNotIn("caller-supplied", out.getvalue().split("diff_evidence:")[0])
 
 
 if __name__ == "__main__":
