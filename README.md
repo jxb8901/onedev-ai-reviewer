@@ -1,7 +1,7 @@
 # OneDev AI Reviewer (OAR)
 Lightweight, memory-aware and knowledge-aware AI code reviewer for self-hosted OneDev.
 
-**Status:** planning / V0.1.0 development. Not yet a working reviewer.
+**Status:** V0.1.0 development. Bootstrap CLI only (`--help` / `--version`); not yet a working reviewer.
 
 Python CLI for native Linux, initially targeting OneDev 16.5.8 Community and configurable enterprise LLM gateways. No Docker, database or agent framework. Advisory review only; humans merge.
 
@@ -14,3 +14,36 @@ V1 goals: external knowledge, shared PR memory, bounded read-only source expansi
 - [Contributor instructions](AGENTS.md)
 
 Public repository: synthetic examples only. Never commit internal code, knowledge, credentials, gateway addresses, actual API payloads or review history. Runtime does not depend on GitHub or public internet. Apache-2.0.
+
+## Development
+
+Python 3.10+ (provisional, pending deployment checks), standard library only; no runtime dependencies.
+
+Run from a checkout without installing:
+
+```sh
+PYTHONPATH=src python3 -m oar --help
+PYTHONPATH=src python3 -m oar --version
+```
+
+Or install the `oar` console script. Offline installation requires
+pre-provisioned build tooling in the environment: pip, setuptools>=61 and a
+compatible wheel build backend/tooling as required by the installed
+setuptools. With those already present and no network access:
+
+```sh
+python3 -m pip install --no-build-isolation --no-deps --no-index .
+oar --help
+oar --version
+```
+
+`--no-index` forbids contacting a package index; `--no-build-isolation`
+uses the pre-provisioned setuptools instead of downloading build
+dependencies, and `--no-deps` skips dependency resolution (there are no
+runtime dependencies).
+
+Run the offline test suite:
+
+```sh
+PYTHONPATH=src python3 -m unittest discover -s tests -v
+```

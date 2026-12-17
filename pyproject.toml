@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "onedev-ai-reviewer"
+dynamic = ["version"]
+description = "Lightweight, memory-aware and knowledge-aware AI code reviewer for self-hosted OneDev."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "Apache-2.0" }
+# No runtime dependencies: standard library only (see AGENTS.md).
+# Adding one requires justification and approval.
+dependencies = []
+
+[project.scripts]
+oar = "oar.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/jxb8901/onedev-ai-reviewer"
+
+[tool.setuptools.dynamic]
+version = { attr = "oar.__version__" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
