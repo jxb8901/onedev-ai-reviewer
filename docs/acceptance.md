@@ -62,7 +62,10 @@ Covered by `tests/test_acceptance.py` / `tests/test_packaging.py`:
 5. Hand #13 to a human for internal acceptance — not a Codex coding task.
 
 Until #10 lands, packaging may ship and tests may pass, but the formal
-`v0.1.0-rc1` asset must wait.
+`v0.1.0-rc1` asset must wait. After OAR-09 / PR #27 merges, extend
+acceptance with an installed-archive end-to-end dry-run/publish using
+the real `CommentPublisher` + `MockTransport` (not only an injected
+stub).
 
 ## Real internal acceptance (#13 only)
 

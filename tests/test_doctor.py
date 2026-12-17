@@ -60,6 +60,41 @@ class DoctorSuiteTests(unittest.TestCase):
         self.assertTrue(result.skipped)
         self.assertIn("--connect", result.detail)
 
+    def test_connect_without_credentials_fails_closed(self) -> None:
+        result = check_onedev(connect=True, environ={})
+        self.assertFalse(result.ok)
+        self.assertFalse(result.skipped)
+        self.assertIn("connect requested", result.detail)
+
+    def test_check_llm_resolves_config_and_rejects_unknown(self) -> None:
+        report = run_doctor_suite(checks=("llm",), explicit_model="nope")
+        self.assertFalse(report.ok)
+        detail = " ".join(c.detail for c in report.checks)
+        self.assertIn("nope", detail)
+        self.assertIn("no fallback", detail)
+        self.assertTrue(any(c.name == "config" and not c.ok for c in report.checks))
+
+    def test_check_llm_rejects_disabled_alias(self) -> None:
+        payload = {
+            "version": 1,
+            "default_model": "qwen",
+            "models": {
+                "qwen": {"enabled": True},
+                "deepseek": {"enabled": False},
+            },
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "cfg.json"
+            path.write_text(json.dumps(payload), encoding="utf-8")
+            report = run_doctor_suite(
+                checks=("llm",),
+                config_path=str(path),
+                explicit_model="deepseek",
+            )
+        self.assertFalse(report.ok)
+        detail = " ".join(c.detail for c in report.checks)
+        self.assertIn("disabled", detail)
+
 
 class DoctorCliSuiteTests(unittest.TestCase):
     def test_check_filter_and_connect_flag(self) -> None:
@@ -89,6 +124,32 @@ class DoctorCliSuiteTests(unittest.TestCase):
                 code = main(["doctor", "--config", str(path), "--model", "deepseek"])
             self.assertEqual(code, 0)
             self.assertIn("alias=deepseek", out.getvalue())
+
+    def test_cli_connect_missing_credentials_exit_nonzero(self) -> None:
+        import os
+
+        out = io.StringIO()
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if k
+            not in (
+                "OAR_ONEDEV_URL",
+                "OAR_ONEDEV_USER",
+                "OAR_ONEDEV_TOKEN",
+            )
+        }
+        with redirect_stdout(out), mock.patch.dict(os.environ, env, clear=True):
+            code = main(["doctor", "--connect"])
+        self.assertNotEqual(code, 0)
+        self.assertIn("connect requested", out.getvalue())
+
+    def test_cli_check_llm_unknown_alias_exit_2(self) -> None:
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = main(["doctor", "--check", "llm", "--model", "nope"])
+        self.assertEqual(code, 2)
+        self.assertIn("nope", out.getvalue())
 
 
 if __name__ == "__main__":

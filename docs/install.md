@@ -71,6 +71,14 @@ sudo ./install.sh
 data directories, writes a `oar` wrapper, and copies `config.example.json`
 into the config dir **only when** `config.json` is absent.
 
+Safety: PREFIX must be absolute, must not overlap config/data/log, and
+must not be a filesystem root. An existing PREFIX is replaced only when
+it contains the `.oar-owned` marker (written on first install). The
+wrapper is written only when absent or already marked
+`# OAR_OWNED_WRAPPER`. Default `--bin-dir` is derived from `--prefix`
+after flags are parsed. `uninstall.sh --purge` refuses dangerous roots
+and basenames that do not contain `oar`.
+
 Smoke:
 
 ```sh

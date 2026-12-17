@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Build the offline Linux release tarball (OAR-11 / issue #12).
 
-Stdlib only. Copies a curated allowlist into a staging directory, writes
-VERSION/SHA256SUMS metadata, and emits ``dist/oar-<version>-linux.tar.gz``.
-Never downloads packages or includes ``.git``, tests, CI secrets, or
-enterprise data.
+Stdlib only. Packs **git-tracked** files that match an allowlist of path
+prefixes, rejects symlinks and non-regular files, writes VERSION /
+PACKAGE_META / SHA256, and emits ``dist/oar-<version>-linux.tar.gz``.
+Never downloads packages. Untracked working-tree files (including
+accidental secrets) are never included.
 
 Usage (from repository root)::
 
@@ -19,15 +20,16 @@ import hashlib
 import os
 import shutil
 import stat
+import subprocess
 import sys
 import tarfile
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
-# Paths included relative to the repository root. Directories are copied
-# recursively with exclusions applied.
-INCLUDE_PATHS: tuple[str, ...] = (
+# Relative path prefixes / exact files that may appear in the archive.
+# Staging still flattens packaging/*.sh to the archive root.
+INCLUDE_PREFIXES: tuple[str, ...] = (
     "AGENTS.md",
     "CHANGELOG.md",
     "LICENSE",
@@ -35,46 +37,21 @@ INCLUDE_PATHS: tuple[str, ...] = (
     "VERSION",
     "config.example.json",
     "pyproject.toml",
-    "docs",
+    "docs/",
     "packaging/install.sh",
     "packaging/uninstall.sh",
-    "samples",
-    "src",
+    "samples/",
+    "src/",
 )
 
-# Directory / file name fragments never shipped in the public archive.
-EXCLUDE_DIR_NAMES: frozenset[str] = frozenset(
+EXCLUDE_NAME_FRAGMENTS: frozenset[str] = frozenset(
     {
         ".git",
         ".github",
-        ".venv",
         "__pycache__",
-        ".mypy_cache",
-        ".pytest_cache",
-        ".ruff_cache",
-        ".tox",
-        "dist",
-        "build",
-        "*.egg-info",
-        "htmlcov",
-        "node_modules",
-    }
-)
-EXCLUDE_FILE_SUFFIXES: tuple[str, ...] = (
-    ".pyc",
-    ".pyo",
-    ".so",
-    ".dylib",
-    ".egg",
-)
-EXCLUDE_FILE_NAMES: frozenset[str] = frozenset(
-    {
-        ".DS_Store",
         ".env",
         ".envrc",
-        ".gitignore",
-        ".gitattributes",
-        "Thumbs.db",
+        "tests",
     }
 )
 
@@ -92,73 +69,138 @@ def _read_version(override: str | None) -> str:
     return text
 
 
-def _should_exclude(path: Path) -> bool:
-    name = path.name
-    if name in EXCLUDE_DIR_NAMES or name in EXCLUDE_FILE_NAMES:
+def _read_runtime_version() -> str:
+    init = REPO_ROOT / "src" / "oar" / "__init__.py"
+    for line in init.read_text(encoding="utf-8").splitlines():
+        if line.startswith("__version__"):
+            # __version__ = "0.1.0.dev0"
+            raw = line.split("=", 1)[1].strip().strip("\"'")
+            if raw:
+                return raw
+    raise SystemExit("could not read __version__ from src/oar/__init__.py")
+
+
+def _git_tracked_files() -> list[str]:
+    try:
+        completed = subprocess.run(
+            ["git", "-C", str(REPO_ROOT), "ls-files", "-z"],
+            capture_output=True,
+            check=True,
+            timeout=60,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise SystemExit(
+            f"git ls-files failed (RC builds require a git checkout): {exc}"
+        ) from exc
+    files = [p for p in completed.stdout.decode("utf-8").split("\0") if p]
+    if not files:
+        raise SystemExit("git ls-files returned no tracked files")
+    return files
+
+
+def _is_allowlisted(rel: str) -> bool:
+    for prefix in INCLUDE_PREFIXES:
+        if prefix.endswith("/"):
+            if rel == prefix[:-1] or rel.startswith(prefix):
+                return True
+        elif rel == prefix:
+            return True
+    return False
+
+
+def _reject_name(rel: str) -> bool:
+    parts = Path(rel).parts
+    if any(part in EXCLUDE_NAME_FRAGMENTS for part in parts):
         return True
-    if name.endswith(".egg-info"):
-        return True
-    if any(name.endswith(suffix) for suffix in EXCLUDE_FILE_SUFFIXES):
+    name = Path(rel).name
+    if name.endswith((".pyc", ".pyo", ".so", ".dylib", ".egg")):
         return True
     return False
 
 
-def _copy_tree(src: Path, dst: Path) -> None:
-    if src.is_file():
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src, dst)
-        return
-    for root, dirnames, filenames in os.walk(src):
-        root_path = Path(root)
-        # Prune excluded directories in-place.
-        dirnames[:] = [
-            d for d in dirnames if not _should_exclude(root_path / d)
-        ]
-        rel = root_path.relative_to(src)
-        target_dir = dst if rel == Path(".") else dst / rel
-        target_dir.mkdir(parents=True, exist_ok=True)
-        for filename in filenames:
-            source_file = root_path / filename
-            if _should_exclude(source_file):
-                continue
-            shutil.copy2(source_file, target_dir / filename)
+def _assert_regular_file(path: Path, rel: str) -> None:
+    if path.is_symlink() or not path.is_file():
+        raise SystemExit(
+            f"refusing non-regular or symlink path in package: {rel}"
+        )
+    mode = path.lstat().st_mode
+    if not stat.S_ISREG(mode):
+        raise SystemExit(f"refusing non-regular file mode for {rel}")
 
 
-def _stage_package(stage_root: Path, version: str) -> None:
+def _selected_tracked_files() -> list[str]:
+    selected: list[str] = []
+    for rel in _git_tracked_files():
+        if not _is_allowlisted(rel):
+            continue
+        if _reject_name(rel):
+            continue
+        path = REPO_ROOT / rel
+        _assert_regular_file(path, rel)
+        selected.append(rel)
+    required = (
+        "src/oar/__init__.py",
+        "src/oar/cli.py",
+        "packaging/install.sh",
+        "packaging/uninstall.sh",
+        "VERSION",
+        "LICENSE",
+        "docs/install.md",
+        "docs/acceptance.md",
+    )
+    missing = [r for r in required if r not in selected]
+    if missing:
+        raise SystemExit(
+            "allowlisted tracked files missing required entries: "
+            + ", ".join(missing)
+        )
+    return sorted(selected)
+
+
+def _stage_destination(stage_root: Path, rel: str) -> Path:
+    if rel.startswith("packaging/"):
+        return stage_root / Path(rel).name
+    return stage_root / rel
+
+
+def _stage_package(stage_root: Path, version: str, source_commit: str) -> None:
     if stage_root.exists():
         shutil.rmtree(stage_root)
     stage_root.mkdir(parents=True)
 
-    for rel in INCLUDE_PATHS:
+    runtime_version = _read_runtime_version()
+    for rel in _selected_tracked_files():
         source = REPO_ROOT / rel
-        if not source.exists():
-            raise SystemExit(f"missing required package path: {rel}")
-        # Flatten packaging scripts to the archive root for operators.
-        if rel.startswith("packaging/"):
-            destination = stage_root / Path(rel).name
-        else:
-            destination = stage_root / rel
-        _copy_tree(source, destination)
+        destination = _stage_destination(stage_root, rel)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        # copyfile does not follow a symlink source into a regular write
+        # when we already rejected symlinks via lstat; still use copyfile.
+        shutil.copyfile(source, destination, follow_symlinks=False)
+        shutil.copymode(source, destination, follow_symlinks=False)
 
-    # Ensure install scripts are executable in the archive.
     for script in ("install.sh", "uninstall.sh"):
         path = stage_root / script
         mode = path.stat().st_mode
         path.chmod(mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
-    # Stamp the staged VERSION with the archive version (may differ from
-    # source VERSION when --version overrides for an RC candidate).
     (stage_root / "VERSION").write_text(version + "\n", encoding="utf-8")
-
-    # Package provenance (synthetic; no enterprise content).
-    commit = os.environ.get("SOURCE_COMMIT", "").strip() or "unknown"
     provenance = (
         f"package_version={version}\n"
-        f"source_commit={commit}\n"
-        "evidence=mock_or_source_tree\n"
+        f"runtime_version={runtime_version}\n"
+        f"source_commit={source_commit}\n"
+        "evidence=git_tracked_allowlist\n"
         "note=live OneDev/gateway contracts unverified\n"
     )
     (stage_root / "PACKAGE_META.txt").write_text(provenance, encoding="utf-8")
+
+    if version != runtime_version:
+        # RC stamp may differ from __version__; record the mismatch clearly.
+        (stage_root / "VERSION_NOTE.txt").write_text(
+            f"archive_version={version}\n"
+            f"runtime_oar.__version__={runtime_version}\n"
+            "note=archive version override; runtime reports __version__\n",
+            encoding="utf-8",
+        )
 
 
 def _sha256_file(path: Path) -> str:
@@ -173,10 +215,38 @@ def _sha256_file(path: Path) -> str:
 
 
 def _add_to_tar(tar: tarfile.TarFile, path: Path, arcname: str) -> None:
-    tar.add(path, arcname=arcname, recursive=False)
+    # Reject symlinks at archive time as a second guard.
+    if path.is_symlink():
+        raise SystemExit(f"refusing to archive symlink: {arcname}")
+    tar.add(path, arcname=arcname, recursive=False, filter=_tar_filter)
     if path.is_dir():
         for child in sorted(path.iterdir(), key=lambda p: p.name):
             _add_to_tar(tar, child, f"{arcname}/{child.name}")
+
+
+def _tar_filter(tarinfo: tarfile.TarInfo) -> tarfile.TarInfo | None:
+    if tarinfo.issym() or tarinfo.islnk():
+        raise SystemExit(f"refusing to archive link: {tarinfo.name}")
+    if not (tarinfo.isfile() or tarinfo.isdir()):
+        raise SystemExit(f"refusing non-regular tar member: {tarinfo.name}")
+    return tarinfo
+
+
+def _resolve_source_commit() -> str:
+    env = os.environ.get("SOURCE_COMMIT", "").strip()
+    if env:
+        return env
+    try:
+        completed = subprocess.run(
+            ["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD"],
+            capture_output=True,
+            check=True,
+            text=True,
+            timeout=30,
+        )
+        return completed.stdout.strip() or "unknown"
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
 
 
 def build(version: str, dist_dir: Path) -> Path:
@@ -184,8 +254,9 @@ def build(version: str, dist_dir: Path) -> Path:
     archive_stem = f"oar-{version}-linux"
     stage_root = dist_dir / archive_stem
     archive_path = dist_dir / f"{archive_stem}.tar.gz"
+    source_commit = _resolve_source_commit()
 
-    _stage_package(stage_root, version)
+    _stage_package(stage_root, version, source_commit)
 
     if archive_path.exists():
         archive_path.unlink()
@@ -197,14 +268,12 @@ def build(version: str, dist_dir: Path) -> Path:
     sums_path.write_text(
         f"{checksum}  {archive_path.name}\n", encoding="utf-8"
     )
-
-    # Keep the staged tree for local inspection; CI may delete dist/.
     return archive_path
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Build the OAR offline Linux tar.gz (no network)."
+        description="Build the OAR offline Linux tar.gz (git-tracked only)."
     )
     parser.add_argument(
         "--version",
@@ -219,7 +288,6 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
     version = _read_version(args.version)
-    # Refuse path separators in version so the archive stays under dist/.
     if "/" in version or "\\" in version or version in (".", ".."):
         print("error: invalid version token", file=sys.stderr)
         return 2
@@ -228,6 +296,8 @@ def main(argv: list[str] | None = None) -> int:
     print(f"wrote {archive}")
     print(f"wrote {sums}")
     print(f"sha256 {sums.read_text(encoding='utf-8').split()[0]}")
+    print(f"runtime_version {_read_runtime_version()}")
+    print(f"source_commit {_resolve_source_commit()}")
     return 0
 
 

@@ -5,6 +5,10 @@ gateway probes remain fail-closed and unverified. Optional OneDev
 connectivity uses the existing OAR-02 client only when credentials are
 explicitly present and ``--connect`` is requested; it never invents API
 contracts beyond the provisional probe surfaces.
+
+``--connect`` with missing credentials fails closed (does not skip).
+Selecting the ``llm`` check always resolves trusted config / model alias
+so disabled or unknown aliases cannot be bypassed.
 """
 
 from __future__ import annotations
@@ -14,6 +18,7 @@ import shutil
 import subprocess
 import sys
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Mapping, Sequence
 
 from oar import __version__
@@ -49,6 +54,7 @@ class CheckResult:
 @dataclass
 class DoctorSuiteReport:
     version: str
+    package_version: str = ""
     checks: list[CheckResult] = field(default_factory=list)
 
     @property
@@ -59,14 +65,35 @@ class DoctorSuiteReport:
     def render(self) -> str:
         lines = [
             f"oar doctor suite: version={self.version}",
-            f"overall: {'ok' if self.ok else 'fail'}",
         ]
+        if self.package_version and self.package_version != self.version:
+            lines.append(f"package_version: {self.package_version}")
+        lines.append(f"overall: {'ok' if self.ok else 'fail'}")
         lines.extend(c.render() for c in self.checks)
         lines.append(
             "note: mock/offline evidence unless a live check is explicitly "
             "requested and labelled; gateway protocol remains unverified"
         )
         return "\n".join(lines)
+
+
+def _package_version_nearby() -> str:
+    """Read VERSION beside an installed tree when present."""
+    # Installed layout: <prefix>/src/oar/doctor.py → <prefix>/VERSION
+    here = Path(__file__).resolve()
+    candidates = (
+        here.parents[2] / "VERSION",  # <prefix>/VERSION
+        here.parents[3] / "VERSION",  # repo root when running from checkout
+    )
+    for path in candidates:
+        try:
+            if path.is_file() and not path.is_symlink():
+                text = path.read_text(encoding="utf-8").strip()
+                if text and not any(ch.isspace() for ch in text):
+                    return text
+        except OSError:
+            continue
+    return ""
 
 
 def check_prerequisites(*, git_executable: str = "git") -> CheckResult:
@@ -105,7 +132,6 @@ def check_prerequisites(*, git_executable: str = "git") -> CheckResult:
             False,
             f"git --version exited {completed.returncode}",
         )
-    # Do not echo full version strings into public logs beyond major label.
     return CheckResult(
         "prereq",
         True,
@@ -121,9 +147,7 @@ def check_config(
 ) -> tuple[CheckResult, Config | None, str]:
     """Validate trusted config and resolve the selected model alias."""
     try:
-        # load_config reads OAR_CONFIG from the process environment; tests
-        # pass environ by temporarily adjusting os.environ in the CLI layer.
-        _ = environ  # reserved for future pure injection
+        _ = environ  # reserved; CLI patches os.environ for tests
         config = load_config(config_path)
         selected = resolve_model(config, explicit=explicit_model)
     except ConfigError as exc:
@@ -165,7 +189,11 @@ def check_onedev(
     environ: Mapping[str, str] | None = None,
     timeout_s: float = 15.0,
 ) -> CheckResult:
-    """Optional OneDev connectivity using provisional OAR-02 surfaces."""
+    """OneDev connectivity using provisional OAR-02 surfaces.
+
+    Without ``connect``, missing credentials skip; with ``connect``,
+    missing credentials fail closed (exit path must not look successful).
+    """
     env = environ if environ is not None else os.environ
     url = (env.get(ENV_BASE_URL) or "").strip()
     user = (env.get(ENV_USER) or "").strip()
@@ -180,10 +208,17 @@ def check_onedev(
         if not value
     ]
     if missing:
+        detail = "credentials not configured: " + ", ".join(missing)
+        if connect:
+            return CheckResult(
+                "onedev",
+                False,
+                f"connect requested but {detail}",
+            )
         return CheckResult(
             "onedev",
             True,
-            "skipped (credentials not configured: " + ", ".join(missing) + ")",
+            f"skipped ({detail})",
             skipped=True,
         )
     if not connect:
@@ -194,9 +229,6 @@ def check_onedev(
             "server-version probe (provisional; contracts unverified)",
             skipped=True,
         )
-    # Live attempt: only the version endpoint already used by OAR-02.
-    # Failures are reported honestly; success does not claim a verified
-    # production contract (see docs/onedev-api.md).
     try:
         client = OneDevClient(
             OneDevClientConfig(
@@ -207,7 +239,6 @@ def check_onedev(
                 allow_http=False,
             )
         )
-        # Prefer a bounded metadata call already exercised by the probe.
         version_info = client.get_server_version()
     except OneDevError as exc:
         public = exc.public_dict()
@@ -225,7 +256,6 @@ def check_onedev(
             False,
             f"connect failed: {type(exc).__name__}",
         )
-    # Do not print raw version strings (may be enterprise-identifying).
     _ = version_info
     return CheckResult(
         "onedev",
@@ -250,24 +280,35 @@ def run_doctor_suite(
     if unknown:
         raise ValueError(f"unknown doctor checks: {', '.join(unknown)}")
 
-    report = DoctorSuiteReport(version=__version__)
+    report = DoctorSuiteReport(
+        version=__version__,
+        package_version=_package_version_nearby(),
+    )
     model_alias = "qwen"
 
     if "prereq" in wanted:
         report.checks.append(check_prerequisites(git_executable=git_executable))
 
-    if "config" in wanted:
+    # Config resolution is mandatory whenever config or llm is selected so
+    # --check llm cannot bypass disabled/unknown aliases or defaults.
+    # Config/model resolution is mandatory whenever config or llm is selected
+    # so `--check llm` cannot bypass disabled/unknown aliases or defaults.
+    need_config = "config" in wanted or "llm" in wanted
+    if need_config:
         cfg_result, _config, model_alias = check_config(
             config_path,
             explicit_model=explicit_model,
             environ=environ,
         )
-        report.checks.append(cfg_result)
+        # Always record config when requested, or when resolution failed for llm.
+        if "config" in wanted or not cfg_result.ok:
+            report.checks.append(cfg_result)
         if not cfg_result.ok:
-            # Still record skipped downstream checks for a clear suite view.
             if "llm" in wanted:
                 report.checks.append(
-                    CheckResult("llm", False, "skipped (config failed)", skipped=True)
+                    CheckResult(
+                        "llm", False, "skipped (config failed)", skipped=True
+                    )
                 )
             if "onedev" in wanted:
                 report.checks.append(
@@ -276,8 +317,6 @@ def run_doctor_suite(
                     )
                 )
             return report
-    elif explicit_model:
-        model_alias = explicit_model
 
     if "llm" in wanted:
         report.checks.append(check_llm(mode=llm_mode, model_alias=model_alias))
