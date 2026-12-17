@@ -16,6 +16,8 @@ explicit `--config PATH` or the `OAR_CONFIG` environment variable, so
 running inside an untrusted checkout cannot silently pick up its config.
 With neither, built-in defaults apply: aliases `qwen` and `deepseek`
 enabled, model IDs/endpoints unknown (`null`), no credentials.
+`OAR_CONFIG` (or `--config`) set but **empty** is a hard error, distinct
+from unset — it does not fall back to built-in defaults.
 
 ## Schema
 
@@ -25,14 +27,21 @@ non-empty `models` object. Each model entry may set:
 
 - `enabled` (boolean, default `true`)
 - `model_id` (string or `null`; actual gateway ID, unknown until verified)
-- `endpoint` (https URL or `null`; no credentials, query or fragment)
+- `endpoint` (https URL or `null`; valid port if present; no
+  whitespace/control characters, no userinfo — even empty — and no
+  query or fragment, including bare `?`/`#` delimiters)
 - `api_key_env` (environment variable **name** or `null`)
 - `context_limit_tokens` (positive integer or `null`)
 - `timeout_seconds` (finite, in `(0, 600]`, default 60)
 
-Unknown keys at any level are rejected. Aliases must match
-`[a-z][a-z0-9_-]*`. Invalid JSON, wrong types and out-of-bounds values
-are hard errors with the offending field named.
+Unknown keys at any level are rejected, as are duplicate JSON keys and
+nonstandard JSON constants (`NaN`, `Infinity`). `version` must be the
+integer `1` (`1.0`/`true` rejected). Aliases and env-var names must match
+in full (a trailing newline fails). The file is read with a bounded
+256 KiB limit. Invalid JSON, wrong types and out-of-bounds values are
+hard errors with the offending field named; malformed URLs, oversized
+numbers and excessively nested JSON are normalized to the same error
+type rather than crashing.
 
 ## Secrets
 
@@ -41,7 +50,10 @@ variable (`api_key_env`); literal credential fields (`api_key`, `token`,
 `password`, `secret`, `authorization`, …) anywhere in the file are
 rejected by name. Secret values are read on demand and never appear in
 reprs, summaries (`<redacted>`), doctor output or error messages; a
-missing variable is reported by name only.
+missing variable is reported by name only. Redaction covers only those
+credential values: other operator strings (config path, model ID,
+endpoint, alias) are preserved verbatim for local diagnostics and are
+not scanned or auto-redacted, so they must not contain secrets.
 
 ## Model selection precedence
 
@@ -54,7 +66,8 @@ Highest first:
 
 An explicitly selected (CLI or env) alias that is unknown or disabled
 is a **hard error — no silent fallback** to another model. A configured
-default that is unknown or disabled fails the same way. `oar doctor`
+default that is unknown or disabled fails the same way. `OAR_MODEL`
+set but empty (or blank) is also a hard error, distinct from unset. `oar doctor`
 prints the config source, selected alias and selection source; invalid
 config or selection exits 2. `--llm live` still fails closed as
 unverified: configuring an endpoint does not verify the protocol.

@@ -13,6 +13,7 @@ from unittest import mock
 
 from oar.cli import main
 from oar.config import (
+    MAX_CONFIG_BYTES,
     ConfigError,
     builtin_config,
     load_config,
@@ -230,6 +231,193 @@ class DoctorCliTests(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("mode=unverified", out)
         self.assertNotIn("synthetic-value", out + err)
+
+
+class EndpointValidationTests(unittest.TestCase):
+    def assert_endpoint_invalid(self, endpoint):
+        raw = {"version": 1, "models": {"qwen": {"endpoint": endpoint}}}
+        with self.assertRaises(ConfigError, msg=endpoint):
+            parse_config(raw, source="test")
+
+    def test_invalid_endpoints_normalized_to_config_error(self):
+        for endpoint in [
+            "https://gateway.example.invalid:99999/v1",   # port out of range
+            "https://gateway.example.invalid:abc/v1",     # non-numeric port
+            "https://gateway.example.invalid:0/v1",       # port zero
+            "https://gateway.example.invalid:/v1",        # empty port
+            "https://@gateway.example.invalid/v1",        # empty userinfo
+            "https://:pw@gateway.example.invalid/v1",     # empty username
+            "https://gateway.example.invalid/v1?",        # bare query delimiter
+            "https://gateway.example.invalid/v1#",        # bare fragment delimiter
+            "https://gateway.example.invalid/v1?#",
+            "https://gateway .example.invalid/v1",        # whitespace
+            "https://gateway.example.invalid/v1 ",        # trailing space
+            "https://gateway.example.invalid/\tv1",       # control char
+            "https://gateway.example.invalid/\x01v1",
+            "https://[::1/v1",                            # malformed IPv6
+            "https:///v1",                                # no host
+        ]:
+            with self.subTest(endpoint=endpoint):
+                self.assert_endpoint_invalid(endpoint)
+
+    def test_valid_endpoint_with_port_preserved_exactly(self):
+        endpoint = "https://gateway.example.invalid:8443/v1"
+        config = parse_config(
+            {"version": 1, "models": {"qwen": {"endpoint": endpoint}}},
+            source="test",
+        )
+        self.assertEqual(config.models["qwen"].endpoint, endpoint)
+
+
+class StrictJsonTests(unittest.TestCase):
+    def load_text(self, text):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "oar.json"
+            path.write_text(text)
+            return load_config(path, environ={})
+
+    def assert_load_invalid(self, text):
+        with self.assertRaises(ConfigError, msg=text[:80]):
+            self.load_text(text)
+
+    def test_duplicate_keys_rejected_top_and_nested(self):
+        self.assert_load_invalid(
+            '{"version": 1, "version": 1, "models": {"qwen": {}}}'
+        )
+        self.assert_load_invalid(
+            '{"version": 1, "models": {"qwen": {"enabled": true,'
+            ' "enabled": false}}}'
+        )
+
+    def test_nonstandard_constants_rejected(self):
+        for const in ["NaN", "Infinity", "-Infinity"]:
+            with self.subTest(const=const):
+                self.assert_load_invalid(
+                    '{"version": 1, "models": {"qwen":'
+                    f' {{"timeout_seconds": {const}}}}}}}'
+                )
+
+    def test_version_must_be_integer_one(self):
+        for version in [1.0, True, "1"]:
+            with self.subTest(version=version):
+                with self.assertRaises(ConfigError):
+                    parse_config(
+                        {"version": version, "models": {"qwen": {}}},
+                        source="test",
+                    )
+        self.assert_load_invalid('{"version": 1.0, "models": {"qwen": {}}}')
+
+    def test_trailing_newline_rejected_by_fullmatch(self):
+        for raw in [
+            {"version": 1, "models": {"qwen\n": {}}},
+            {"version": 1, "default_model": "qwen\n", "models": {"qwen": {}}},
+            {"version": 1, "models": {"qwen": {"api_key_env": "OAR_KEY\n"}}},
+        ]:
+            with self.subTest(raw=raw):
+                with self.assertRaises(ConfigError):
+                    parse_config(raw, source="test")
+
+    def test_oversized_numbers_normalized(self):
+        # Huge int timeout: math.isfinite would OverflowError.
+        self.assert_load_invalid(
+            '{"version": 1, "models": {"qwen": {"timeout_seconds": 1'
+            + "0" * 400
+            + "}}}"
+        )
+        # Beyond int max digits: json parser ValueError.
+        self.assert_load_invalid(
+            '{"version": 1, "models": {"qwen": {"timeout_seconds": 1'
+            + "0" * 5000
+            + "}}}"
+        )
+        with self.assertRaises(ConfigError):
+            parse_config(
+                {"version": 1, "models": {"qwen": {"timeout_seconds": 10**400}}},
+                source="test",
+            )
+
+    def test_deeply_nested_json_normalized(self):
+        self.assert_load_invalid("[" * 10000 + "]" * 10000)
+        # Direct parse of deeply nested structure: secret scan is iterative.
+        nested: object = {}
+        for _ in range(5000):
+            nested = [nested]
+        with self.assertRaises(ConfigError):
+            parse_config(
+                {"version": 1, "models": {"qwen": {}}, "surprise": nested},
+                source="test",
+            )
+
+    def test_bounded_read(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "oar.json"
+            path.write_bytes(b" " * (MAX_CONFIG_BYTES + 100))
+            with self.assertRaisesRegex(ConfigError, "exceeds"):
+                load_config(path, environ={})
+            # Valid file must load without read_bytes (bounded open/read).
+            path.write_text(json.dumps(SAMPLE))
+            with mock.patch.object(
+                Path, "read_bytes", side_effect=AssertionError("unbounded")
+            ):
+                self.assertEqual(
+                    load_config(path, environ={}).default_model, "deepseek"
+                )
+
+
+class EmptyEnvTests(unittest.TestCase):
+    def test_empty_oar_model_rejected_no_fallback(self):
+        for value in ["", "   "]:
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(
+                    ConfigError, "OAR_MODEL is set but empty.*no fallback"
+                ):
+                    resolve_model(parsed(), environ={"OAR_MODEL": value})
+
+    def test_empty_oar_config_rejected_no_fallback(self):
+        with self.assertRaisesRegex(
+            ConfigError, "OAR_CONFIG is set but empty.*no fallback"
+        ):
+            load_config(environ={"OAR_CONFIG": ""})
+        with self.assertRaises(ConfigError):
+            load_config("", environ={})
+
+    def test_unset_env_still_uses_defaults(self):
+        self.assertEqual(load_config(environ={}).source, "built-in defaults")
+        self.assertEqual(resolve_model(parsed(), environ={}).alias, "deepseek")
+
+
+class DoctorCliStrictTests(unittest.TestCase):
+    def run_cli(self, argv, env):
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, env, clear=True):
+            with redirect_stdout(out), redirect_stderr(err):
+                code = main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_doctor_empty_env_vars_exit_2(self):
+        code, _, err = self.run_cli(["doctor"], {"OAR_MODEL": ""})
+        self.assertEqual(code, 2)
+        self.assertIn("OAR_MODEL is set but empty", err)
+        code, _, err = self.run_cli(["doctor"], {"OAR_CONFIG": ""})
+        self.assertEqual(code, 2)
+        self.assertIn("OAR_CONFIG is set but empty", err)
+
+    def test_doctor_invalid_endpoint_and_duplicate_json_exit_2(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "oar.json"
+            path.write_text(json.dumps(
+                {"version": 1, "models": {"qwen": {
+                    "endpoint": "https://gateway.example.invalid:99999"}}}
+            ))
+            code, _, err = self.run_cli(["doctor", "--config", str(path)], {})
+            self.assertEqual(code, 2)
+            self.assertIn("endpoint", err)
+            path.write_text(
+                '{"version": 1, "version": 1, "models": {"qwen": {}}}'
+            )
+            code, _, err = self.run_cli(["doctor", "--config", str(path)], {})
+            self.assertEqual(code, 2)
+            self.assertIn("duplicate key", err)
 
 
 if __name__ == "__main__":

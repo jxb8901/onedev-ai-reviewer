@@ -24,7 +24,13 @@ Model selection precedence, highest first:
 
 An explicitly selected (CLI or env) alias that is unknown or disabled is a
 hard error: there is no silent fallback to another model. The same holds
-for a configured default that is unknown or disabled.
+for a configured default that is unknown or disabled. ``OAR_MODEL`` /
+``OAR_CONFIG`` set but empty are likewise hard errors, distinct from unset.
+
+Redaction covers only credential values read via ``api_key_env``. Other
+operator-supplied strings (config path, model ID, endpoint, alias) are
+preserved verbatim for trusted local diagnostics and are not scanned or
+auto-redacted; they must not themselves contain secrets.
 """
 
 from __future__ import annotations
@@ -43,7 +49,8 @@ ENV_CONFIG = "OAR_CONFIG"
 ENV_MODEL = "OAR_MODEL"
 
 BUILTIN_DEFAULT_MODEL = "qwen"
-_MAX_CONFIG_BYTES = 256 * 1024
+MAX_CONFIG_BYTES = 256 * 1024
+_MAX_CONFIG_BYTES = MAX_CONFIG_BYTES  # backwards-compatible alias
 _ALIAS_RE = re.compile(r"^[a-z][a-z0-9_-]{0,63}$")
 _ENV_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,127}$")
 # Keys that would carry a literal secret; rejected anywhere in the file.
@@ -159,17 +166,50 @@ def builtin_config() -> Config:
 
 
 def _reject_secret_keys(node: object, where: str) -> None:
-    if isinstance(node, dict):
-        for key, value in node.items():
-            if isinstance(key, str) and key.lower() in _SECRET_KEYS:
-                raise ConfigError(
-                    f"{where}: literal credential field {key!r} is not "
-                    "allowed; name an environment variable via api_key_env"
-                )
-            _reject_secret_keys(value, where)
-    elif isinstance(node, list):
-        for item in node:
-            _reject_secret_keys(item, where)
+    # Iterative: deeply nested input must not exhaust the call stack.
+    stack = [node]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, dict):
+            for key, value in current.items():
+                if isinstance(key, str) and key.lower() in _SECRET_KEYS:
+                    raise ConfigError(
+                        f"{where}: literal credential field {key!r} is not "
+                        "allowed; name an environment variable via api_key_env"
+                    )
+                stack.append(value)
+        elif isinstance(current, list):
+            stack.extend(current)
+
+
+def _validate_endpoint(where: str, endpoint: str) -> None:
+    """https URL only; no whitespace/control chars, userinfo (even empty),
+    query or fragment (even empty delimiters), and a valid port."""
+    if any(ord(c) <= 0x20 or ord(c) == 0x7F for c in endpoint):
+        raise ConfigError(
+            f"{where}.endpoint: must not contain whitespace or control characters"
+        )
+    if "?" in endpoint or "#" in endpoint:
+        raise ConfigError(
+            f"{where}.endpoint: must not contain credentials, query or fragment"
+        )
+    try:
+        parts = urlsplit(endpoint)
+        hostname = parts.hostname
+        port = parts.port  # raises ValueError for bad/out-of-range port
+        username, password = parts.username, parts.password
+    except ValueError as exc:
+        raise ConfigError(f"{where}.endpoint: invalid https URL") from exc
+    if parts.scheme != "https" or not hostname:
+        raise ConfigError(f"{where}.endpoint: must be an https URL")
+    if "@" in parts.netloc or username is not None or password is not None:
+        raise ConfigError(
+            f"{where}.endpoint: must not contain credentials, query or fragment"
+        )
+    if parts.netloc.endswith(":"):
+        raise ConfigError(f"{where}.endpoint: invalid https URL (empty port)")
+    if port is not None and not 1 <= port <= 65535:
+        raise ConfigError(f"{where}.endpoint: port must be in 1..65535")
 
 
 def _check_unknown(keys: set[str], allowed: frozenset[str], where: str) -> None:
@@ -180,7 +220,7 @@ def _check_unknown(keys: set[str], allowed: frozenset[str], where: str) -> None:
 
 def _parse_model(alias: str, raw: object) -> ModelConfig:
     where = f"models.{alias}"
-    if not _ALIAS_RE.match(alias):
+    if not isinstance(alias, str) or not _ALIAS_RE.fullmatch(alias):
         raise ConfigError(f"invalid model alias {alias!r}")
     if not isinstance(raw, dict):
         raise ConfigError(f"{where}: must be an object")
@@ -203,17 +243,11 @@ def _parse_model(alias: str, raw: object) -> ModelConfig:
     if endpoint is not None:
         if not isinstance(endpoint, str) or len(endpoint) > 2048:
             raise ConfigError(f"{where}.endpoint: must be a string or null")
-        parts = urlsplit(endpoint)
-        if parts.scheme != "https" or not parts.hostname:
-            raise ConfigError(f"{where}.endpoint: must be an https URL")
-        if parts.username or parts.password or parts.query or parts.fragment:
-            raise ConfigError(
-                f"{where}.endpoint: must not contain credentials, query or fragment"
-            )
+        _validate_endpoint(where, endpoint)
 
     api_key_env = raw.get("api_key_env")
     if api_key_env is not None and (
-        not isinstance(api_key_env, str) or not _ENV_NAME_RE.match(api_key_env)
+        not isinstance(api_key_env, str) or not _ENV_NAME_RE.fullmatch(api_key_env)
     ):
         raise ConfigError(
             f"{where}.api_key_env: must be an environment variable name or null"
@@ -233,7 +267,8 @@ def _parse_model(alias: str, raw: object) -> ModelConfig:
     if (
         isinstance(timeout, bool)
         or not isinstance(timeout, (int, float))
-        or not math.isfinite(timeout)
+        # Range-check ints directly: math.isfinite(huge_int) overflows.
+        or (isinstance(timeout, float) and not math.isfinite(timeout))
         or not 0 < timeout <= 600
     ):
         raise ConfigError(
@@ -260,12 +295,12 @@ def parse_config(raw: object, *, source: str) -> Config:
     _check_unknown(set(raw), _TOP_KEYS, "config")
 
     version = raw.get("version")
-    if version != 1 or isinstance(version, bool):
-        raise ConfigError("config.version: must be 1")
+    if type(version) is not int or version != 1:
+        raise ConfigError("config.version: must be the integer 1")
 
     default_model = raw.get("default_model")
     if default_model is not None and (
-        not isinstance(default_model, str) or not _ALIAS_RE.match(default_model)
+        not isinstance(default_model, str) or not _ALIAS_RE.fullmatch(default_model)
     ):
         raise ConfigError("config.default_model: must be a model alias or null")
 
@@ -281,23 +316,59 @@ def load_config(
     *,
     environ: Mapping[str, str] | None = None,
 ) -> Config:
-    """Load from explicit path, else $OAR_CONFIG, else built-in defaults."""
+    """Load from explicit path, else $OAR_CONFIG, else built-in defaults.
+
+    ``OAR_CONFIG`` set but empty is a hard error (distinct from unset,
+    which selects built-in defaults); same for an empty explicit path.
+    """
     env = os.environ if environ is None else environ
-    chosen = path if path is not None else env.get(ENV_CONFIG) or None
-    if chosen is None:
+    if path is not None:
+        chosen: str | Path | None = path
+        chosen_via = "--config"
+    elif ENV_CONFIG in env:
+        chosen = env[ENV_CONFIG]
+        chosen_via = ENV_CONFIG
+    else:
         return builtin_config()
+    if isinstance(chosen, str) and chosen == "":
+        raise ConfigError(
+            f"{chosen_via} is set but empty; unset it or give a config "
+            "path; no fallback applied"
+        )
     config_path = Path(chosen)
     try:
-        data = config_path.read_bytes()
+        with config_path.open("rb") as handle:
+            # Bounded read: never pull an unbounded file into memory.
+            data = handle.read(MAX_CONFIG_BYTES + 1)
     except OSError as exc:
         raise ConfigError(f"cannot read config file {config_path}: {exc.strerror or exc}") from exc
-    if len(data) > _MAX_CONFIG_BYTES:
-        raise ConfigError(f"config file {config_path} exceeds {_MAX_CONFIG_BYTES} bytes")
+    if len(data) > MAX_CONFIG_BYTES:
+        raise ConfigError(f"config file {config_path} exceeds {MAX_CONFIG_BYTES} bytes")
     try:
-        raw = json.loads(data.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
+        raw = json.loads(
+            data.decode("utf-8"),
+            object_pairs_hook=_object_no_duplicates,
+            parse_constant=_reject_json_constant,
+        )
+    except ConfigError as exc:
+        raise ConfigError(f"config file {config_path}: {exc}") from exc
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
+        # ValueError covers JSONDecodeError and oversized-integer limits.
         raise ConfigError(f"config file {config_path} is not valid JSON") from exc
     return parse_config(raw, source=str(config_path))
+
+
+def _object_no_duplicates(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    obj: dict[str, object] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ConfigError(f"duplicate key {key!r} in config JSON")
+        obj[key] = value
+    return obj
+
+
+def _reject_json_constant(name: str) -> object:
+    raise ConfigError(f"nonstandard JSON constant {name} is not allowed")
 
 
 def resolve_model(
@@ -310,7 +381,7 @@ def resolve_model(
     env = os.environ if environ is None else environ
     if explicit is not None:
         alias, source = explicit, "explicit"
-    elif env.get(ENV_MODEL):
+    elif ENV_MODEL in env:
         alias, source = env[ENV_MODEL], "environment"
     elif config.default_model is not None:
         alias, source = config.default_model, "config-default"
@@ -318,6 +389,11 @@ def resolve_model(
         alias, source = BUILTIN_DEFAULT_MODEL, "built-in-default"
 
     if not isinstance(alias, str) or not alias.strip():
+        if source == "environment":
+            raise ConfigError(
+                f"{ENV_MODEL} is set but empty; unset it or set a model "
+                "alias; no fallback applied"
+            )
         raise ConfigError(f"--model must not be empty (selection via {source})")
     alias = alias.strip()
     model = config.models.get(alias)
