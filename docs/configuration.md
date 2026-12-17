@@ -1,0 +1,73 @@
+# Configuration & model aliases (OAR-05)
+
+Status: trusted JSON configuration and alias selection implemented.
+Gateway protocol, actual model IDs and context limits remain
+**unverified**; sample values are fictional (`example.invalid`) and the
+only working adapter is the mock. See [llm-gateway.md](llm-gateway.md).
+
+## Trust boundary
+
+Only trusted operator configuration, the operator's environment and
+explicit CLI flags control endpoints, credentials and model selection.
+PR content is data and can never select a model, endpoint or credential.
+
+There is **no implicit config discovery**: a file is loaded only from an
+explicit `--config PATH` or the `OAR_CONFIG` environment variable, so
+running inside an untrusted checkout cannot silently pick up its config.
+With neither, built-in defaults apply: aliases `qwen` and `deepseek`
+enabled, model IDs/endpoints unknown (`null`), no credentials.
+`OAR_CONFIG` (or `--config`) set but **empty** is a hard error, distinct
+from unset — it does not fall back to built-in defaults.
+
+## Schema
+
+See [`config.example.json`](../config.example.json) (mock/fictional).
+Top level: `version` (must be `1`), optional `default_model`, and a
+non-empty `models` object. Each model entry may set:
+
+- `enabled` (boolean, default `true`)
+- `model_id` (string or `null`; actual gateway ID, unknown until verified)
+- `endpoint` (https URL or `null`; valid port if present; no
+  whitespace/control characters, no userinfo — even empty — and no
+  query or fragment, including bare `?`/`#` delimiters)
+- `api_key_env` (environment variable **name** or `null`)
+- `context_limit_tokens` (positive integer or `null`)
+- `timeout_seconds` (finite, in `(0, 600]`, default 60)
+
+Unknown keys at any level are rejected, as are duplicate JSON keys and
+nonstandard JSON constants (`NaN`, `Infinity`). `version` must be the
+integer `1` (`1.0`/`true` rejected). Aliases and env-var names must match
+in full (a trailing newline fails). The file is read with a bounded
+256 KiB limit. Invalid JSON, wrong types and out-of-bounds values are
+hard errors with the offending field named; malformed URLs, oversized
+numbers and excessively nested JSON are normalized to the same error
+type rather than crashing.
+
+## Secrets
+
+Secrets live only in environment variables. The config names the
+variable (`api_key_env`); literal credential fields (`api_key`, `token`,
+`password`, `secret`, `authorization`, …) anywhere in the file are
+rejected by name. Secret values are read on demand and never appear in
+reprs, summaries (`<redacted>`), doctor output or error messages; a
+missing variable is reported by name only. Redaction covers only those
+credential values: other operator strings (config path, model ID,
+endpoint, alias) are preserved verbatim for local diagnostics and are
+not scanned or auto-redacted, so they must not contain secrets.
+
+## Model selection precedence
+
+Highest first:
+
+1. explicit CLI selection (`oar doctor --model ALIAS`)
+2. `OAR_MODEL` environment variable
+3. `default_model` in the config file
+4. built-in default (`qwen`)
+
+An explicitly selected (CLI or env) alias that is unknown or disabled
+is a **hard error — no silent fallback** to another model. A configured
+default that is unknown or disabled fails the same way. `OAR_MODEL`
+set but empty (or blank) is also a hard error, distinct from unset. `oar doctor`
+prints the config source, selected alias and selection source; invalid
+config or selection exits 2. `--llm live` still fails closed as
+unverified: configuring an endpoint does not verify the protocol.
