@@ -35,6 +35,14 @@ paths and resource IDs for troubleshooting, but still omit credentials,
 Authorization headers, and sensitive payloads. Local probe output must not be
 committed to the public repository.
 
+Probe ``status`` uses architecture execution statuses (OAR-06):
+``COMPLETED``, ``INCOMPLETE``, ``FAILED`` (``STALE`` is for review publish
+races, not this probe). Incomplete coverage (version target mismatch,
+merge-preview failure, linked-issue sample gaps) is ``INCOMPLETE``, never
+a legacy ``PARTIAL``. The ``onedev-probe`` CLI still exits 0 only on
+``COMPLETED`` and 1 otherwise until the orchestrator adopts the shared
+0/1/2/3 mapping.
+
 ## API prefix
 
 Since OneDev 7.8.0 the REST prefix is `/~api` (not `/api`).

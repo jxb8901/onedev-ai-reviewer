@@ -16,6 +16,7 @@ from oar.clients.onedev import (
     OneDevCredentials,
 )
 from oar.clients.onedev_probe import ProbeTargets, run_probe
+from oar.diagnostics import exit_code_for
 
 
 def _install_success_routes(router: Router) -> None:
@@ -151,6 +152,7 @@ class ProbeRunnerTest(unittest.TestCase):
             client=client,
         )
         self.assertEqual(report["status"], "COMPLETED")
+        self.assertEqual(exit_code_for(report["status"]), 0)
         blob = json.dumps(report)
         self.assertNotIn("ENTERPRISE", blob)
         self.assertNotIn("onedev.example.test", blob)
@@ -298,8 +300,9 @@ class ProbeRunnerTest(unittest.TestCase):
             client=client,
         )
         self.assertEqual(report["status"], "FAILED")
+        self.assertEqual(exit_code_for(report["status"]), 2)
 
-    def test_linked_issue_partial_status(self) -> None:
+    def test_linked_issue_incomplete_status(self) -> None:
         router = Router()
         _install_success_routes(router)
         router.add("GET", "/issues/100", http_error(403, "nope"))
@@ -319,10 +322,14 @@ class ProbeRunnerTest(unittest.TestCase):
             OneDevCredentials("bot", "tok"),
             client=client,
         )
-        self.assertEqual(report["status"], "PARTIAL")
+        self.assertEqual(report["status"], "INCOMPLETE")
+        self.assertEqual(exit_code_for(report["status"]), 1)
         self.assertEqual(report["linked_issue_coverage"], "sampled_partial")
+        self.assertIn("PROBED_INCOMPLETE", report["contract_status"])
+        self.assertNotIn("PARTIAL", report["status"])
+        self.assertNotIn("PARTIAL", report["contract_status"])
 
-    def test_merge_preview_failure_marks_partial(self) -> None:
+    def test_merge_preview_failure_marks_incomplete(self) -> None:
         router = Router()
         _install_success_routes(router)
         router.add("GET", "/pulls/7/merge-preview", http_error(500, "boom"))
@@ -342,10 +349,10 @@ class ProbeRunnerTest(unittest.TestCase):
             OneDevCredentials("bot", "tok"),
             client=client,
         )
-        self.assertEqual(report["status"], "PARTIAL")
+        self.assertEqual(report["status"], "INCOMPLETE")
         self.assertFalse(report["merge_preview_ok"])
 
-    def test_non_target_version_marks_partial(self) -> None:
+    def test_non_target_version_marks_incomplete(self) -> None:
         router = Router()
         _install_success_routes(router)
         router.add("GET", "/version/server", http_error(404, "nope"))
@@ -366,7 +373,7 @@ class ProbeRunnerTest(unittest.TestCase):
             OneDevCredentials("bot", "tok"),
             client=client,
         )
-        self.assertEqual(report["status"], "PARTIAL")
+        self.assertEqual(report["status"], "INCOMPLETE")
         self.assertTrue(report["server_version_obtained"])
         self.assertFalse(report["version_target_match"])
 
@@ -392,7 +399,7 @@ class ProbeRunnerTest(unittest.TestCase):
             OneDevCredentials("bot", "tok"),
             client=client,
         )
-        self.assertEqual(report["status"], "PARTIAL")
+        self.assertEqual(report["status"], "INCOMPLETE")
         self.assertTrue(report["server_version_obtained"])
         self.assertFalse(report["version_target_match"])
         blob = json.dumps(report)

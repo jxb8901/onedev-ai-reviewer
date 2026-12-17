@@ -371,7 +371,7 @@ def run_probe(
         report["status"] = "FAILED"
         return report
 
-    # Linked / fixed issues — optional coverage; failures => PARTIAL not COMPLETED
+    # Linked / fixed issues — optional coverage; failures => INCOMPLETE not COMPLETED
     linked_coverage = "none"
     try:
         fixed_ids = od.get_fixed_issue_ids(request_id)
@@ -539,9 +539,9 @@ def run_probe(
         or not merge_preview_ok
         or linked_coverage in {"failed", "sampled_partial"}
     ):
-        report["status"] = "PARTIAL"
+        report["status"] = "INCOMPLETE"
         report["contract_status"] = (
-            "PROBED_PARTIAL — version match, merge-preview, and/or "
+            "PROBED_INCOMPLETE — version match, merge-preview, and/or "
             "linked-issue sample incomplete; still not a public "
             "verified contract"
         )

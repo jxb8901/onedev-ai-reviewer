@@ -32,6 +32,7 @@ class CliTest(unittest.TestCase):
         self.assertIn("onedev-probe", out)
         self.assertIn("git-diff", out)
         self.assertIn("doctor", out)
+        self.assertIn("diagnostics-demo", out)
 
     def test_help(self):
         stdout = io.StringIO()

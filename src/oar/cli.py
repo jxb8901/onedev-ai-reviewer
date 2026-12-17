@@ -2,9 +2,9 @@
 
 Subcommands are added only by the issues that implement them: OAR-02
 adds ``onedev-probe``, OAR-03 adds ``doctor`` for the LLM gateway probe,
-and OAR-04 adds ``git-diff``; OAR-05 adds trusted
-configuration/model-alias selection to ``doctor``. Review orchestration
-is not yet available.
+OAR-04 adds ``git-diff``, OAR-05 adds trusted configuration/model-alias
+selection to ``doctor``, and OAR-06 adds ``diagnostics-demo``. Review
+orchestration is not yet available.
 """
 
 from __future__ import annotations
@@ -32,6 +32,14 @@ from oar.clients.onedev_probe import (
     write_report,
 )
 from oar.config import ENV_CONFIG, ENV_MODEL, ConfigError, load_config, resolve_model
+from oar.diagnostics import (
+    SCENARIO_NAMES,
+    build_scenario,
+    exit_code_for,
+    format_log_line,
+    safe_message,
+    write_public_report,
+)
 from oar.llm import MockLLMClient, doctor_probe
 
 
@@ -201,6 +209,38 @@ def build_parser() -> argparse.ArgumentParser:
             f"(default: env {ENV_CONFIG}; no implicit discovery)"
         ),
     )
+
+    diag = subparsers.add_parser(
+        "diagnostics-demo",
+        help=(
+            "Emit a synthetic structured diagnostic report (OAR-06). "
+            "No network; proves status, redaction and exit codes."
+        ),
+        description=(
+            "Build a synthetic DiagnosticReport for one execution status "
+            "(COMPLETED / INCOMPLETE / FAILED / STALE). Demonstrates "
+            "run ID, stage, SHA identity lengths, model, duration, "
+            "request ID, coverage, HTTP status and redacted causes. "
+            "Never contacts OneDev or a gateway."
+        ),
+    )
+    diag.add_argument(
+        "--scenario",
+        choices=SCENARIO_NAMES,
+        default="failed",
+        help="synthetic execution outcome (default: failed)",
+    )
+    diag.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="Write sanitized public JSON report to this path",
+    )
+    diag.add_argument(
+        "--json",
+        action="store_true",
+        help="Print sanitized public JSON on stdout (in addition to summary)",
+    )
     return parser
 
 
@@ -220,7 +260,10 @@ def _run_onedev_probe(args: argparse.Namespace) -> int:
     if args.output is not None:
         write_report(report, args.output)
         sys.stdout.write(f"wrote_sanitized_report={args.output}\n")
-    # COMPLETED = core + linked coverage ok; PARTIAL/FAILED are non-zero.
+    # COMPLETED = success; INCOMPLETE/FAILED (and any other non-success)
+    # stay non-zero. Shared 0/1/2/3 mapping is for diagnostics-demo and
+    # the future orchestrator — existing subcommands keep this convention
+    # until then (Jeff 2026-12-18).
     return 0 if report.get("status") == "COMPLETED" else 1
 
 
@@ -302,6 +345,31 @@ def _run_doctor(args: argparse.Namespace) -> int:
     return 0 if report.ok else 1
 
 
+def _run_diagnostics_demo(args: argparse.Namespace) -> int:
+    try:
+        report = build_scenario(args.scenario)
+    except ValueError as exc:
+        sys.stderr.write(f"diagnostics-demo failed: {exc}\n")
+        return 2
+    sys.stdout.write(format_log_line(report) + "\n")
+    sys.stdout.write(report.console_summary() + "\n")
+    if args.json:
+        sys.stdout.write(report.to_json(trusted=False))
+    if args.output is not None:
+        try:
+            write_public_report(report, args.output)
+        except OSError as exc:
+            path_s = safe_message(str(args.output), limit=200)
+            reason = safe_message(exc, limit=160)
+            sys.stderr.write(
+                "diagnostics-demo failed to write report "
+                f"path={path_s} error={type(exc).__name__}: {reason}\n"
+            )
+            return 2
+        sys.stdout.write(f"wrote_sanitized_report={args.output}\n")
+    return exit_code_for(report.status)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -314,6 +382,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _run_git_diff(args)
     if args.command == "doctor":
         return _run_doctor(args)
+    if args.command == "diagnostics-demo":
+        return _run_diagnostics_demo(args)
     parser.error(f"unknown command: {args.command}")
     return 2
 
