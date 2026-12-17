@@ -3,8 +3,10 @@
 Subcommands are added only by the issues that implement them: OAR-02
 adds ``onedev-probe``, OAR-03 adds ``doctor`` for the LLM gateway probe,
 and OAR-04 adds ``git-diff``; OAR-05 adds trusted
-configuration/model-alias selection to ``doctor``. Review orchestration
-is not yet available.
+configuration/model-alias selection to ``doctor``, and OAR-07 adds
+``review``: a minimal dry-run-by-default review engine (mock LLM only
+until the gateway protocol is verified; publication requires an
+explicit flag and the OAR-09 publisher, so it fails closed here).
 """
 
 from __future__ import annotations
@@ -33,6 +35,12 @@ from oar.clients.onedev_probe import (
 )
 from oar.config import ENV_CONFIG, ENV_MODEL, ConfigError, load_config, resolve_model
 from oar.llm import MockLLMClient, doctor_probe
+from oar.reviewer import (
+    MAX_DIFF_BYTES,
+    ExecutionStatus,
+    ReviewEngine,
+    ReviewInput,
+)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -40,7 +48,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="oar",
         description=(
             "OneDev AI Reviewer: advisory AI code review for self-hosted "
-            "OneDev. Review orchestration is not yet available."
+            "OneDev. Advisory review only; humans merge."
         ),
     )
     parser.add_argument(
@@ -201,6 +209,54 @@ def build_parser() -> argparse.ArgumentParser:
             f"(default: env {ENV_CONFIG}; no implicit discovery)"
         ),
     )
+    review = subparsers.add_parser(
+        "review",
+        help="run one advisory review (dry-run, mock LLM; OAR-07)",
+        description=(
+            "Orchestrate PR description, immutable diff, knowledge and "
+            "the LLM into one advisory review. Dry-run is the default "
+            "and nothing is published. The LLM is the synthetic mock "
+            "until the gateway protocol is verified. --publish is "
+            "explicit-only and fails closed until the OAR-09 publisher "
+            "is configured; it never writes in this build."
+        ),
+    )
+    review.add_argument("--project", required=True, help="project path")
+    review.add_argument("--pr-number", required=True, type=int, help="PR number")
+    review.add_argument("--title", default="", help="PR title (untrusted data)")
+    review.add_argument(
+        "--description", default="", help="PR description (untrusted data)"
+    )
+    review.add_argument("--source-sha", required=True, help="source/head commit id")
+    review.add_argument("--target-sha", required=True, help="target commit id")
+    review.add_argument(
+        "--merge-base-sha", required=True, help="merge-base commit id"
+    )
+    review.add_argument(
+        "--diff-file",
+        type=Path,
+        required=True,
+        help="file containing the merge-base unified diff (bounded read)",
+    )
+    review.add_argument(
+        "--changed-path",
+        action="append",
+        default=[],
+        help="changed path (repeatable)",
+    )
+    review.add_argument("--model", default=None, help="explicit model alias")
+    review.add_argument("--config", default=None, help="trusted JSON config path")
+    review.add_argument(
+        "--mock-response-file",
+        type=Path,
+        default=None,
+        help="synthetic mock model JSON response file (bounded read)",
+    )
+    review.add_argument(
+        "--publish",
+        action="store_true",
+        help="explicitly request publication (fails closed: no publisher yet)",
+    )
     return parser
 
 
@@ -302,6 +358,62 @@ def _run_doctor(args: argparse.Namespace) -> int:
     return 0 if report.ok else 1
 
 
+_MOCK_REVIEW_JSON = json.dumps(
+    {
+        "version": 1,
+        "summary": "Synthetic mock review: no findings.",
+        "coverage": "complete",
+        "findings": [],
+    }
+)
+
+
+def _read_bounded(path: Path, limit: int) -> str:
+    with path.open("rb") as handle:
+        data = handle.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError(f"{path} exceeds {limit} bytes; not truncated")
+    return data.decode("utf-8")
+
+
+def _run_review(args: argparse.Namespace) -> int:
+    try:
+        config = load_config(args.config)
+        selected = resolve_model(config, explicit=args.model)
+        diff = _read_bounded(args.diff_file, MAX_DIFF_BYTES)
+        mock_content = (
+            _read_bounded(args.mock_response_file, 1024 * 1024)
+            if args.mock_response_file is not None
+            else _MOCK_REVIEW_JSON
+        )
+        review = ReviewInput(
+            project=args.project,
+            pr_number=args.pr_number,
+            title=args.title,
+            description=args.description,
+            source_sha=args.source_sha,
+            target_sha=args.target_sha,
+            merge_base_sha=args.merge_base_sha,
+            diff=diff,
+            changed_paths=tuple(args.changed_path),
+        )
+    except (ConfigError, ValueError, OSError, UnicodeDecodeError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    engine = ReviewEngine(MockLLMClient(content=mock_content))
+    report = engine.run(review, model=selected.alias, publish=args.publish)
+    print(f"config_source: {config.source}")
+    print(f"model_alias: {selected.alias} (selection: {selected.source})")
+    print("dry_run: " + ("false" if args.publish else "true"))
+    sys.stdout.write(report.render())
+    if report.summary:
+        print(f"summary: {report.summary}")
+    for finding in report.findings:
+        location = finding.path + (f":{finding.line}" if finding.line else "")
+        print(f"finding: {finding.severity} {location} {finding.message}")
+    return 0 if report.status is ExecutionStatus.COMPLETED else 1
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -314,6 +426,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _run_git_diff(args)
     if args.command == "doctor":
         return _run_doctor(args)
+    if args.command == "review":
+        return _run_review(args)
     parser.error(f"unknown command: {args.command}")
     return 2
 
