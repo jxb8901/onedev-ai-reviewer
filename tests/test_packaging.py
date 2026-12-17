@@ -431,7 +431,7 @@ class OfflineTarballTests(unittest.TestCase):
             self.assertTrue((bin_dir / "oar").is_file())
             self.assertTrue(existing.is_file())
 
-            # Dangerous /etc-like path refused (no ownership marker needed).
+            # Dangerous root path refused before any destructive action.
             dangerous_purge = subprocess.run(
                 [
                     "bash",
@@ -441,7 +441,7 @@ class OfflineTarballTests(unittest.TestCase):
                     "--bin-dir",
                     str(bin_dir),
                     "--config-dir",
-                    str(root / "etc"),
+                    "/etc",
                     "--data-dir",
                     str(data_dir),
                     "--log-dir",
@@ -454,7 +454,9 @@ class OfflineTarballTests(unittest.TestCase):
                 check=False,
             )
             self.assertNotEqual(dangerous_purge.returncode, 0)
+            self.assertIn("dangerous purge target", dangerous_purge.stderr)
             self.assertTrue(prefix.exists())
+            self.assertTrue((bin_dir / "oar").is_file())
 
             # Restore marker and purge successfully.
             (config_dir / ".oar-owned").write_text(
