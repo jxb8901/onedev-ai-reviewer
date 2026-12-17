@@ -43,6 +43,7 @@ from oar.diagnostics import (
 from oar.llm import MockLLMClient, doctor_probe
 from oar.result import (
     FIXTURE_NAMES,
+    MAX_RESULT_BYTES,
     ValidationError,
     build_fixture_payload,
     console_summary as result_console_summary,
@@ -426,7 +427,9 @@ def _run_validate_result(args: argparse.Namespace) -> int:
                 result = parse_review_result(payload)
         else:
             try:
-                raw = args.input.read_bytes()
+                with args.input.open("rb") as handle:
+                    # Bound the read like trusted config loading (OAR-05).
+                    raw = handle.read(MAX_RESULT_BYTES + 1)
             except OSError as exc:
                 path_s = safe_message(str(args.input), limit=200)
                 reason = safe_message(exc, limit=160)
@@ -437,10 +440,14 @@ def _run_validate_result(args: argparse.Namespace) -> int:
                 return 2
             result = parse_review_result_json(raw)
     except ValidationError as exc:
-        sys.stderr.write(f"validate-result failed: {exc}\n")
+        # Public stderr: fixed message + legitimate path only.
+        sys.stderr.write(f"validate-result failed: {exc.public_message()}\n")
         return 1
     except ValueError as exc:
-        sys.stderr.write(f"validate-result failed: {exc}\n")
+        sys.stderr.write(
+            "validate-result failed: "
+            f"{safe_message(exc, limit=160)}\n"
+        )
         return 2
 
     sys.stdout.write(result_console_summary(result))

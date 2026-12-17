@@ -81,24 +81,41 @@ class SchemaAndParseTest(unittest.TestCase):
         with self.assertRaises(ValidationError) as ctx:
             parse_review_result(payload)
         self.assertIn("schema_id", str(ctx.exception))
+        self.assertNotIn("other.v1", ctx.exception.public_message())
 
         payload = _valid_completed(schema_version=2)
+        with self.assertRaises(ValidationError) as ctx:
+            parse_review_result(payload)
+        self.assertIn("schema_version", str(ctx.exception))
+
+        payload = _valid_completed()
+        del payload["schema_id"]
         with self.assertRaises(ValidationError):
             parse_review_result(payload)
 
-    def test_unknown_top_level_key_rejected(self) -> None:
+        payload = _valid_completed()
+        del payload["schema_version"]
+        with self.assertRaises(ValidationError):
+            parse_review_result(payload)
+
+    def test_unknown_top_level_key_rejected_without_echo(self) -> None:
         payload = _valid_completed()
         payload["merge_approved"] = True
         with self.assertRaises(ValidationError) as ctx:
             parse_review_result(payload)
-        self.assertIn("unknown keys", str(ctx.exception))
+        public = ctx.exception.public_message()
+        self.assertIn("unknown keys", public)
+        self.assertNotIn("merge_approved", public)
 
 
 class RejectionTest(unittest.TestCase):
     def test_malformed_json_rejected(self) -> None:
         with self.assertRaises(ValidationError) as ctx:
             parse_review_result_json("{not json")
-        self.assertIn("malformed or truncated JSON", str(ctx.exception))
+        self.assertEqual(
+            ctx.exception.public_message(),
+            "$: malformed or truncated JSON",
+        )
 
     def test_truncated_json_rejected_not_no_findings(self) -> None:
         raw = build_fixture_payload("truncated-json")
@@ -107,15 +124,55 @@ class RejectionTest(unittest.TestCase):
             parse_review_result_json(raw)
         self.assertIn("malformed or truncated JSON", str(ctx.exception))
 
-    def test_truncated_coverage_rejected(self) -> None:
+    def test_duplicate_json_keys_rejected(self) -> None:
+        # Second execution_status would otherwise overwrite FAILED → COMPLETED.
+        raw = (
+            '{"schema_id":"oar.review_result.v1","schema_version":1,'
+            '"execution_status":"FAILED","execution_status":"COMPLETED",'
+            '"verdict":"NO_FINDINGS","summary":"x",'
+            '"coverage":{"mandatory_complete":true,"truncated":false},'
+            '"findings":[]}'
+        )
+        with self.assertRaises(ValidationError) as ctx:
+            parse_review_result_json(raw)
+        self.assertIn("duplicate key", ctx.exception.public_message())
+
+    def test_nested_duplicate_keys_rejected(self) -> None:
+        raw = (
+            '{"schema_id":"oar.review_result.v1","schema_version":1,'
+            '"execution_status":"COMPLETED","verdict":"NO_FINDINGS",'
+            '"summary":"x",'
+            '"coverage":{"mandatory_complete":true,"truncated":false,'
+            '"truncated":true},"findings":[]}'
+        )
+        with self.assertRaises(ValidationError) as ctx:
+            parse_review_result_json(raw)
+        self.assertIn("duplicate key", ctx.exception.public_message())
+
+    def test_nonstandard_json_constant_rejected(self) -> None:
+        raw = (
+            '{"schema_id":"oar.review_result.v1","schema_version":1,'
+            '"execution_status":"COMPLETED","verdict":"NO_FINDINGS",'
+            '"summary":"x",'
+            '"coverage":{"mandatory_complete":true,"truncated":false},'
+            '"findings":[],"knowledge_suggestions":[{"action":"add",'
+            '"target":"a.md","proposed_text":NaN}]}'
+        )
+        with self.assertRaises(ValidationError) as ctx:
+            parse_review_result_json(raw)
+        self.assertIn("nonstandard JSON constant", ctx.exception.public_message())
+
+    def test_truncated_coverage_always_rejected(self) -> None:
         with self.assertRaises(ValidationError) as ctx:
             parse_review_result(build_fixture_payload("truncated-coverage"))
         self.assertIn("truncated", str(ctx.exception).lower())
 
-    def test_invalid_severity_rejected(self) -> None:
+    def test_invalid_severity_rejected_without_echo(self) -> None:
         with self.assertRaises(ValidationError) as ctx:
             parse_review_result(build_fixture_payload("invalid-severity"))
-        self.assertIn("severity", str(ctx.exception))
+        public = ctx.exception.public_message()
+        self.assertIn("severity", public)
+        self.assertNotIn("critical", public)
 
     def test_invalid_path_traversal_rejected(self) -> None:
         with self.assertRaises(ValidationError) as ctx:
@@ -379,6 +436,21 @@ class ArchitectureSeparationTest(unittest.TestCase):
         )
         self.assertEqual(SCHEMA_ID, "oar.review_result.v1")
         self.assertEqual(SCHEMA_VERSION, 1)
+
+
+class SafeErrorContractTest(unittest.TestCase):
+    def test_trusted_detail_redacts_secrets(self) -> None:
+        err = ValidationError(
+            "invalid severity",
+            path="findings[0].severity",
+            trusted_detail="token=synth-secret-value",
+        )
+        public = err.public_message()
+        self.assertEqual(public, "findings[0].severity: invalid severity")
+        self.assertNotIn("synth-secret-value", public)
+        trusted = err.trusted_message(secrets_list=["synth-secret-value"])
+        self.assertNotIn("synth-secret-value", trusted)
+        self.assertIn("detail=", trusted)
 
 
 if __name__ == "__main__":

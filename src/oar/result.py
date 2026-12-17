@@ -1,11 +1,17 @@
 """Structured review result schema and validation (OAR-08).
 
 Versioned JSON for model/orchestrator review output (ADR-006, ADR-014).
-Execution status stays separate from review verdict. Invalid, truncated or
-inconsistent payloads never pass as a successful empty review.
+Execution status stays separate from review verdict. Invalid or inconsistent
+payloads never pass as a successful empty review.
+
+Model output is untrusted: public validation errors use fixed messages and
+legitimate field paths only. Untrusted values (keys, IDs, raw status strings)
+stay in ``ValidationError.trusted_detail`` for local operators and are
+redacted via OAR-06 helpers when logged.
 
 Stdlib only. Synthetic fixtures in tests and CLI demos; no live model or
-OneDev calls here.
+OneDev calls here. This module owns the canonical result schema; temporary
+validators in the review engine (OAR-07) are replaced at integration.
 """
 
 from __future__ import annotations
@@ -17,7 +23,11 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
-from oar.diagnostics import ExecutionStatus, parse_execution_status
+from oar.diagnostics import (
+    ExecutionStatus,
+    parse_execution_status,
+    trusted_text,
+)
 
 # ---------------------------------------------------------------------------
 # Schema identity
@@ -101,12 +111,46 @@ _KNOWLEDGE_KEYS = frozenset(
 
 
 class ValidationError(ValueError):
-    """Invalid review result. Messages never include raw prompts or secrets."""
+    """Invalid review result.
 
-    def __init__(self, message: str, *, path: str = "") -> None:
+    ``str(exc)`` / ``public_message()`` is a fixed phrase plus an optional
+    legitimate field path (``findings[0].severity``). Untrusted model values
+    belong only in ``trusted_detail`` for local operators.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        path: str = "",
+        trusted_detail: str = "",
+    ) -> None:
+        self.message = message
         self.path = path
+        self.trusted_detail = trusted_detail
         prefix = f"{path}: " if path else ""
         super().__init__(f"{prefix}{message}")
+
+    def public_message(self) -> str:
+        return str(self)
+
+    def trusted_message(
+        self,
+        *,
+        secrets_list: Sequence[str] | None = None,
+        prompts: Sequence[str] | None = None,
+    ) -> str:
+        """Public message plus redacted trusted detail for local diagnostics."""
+        base = self.public_message()
+        if not self.trusted_detail:
+            return base
+        detail = trusted_text(
+            self.trusted_detail,
+            secrets_list=secrets_list,
+            prompts=prompts,
+            limit=400,
+        )
+        return f"{base} | detail={detail}"
 
 
 # ---------------------------------------------------------------------------
@@ -273,23 +317,37 @@ def parse_verdict(value: object) -> Verdict:
     if isinstance(value, Verdict):
         return value
     if not isinstance(value, str):
-        raise ValidationError(f"unknown verdict: {value!r}", path="verdict")
+        raise ValidationError(
+            "unknown verdict",
+            path="verdict",
+            trusted_detail=f"type={type(value).__name__}",
+        )
     try:
         return Verdict(value)
     except ValueError as exc:
-        raise ValidationError(f"unknown verdict: {value!r}", path="verdict") from exc
+        raise ValidationError(
+            "unknown verdict",
+            path="verdict",
+            trusted_detail=f"value_len={len(value)}",
+        ) from exc
 
 
 def parse_severity(value: object, *, field_path: str) -> Severity:
     if isinstance(value, Severity):
         return value
     if not isinstance(value, str):
-        raise ValidationError(f"invalid severity: {value!r}", path=field_path)
+        raise ValidationError(
+            "invalid severity",
+            path=field_path,
+            trusted_detail=f"type={type(value).__name__}",
+        )
     try:
         return Severity(value)
     except ValueError as exc:
         raise ValidationError(
-            f"invalid severity: {value!r}", path=field_path
+            "invalid severity",
+            path=field_path,
+            trusted_detail=f"value_len={len(value)}",
         ) from exc
 
 
@@ -371,8 +429,11 @@ def _unknown_keys(
 ) -> None:
     unknown = sorted(set(obj.keys()) - allowed)
     if unknown:
+        # Do not echo untrusted key names in the public message.
         raise ValidationError(
-            f"unknown keys: {', '.join(unknown)}", path=field_path
+            "unknown keys are not allowed",
+            path=field_path,
+            trusted_detail=f"unknown_count={len(unknown)}",
         )
 
 
@@ -423,7 +484,8 @@ def _parse_finding(raw: object, *, index: int) -> Finding:
     for required in ("severity", "summary", "evidence", "path"):
         if required not in obj:
             raise ValidationError(
-                f"missing required field {required!r}", path=path_prefix
+                f"missing required field {required}",
+                path=path_prefix,
             )
 
     severity = parse_severity(
@@ -501,14 +563,16 @@ def _parse_knowledge(raw: object, *, index: int) -> KnowledgeSuggestion:
     for required in ("action", "target"):
         if required not in obj:
             raise ValidationError(
-                f"missing required field {required!r}", path=path_prefix
+                f"missing required field {required}",
+                path=path_prefix,
             )
     action = _require_str(
         obj["action"], field_path=f"{path_prefix}.action", max_chars=32
     )
     if action not in KNOWLEDGE_ACTIONS:
         raise ValidationError(
-            f"invalid action: {action!r}", path=f"{path_prefix}.action"
+            "invalid knowledge action",
+            path=f"{path_prefix}.action",
         )
     target = _require_str(
         obj["target"],
@@ -525,12 +589,12 @@ def _parse_knowledge(raw: object, *, index: int) -> KnowledgeSuggestion:
     )
     if action in {"add", "update"} and not proposed.strip():
         raise ValidationError(
-            f"proposed_text required for action {action!r}",
+            "proposed_text required for add/update",
             path=f"{path_prefix}.proposed_text",
         )
     if action == "remove" and proposed.strip():
         raise ValidationError(
-            "proposed_text must be empty for action 'remove'",
+            "proposed_text must be empty for remove",
             path=f"{path_prefix}.proposed_text",
         )
     rationale = _optional_str(
@@ -557,30 +621,20 @@ def _parse_knowledge(raw: object, *, index: int) -> KnowledgeSuggestion:
 def parse_review_result(payload: object) -> ReviewResult:
     """Validate a decoded JSON object into a ``ReviewResult``.
 
-    Rejects malformed structure, unknown schema, truncated coverage on a
-    COMPLETED claim, invalid severity/path/line, and verdict mismatches.
-    A completed empty finding list is valid only as ``NO_FINDINGS``.
+    Rejects malformed structure, unknown schema, invalid severity/path/line,
+    and verdict mismatches. Truncated *coverage* is always rejected (Jeff
+    2026-12-18): incomplete runs use ``mandatory_complete=false`` /
+    ``omitted``; diagnostics own truncated-run signaling. Truncated or
+    malformed *JSON* is always rejected and is never treated as empty
+    findings. A completed empty finding list is valid only as
+    ``NO_FINDINGS``.
     """
     obj = _require_mapping(payload, field_path="$")
     _unknown_keys(obj, _TOP_KEYS, field_path="$")
 
-    schema_id = obj.get("schema_id", SCHEMA_ID)
-    if not isinstance(schema_id, str) or schema_id != SCHEMA_ID:
-        raise ValidationError(
-            f"unsupported schema_id: {schema_id!r}", path="schema_id"
-        )
-    schema_version = obj.get("schema_version", SCHEMA_VERSION)
-    if type(schema_version) is not int or isinstance(schema_version, bool):
-        raise ValidationError(
-            "schema_version must be an integer", path="schema_version"
-        )
-    if schema_version != SCHEMA_VERSION:
-        raise ValidationError(
-            f"unsupported schema_version: {schema_version}",
-            path="schema_version",
-        )
-
     for required in (
+        "schema_id",
+        "schema_version",
         "execution_status",
         "verdict",
         "summary",
@@ -589,14 +643,39 @@ def parse_review_result(payload: object) -> ReviewResult:
     ):
         if required not in obj:
             raise ValidationError(
-                f"missing required field {required!r}", path="$"
+                f"missing required field {required}",
+                path="$",
             )
+
+    schema_id = obj["schema_id"]
+    if not isinstance(schema_id, str) or schema_id != SCHEMA_ID:
+        raise ValidationError(
+            "unsupported schema_id",
+            path="schema_id",
+            trusted_detail=(
+                f"type={type(schema_id).__name__}"
+                if not isinstance(schema_id, str)
+                else f"value_len={len(schema_id)}"
+            ),
+        )
+    schema_version = obj["schema_version"]
+    if type(schema_version) is not int or isinstance(schema_version, bool):
+        raise ValidationError(
+            "schema_version must be an integer",
+            path="schema_version",
+        )
+    if schema_version != SCHEMA_VERSION:
+        raise ValidationError(
+            "unsupported schema_version",
+            path="schema_version",
+            trusted_detail=f"got={schema_version}",
+        )
 
     try:
         execution_status = parse_execution_status(obj["execution_status"])
     except ValueError as exc:
         raise ValidationError(
-            f"unknown execution_status: {obj['execution_status']!r}",
+            "unknown execution_status",
             path="execution_status",
         ) from exc
 
@@ -606,10 +685,11 @@ def parse_review_result(payload: object) -> ReviewResult:
     )
     coverage = _parse_coverage(obj["coverage"])
 
-    # Truncated coverage never validates as a successful complete review.
+    # Truncated coverage never validates (decided Jeff 2026-12-18 Asia/Hong_Kong).
+    # Distinct from truncated JSON (also rejected above in parse_review_result_json).
     if coverage.truncated:
         raise ValidationError(
-            "truncated coverage is rejected (incomplete, not empty findings)",
+            "truncated coverage is rejected",
             path="coverage.truncated",
         )
 
@@ -631,7 +711,7 @@ def parse_review_result(payload: object) -> ReviewResult:
             continue
         if finding.id in seen_ids:
             raise ValidationError(
-                f"duplicate finding id: {finding.id!r}",
+                "duplicate finding id",
                 path=f"findings[{i}].id",
             )
         seen_ids.add(finding.id)
@@ -655,8 +735,7 @@ def parse_review_result(payload: object) -> ReviewResult:
             and suggestion.related_finding not in finding_ids
         ):
             raise ValidationError(
-                f"related_finding {suggestion.related_finding!r} "
-                "does not match any finding id",
+                "related_finding does not match any finding id",
                 path=f"knowledge_suggestions[{i}].related_finding",
             )
 
@@ -676,11 +755,13 @@ def parse_review_result(payload: object) -> ReviewResult:
     expected = expected_verdict(execution_status, findings, coverage)
     if verdict is not expected:
         raise ValidationError(
-            f"verdict {verdict.value!r} inconsistent with "
-            f"execution_status={execution_status.value}, "
-            f"findings={len(findings)}, coverage incomplete="
-            f"{coverage.implies_incomplete()}; expected {expected.value!r}",
+            "verdict inconsistent with execution_status, findings and coverage",
             path="verdict",
+            trusted_detail=(
+                f"got={verdict.value} expected={expected.value} "
+                f"status={execution_status.value} findings={len(findings)} "
+                f"incomplete={coverage.implies_incomplete()}"
+            ),
         )
 
     return ReviewResult(
@@ -695,12 +776,39 @@ def parse_review_result(payload: object) -> ReviewResult:
     )
 
 
+def _object_no_duplicates(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    """Reject duplicate object keys at every nesting level (fail closed)."""
+    obj: dict[str, object] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValidationError(
+                "duplicate key in JSON object",
+                path="$",
+                trusted_detail=f"key_len={len(key) if isinstance(key, str) else -1}",
+            )
+        obj[key] = value
+    return obj
+
+
+def _reject_json_constant(name: str) -> object:
+    raise ValidationError(
+        "nonstandard JSON constant is not allowed",
+        path="$",
+        trusted_detail=f"constant={name}",
+    )
+
+
 def parse_review_result_json(
     text: str | bytes,
     *,
     max_bytes: int = MAX_RESULT_BYTES,
 ) -> ReviewResult:
-    """Parse and validate a JSON document. Rejects oversize and truncated JSON."""
+    """Parse and validate a JSON document.
+
+    Rejects oversize payloads, duplicate keys, nonstandard constants
+    (NaN/Infinity), malformed/truncated JSON, and recursion/Unicode errors.
+    Those failures are never treated as empty findings.
+    """
     if isinstance(text, str):
         raw = text.encode("utf-8")
     elif isinstance(text, bytes):
@@ -709,21 +817,28 @@ def parse_review_result_json(
         raise ValidationError("payload must be str or bytes", path="$")
     if len(raw) > max_bytes:
         raise ValidationError(
-            f"payload exceeds {max_bytes} bytes (truncation rejected)",
+            f"payload exceeds {max_bytes} bytes",
             path="$",
         )
     if not raw.strip():
         raise ValidationError("payload is empty", path="$")
     try:
-        payload = json.loads(raw.decode("utf-8"))
+        text_s = raw.decode("utf-8")
+        payload = json.loads(
+            text_s,
+            object_pairs_hook=_object_no_duplicates,
+            parse_constant=_reject_json_constant,
+        )
+    except ValidationError:
+        raise
     except UnicodeDecodeError as exc:
+        raise ValidationError("payload is not valid UTF-8", path="$") from exc
+    except (ValueError, RecursionError) as exc:
+        # ValueError covers JSONDecodeError and oversized-integer limits.
+        # Truncated/malformed JSON ≠ empty findings / incomplete coverage.
         raise ValidationError(
-            "payload is not valid UTF-8", path="$"
-        ) from exc
-    except json.JSONDecodeError as exc:
-        # Incomplete / truncated JSON is never treated as empty findings.
-        raise ValidationError(
-            f"malformed or truncated JSON: {exc.msg}", path="$"
+            "malformed or truncated JSON",
+            path="$",
         ) from exc
     return parse_review_result(payload)
 
@@ -872,16 +987,17 @@ def build_fixture_payload(name: str) -> dict[str, Any] | str:
     if name == "truncated-json":
         return '{"schema_id":"oar.review_result.v1","schema_version":1,"execution_status":"COMPLETED"'
     if name == "truncated-coverage":
+        # coverage.truncated=true is always rejected (any execution_status).
         return {
             "schema_id": SCHEMA_ID,
             "schema_version": SCHEMA_VERSION,
-            "execution_status": ExecutionStatus.COMPLETED.value,
-            "verdict": Verdict.NO_FINDINGS.value,
-            "summary": "Claims complete but coverage truncated.",
+            "execution_status": ExecutionStatus.INCOMPLETE.value,
+            "verdict": Verdict.UNDETERMINED.value,
+            "summary": "Claims incomplete with truncated coverage flag.",
             "coverage": {
-                "mandatory_complete": True,
+                "mandatory_complete": False,
                 "truncated": True,
-                "omitted": [],
+                "omitted": ["diff"],
             },
             "findings": [],
         }
