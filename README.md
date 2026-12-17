@@ -49,7 +49,8 @@ Run the offline test suite:
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
 
-Probe the LLM adapter (mock; live gateway is unverified and fails closed):
+Probe the LLM adapter (mock/simulated only; there is no live transport
+until the gateway protocol is verified, and `--llm live` fails closed):
 
 ```sh
 PYTHONPATH=src python3 -m oar doctor

@@ -8,6 +8,7 @@ available.
 from __future__ import annotations
 
 import argparse
+import sys
 from collections.abc import Sequence
 
 from oar import __version__
@@ -68,7 +69,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "verified; live probe is disabled"
             )
             return 2
-        report = doctor_probe(MockLLMClient(), model=args.model)
+        try:
+            report = doctor_probe(MockLLMClient(), model=args.model)
+        except ValueError:
+            print("error: --model must not be empty", file=sys.stderr)
+            return 2
         print(report.render())
         return 0 if report.ok else 1
     parser.print_help()
