@@ -82,8 +82,9 @@ class MockClientTest(unittest.TestCase):
     def test_mock_empty_truncated_and_unexpected_finish_raise(self):
         with self.assertRaises(EmptyResponseError):
             MockLLMClient("  ").complete(request())
-        with self.assertRaises(TruncatedResponseError):
+        with self.assertRaises(TruncatedResponseError) as ctx:
             MockLLMClient("partial", finish_reason="length").complete(request())
+        self.assertEqual(ctx.exception.finish_reason, "length")
         for reason in ("content_filter", "tool_calls", "unknown_reason"):
             with self.subTest(reason=reason):
                 with self.assertRaises(UnexpectedFinishReasonError):
@@ -138,6 +139,15 @@ class ParseResponseTest(unittest.TestCase):
         with self.assertRaises(MalformedResponseError) as ctx:
             parse_chat_response(b"not json " + SECRET.encode(), requested_model="qwen")
         self.assertNotIn(SECRET, str(ctx.exception))
+        self.assertNotIn(SECRET, ctx.exception.diagnostic())
+        # Original parser error chained for trusted local diagnostics.
+        self.assertIsInstance(ctx.exception.__cause__, ValueError)
+
+    def test_deeply_nested_json_normalized(self):
+        nested = ("[" * 10000 + "]" * 10000).encode()
+        with self.assertRaises(MalformedResponseError) as ctx:
+            parse_chat_response(nested, requested_model="qwen")
+        self.assertIsInstance(ctx.exception.__cause__, RecursionError)
 
     def test_malformed_missing_choices_and_content(self):
         with self.assertRaises(MalformedResponseError):
@@ -187,9 +197,16 @@ class ParseResponseTest(unittest.TestCase):
             choices=[{"message": {"content": "partial"}, "finish_reason": "length"}]
         )
         with self.assertRaises(TruncatedResponseError) as ctx:
-            parse_chat_response(truncated, requested_model="qwen", run_id="run-1")
+            parse_chat_response(
+                truncated, requested_model="qwen", run_id="run-1", http_status=200
+            )
         self.assertEqual(ctx.exception.request_id, "req-synthetic-1")
+        self.assertEqual(ctx.exception.finish_reason, "length")
+        self.assertEqual(ctx.exception.http_status, 200)
+        self.assertEqual(ctx.exception.actual_model, "synthetic-actual-model")
         self.assertIn("run_id=run-1", ctx.exception.diagnostic())
+        self.assertIn("finish_reason=length", ctx.exception.diagnostic())
+        self.assertIn("http_status=200", ctx.exception.diagnostic())
 
     def test_non_stop_finish_reasons_are_not_success(self):
         for reason in ("content_filter", "tool_calls", "end_turn", "mystery"):
@@ -199,8 +216,10 @@ class ParseResponseTest(unittest.TestCase):
                         {"message": {"content": "ok"}, "finish_reason": reason}
                     ]
                 )
-                with self.assertRaises(UnexpectedFinishReasonError):
-                    parse_chat_response(bad, requested_model="qwen")
+                with self.assertRaises(UnexpectedFinishReasonError) as ctx:
+                    parse_chat_response(bad, requested_model="qwen", http_status=201)
+                self.assertEqual(ctx.exception.finish_reason, reason)
+                self.assertEqual(ctx.exception.http_status, 201)
 
     def test_oversized_payload_rejected(self):
         with self.assertRaises(MalformedResponseError):
@@ -237,6 +256,21 @@ class SimulatedAdapterTest(unittest.TestCase):
                 self.assertNotIn(SECRET, str(ctx.exception))
                 self.assertNotIn(SECRET, ctx.exception.diagnostic())
 
+    def test_simulated_parse_failure_records_http_status_and_finish(self):
+        body = json.dumps(
+            payload(
+                choices=[
+                    {"message": {"content": "ok"}, "finish_reason": "content_filter"}
+                ]
+            )
+        ).encode()
+        client = simulated(lambda body_, timeout: (200, body))
+        with self.assertRaises(UnexpectedFinishReasonError) as ctx:
+            client.complete(request())
+        self.assertEqual(ctx.exception.http_status, 200)
+        self.assertEqual(ctx.exception.finish_reason, "content_filter")
+        self.assertEqual(ctx.exception.request_id, "req-synthetic-1")
+
     def test_oversized_transport_body_rejected(self):
         client = simulated(lambda body, timeout: (200, b"x" * (MAX_RESPONSE_BYTES + 1)))
         with self.assertRaises(MalformedResponseError):
@@ -263,6 +297,8 @@ class SimulatedAdapterTest(unittest.TestCase):
                 with self.assertRaises(LLMTimeoutError) as ctx:
                     simulated(transport).complete(request())
                 self.assertNotIn(SECRET, str(ctx.exception))
+                self.assertNotIn(SECRET, ctx.exception.diagnostic())
+                self.assertIs(ctx.exception.__cause__, error)
 
     def test_http_and_transport_errors_normalized_without_raw_text(self):
         errors = [
@@ -280,21 +316,35 @@ class SimulatedAdapterTest(unittest.TestCase):
                     simulated(transport).complete(request())
                 self.assertNotIn(SECRET, str(ctx.exception))
                 self.assertNotIn(SECRET, ctx.exception.diagnostic())
+                self.assertIs(ctx.exception.__cause__, error)
 
 
 class DiagnosticsSafetyTest(unittest.TestCase):
-    def test_identifiers_sanitized_in_diagnostics(self):
+    def test_exact_identifiers_preserved_display_escaping_not_redaction(self):
+        # Exact correlation IDs stay on the object for trusted local
+        # diagnostics; diagnostic() only display-escapes/bounds them
+        # (log-forging protection, not secret redaction).
+        long_id = "req/" + "x" * 200
         error = LLMError(
             "fixed message",
             run_id="run " + SECRET + "\nforged=1",
             model="qwen?key=" + SECRET,
-            request_id="req/" + "x" * 200,
+            actual_model="actual model/with spaces",
+            request_id=long_id,
+            finish_reason="content_filter",
+            http_status=503,
         )
+        self.assertEqual(error.run_id, "run " + SECRET + "\nforged=1")
+        self.assertEqual(error.model, "qwen?key=" + SECRET)
+        self.assertEqual(error.actual_model, "actual model/with spaces")
+        self.assertEqual(error.request_id, long_id)
+        self.assertEqual(error.finish_reason, "content_filter")
         diagnostic = error.diagnostic()
         self.assertNotIn("\n", diagnostic)
-        self.assertNotIn(" ", error.run_id)
-        self.assertNotIn("=", error.model)
-        self.assertLessEqual(len(error.request_id), 64)
+        self.assertIn("finish_reason=content_filter", diagnostic)
+        self.assertIn("http_status=503", diagnostic)
+        for part in diagnostic.split(" "):
+            self.assertLessEqual(len(part.split("=", 1)[-1]), 64)
 
     def test_prompt_and_response_hidden_from_reprs(self):
         req = ChatRequest(

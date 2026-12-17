@@ -11,10 +11,16 @@ unavailable until internal probes verify the contract and a real adapter
 is added in a follow-up change.
 
 Diagnostics first (ADR-008): errors preserve stage, run ID, requested
-model, gateway request ID and HTTP status where available. Identifiers are
-sanitized before they reach diagnostics, raw exception text and response
-bodies are never included, and prompt/response content is hidden from
-dataclass reprs. Credentials are never accepted, stored or reported here.
+and actual model, gateway request ID, finish reason and HTTP status where
+available, with identifier values kept exact on the error object for
+trusted local diagnostics. Original exceptions are chained as ``__cause__``
+so trusted local tooling keeps the cause and stack. Public summaries
+(``diagnostic()``, doctor render) use fixed safe messages and
+display-escaped, length-bounded identifiers; that escaping only prevents
+log forging/control characters -- it is not secret redaction, so public
+reports must still not be built from untrusted identifier values.
+Prompt/response content is hidden from dataclass reprs. Credentials are
+never accepted, stored or reported here.
 """
 
 from __future__ import annotations
@@ -51,8 +57,14 @@ RESPONSE_MODES = frozenset({"mock", "simulated"})
 _IDENTIFIER_UNSAFE = re.compile(r"[^A-Za-z0-9._:/-]")
 
 
-def _sanitize_identifier(value: object) -> str:
-    """Make an identifier safe for diagnostics: bounded, no secrets/control."""
+def _display_identifier(value: object) -> str:
+    """Escape an identifier for a single-line public summary, bounded.
+
+    This is display escaping only (no control characters or log forging);
+    it does NOT redact secrets and must not be relied on for that. Exact
+    values remain available on error/response objects for trusted local
+    diagnostics.
+    """
     if not isinstance(value, str):
         return ""
     return _IDENTIFIER_UNSAFE.sub("?", value)[:64]
@@ -128,10 +140,14 @@ class ChatResponse:
 
 
 class LLMError(Exception):
-    """Base error carrying sanitized diagnostic context, never credentials.
+    """Base error carrying exact diagnostic context, never credentials.
 
-    Callers must pass fixed, safe messages: raw exception text, endpoint
-    URLs and response bodies do not belong in public reports.
+    Identifier fields hold the exact values for trusted local diagnostics
+    (correlation IDs must not be corrupted). Callers must pass fixed, safe
+    messages: raw exception text, endpoint URLs and response bodies do not
+    belong in public reports. ``diagnostic()`` is the public summary: it
+    display-escapes and bounds identifiers, which prevents log forging but
+    is not secret redaction.
     """
 
     stage = "llm"
@@ -142,23 +158,25 @@ class LLMError(Exception):
         *,
         run_id: str = "",
         model: str = "",
+        actual_model: str = "",
         request_id: str = "",
+        finish_reason: str = "",
         http_status: int | None = None,
     ) -> None:
         super().__init__(message)
-        self.run_id = _sanitize_identifier(run_id)
-        self.model = _sanitize_identifier(model)
-        self.request_id = _sanitize_identifier(request_id)
+        self.run_id = run_id if isinstance(run_id, str) else ""
+        self.model = model if isinstance(model, str) else ""
+        self.actual_model = actual_model if isinstance(actual_model, str) else ""
+        self.request_id = request_id if isinstance(request_id, str) else ""
+        self.finish_reason = finish_reason if isinstance(finish_reason, str) else ""
         self.http_status = http_status
 
     def diagnostic(self) -> str:
         parts = [f"stage={self.stage}", f"error={type(self).__name__}"]
-        if self.run_id:
-            parts.append(f"run_id={self.run_id}")
-        if self.model:
-            parts.append(f"model={self.model}")
-        if self.request_id:
-            parts.append(f"request_id={self.request_id}")
+        for name in ("run_id", "model", "actual_model", "request_id", "finish_reason"):
+            value = _display_identifier(getattr(self, name))
+            if value:
+                parts.append(f"{name}={value}")
         if self.http_status is not None:
             parts.append(f"http_status={self.http_status}")
         return " ".join(parts)
@@ -230,7 +248,11 @@ class MockLLMClient:
         self.requests.append(request)
         if self._error is not None:
             raise self._error
-        ctx = {"run_id": request.run_id, "model": request.model}
+        ctx = {
+            "run_id": request.run_id,
+            "model": request.model,
+            "finish_reason": self._finish_reason,
+        }
         if self._finish_reason == "length":
             raise TruncatedResponseError(
                 "mock response truncated (finish_reason=length)", **ctx
@@ -258,7 +280,7 @@ class MockLLMClient:
         )
 
 
-def _required_usage(usage_raw: object, ctx: Mapping[str, str]) -> Usage:
+def _required_usage(usage_raw: object, ctx: Mapping[str, object]) -> Usage:
     if not isinstance(usage_raw, Mapping):
         raise MalformedResponseError("gateway response has no usage metadata", **ctx)
     values: dict[str, int] = {}
@@ -279,6 +301,7 @@ def parse_chat_response(
     run_id: str = "",
     mode: str = "simulated",
     latency_ms: int | None = None,
+    http_status: int | None = None,
 ) -> ChatResponse:
     """Parse an OpenAI-compatible-shaped chat completion payload.
 
@@ -295,17 +318,22 @@ def parse_chat_response(
         isinstance(latency_ms, bool) or not isinstance(latency_ms, int) or latency_ms < 0
     ):
         raise ValueError("latency_ms must be a non-negative integer")
-    ctx = {"run_id": run_id, "model": requested_model}
+    ctx: dict[str, object] = {
+        "run_id": run_id,
+        "model": requested_model,
+        "http_status": http_status,
+    }
     if isinstance(payload, (bytes, str)):
         if len(payload) > MAX_RESPONSE_BYTES:
             raise MalformedResponseError("gateway response exceeds size limit", **ctx)
         try:
             payload = json.loads(payload)
-        except (ValueError, UnicodeDecodeError):
-            # Do not echo parser detail, which can quote payload content.
+        except (ValueError, UnicodeDecodeError, RecursionError) as exc:
+            # Fixed public message (parser detail can quote payload content);
+            # chain the cause for trusted local diagnostics.
             raise MalformedResponseError(
                 "gateway response is not valid JSON", **ctx
-            ) from None
+            ) from exc
     if not isinstance(payload, Mapping):
         raise MalformedResponseError("gateway response is not a JSON object", **ctx)
     request_id = payload.get("id")
@@ -317,6 +345,7 @@ def parse_chat_response(
         raise MalformedResponseError(
             "gateway response does not identify the actual model", **ctx
         )
+    ctx["actual_model"] = actual_model
     choices = payload.get("choices")
     if not isinstance(choices, Sequence) or isinstance(choices, (str, bytes)) or not choices:
         raise MalformedResponseError("gateway response has no choices", **ctx)
@@ -326,6 +355,7 @@ def parse_chat_response(
     finish_reason = choice.get("finish_reason")
     if not isinstance(finish_reason, str) or not finish_reason:
         raise MalformedResponseError("gateway choice has no finish_reason", **ctx)
+    ctx["finish_reason"] = finish_reason
     if finish_reason == "length":
         raise TruncatedResponseError(
             "gateway response truncated (finish_reason=length)", **ctx
@@ -415,16 +445,17 @@ class SimulatedGatewayClient:
             result = self._transport(
                 json.dumps(body_obj).encode(), self._timeout
             )
-        except Exception as exc:  # normalize; never echo raw exception text
+        except Exception as exc:
+            # Normalize to a fixed public message (never echo raw exception
+            # text there) but chain the original as __cause__ so trusted
+            # local diagnostics keep the cause and stack.
             if _is_timeout(exc):
-                raise LLMTimeoutError(
-                    "gateway request timed out", **ctx
-                ) from None
+                raise LLMTimeoutError("gateway request timed out", **ctx) from exc
             if isinstance(exc, http.client.HTTPException):
                 raise LLMTransportError(
                     "gateway HTTP transport failed", **ctx
-                ) from None
-            raise LLMTransportError("gateway transport failed", **ctx) from None
+                ) from exc
+            raise LLMTransportError("gateway transport failed", **ctx) from exc
         latency_ms = int((time.monotonic() - started) * 1000)
         if (
             not isinstance(result, tuple)
@@ -453,6 +484,7 @@ class SimulatedGatewayClient:
             run_id=request.run_id,
             mode="simulated",
             latency_ms=latency_ms,
+            http_status=status,
         )
 
 
@@ -472,11 +504,11 @@ class DoctorReport:
             f"detail: {self.detail}",
         ]
         if self.actual_model:
-            lines.append(f"actual_model: {_sanitize_identifier(self.actual_model)}")
+            lines.append(f"actual_model: {_display_identifier(self.actual_model)}")
         if self.finish_reason:
-            lines.append(f"finish_reason: {_sanitize_identifier(self.finish_reason)}")
+            lines.append(f"finish_reason: {_display_identifier(self.finish_reason)}")
         if self.request_id:
-            lines.append(f"request_id: {_sanitize_identifier(self.request_id)}")
+            lines.append(f"request_id: {_display_identifier(self.request_id)}")
         if self.usage.total_tokens is not None:
             lines.append(f"usage_total_tokens: {self.usage.total_tokens}")
         if self.mode in ("mock", "simulated"):
@@ -503,7 +535,8 @@ def doctor_probe(client: LLMClient, *, model: str = "qwen", run_id: str = "docto
             detail=f"gateway protocol is not verified [{exc.diagnostic()}]",
         )
     except LLMError as exc:
-        # Fixed safe detail only; raw exception text may contain secrets.
+        # Public summary only; exact IDs stay on the error object and the
+        # chained cause remains available to trusted local diagnostics.
         return DoctorReport(
             mode=getattr(client, "mode", "simulated"),
             ok=False,

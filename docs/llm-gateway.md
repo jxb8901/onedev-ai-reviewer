@@ -19,9 +19,15 @@ All examples here are synthetic.
   **request ID**, latency, and `mode` (`mock` or `simulated`; `live`
   cannot be claimed until a genuine verified adapter exists).
 - `LLMClient` protocol: `complete(request) -> ChatResponse`.
-- Errors preserve stage, run ID, model, request ID and HTTP status with
-  sanitized identifiers, and never include credentials, raw exception
-  text, endpoint URLs or response bodies: `MalformedResponseError`,
+- Errors preserve stage, run ID, requested/actual model, request ID,
+  finish reason and HTTP status where available, with identifier values
+  kept **exact** on the error object for trusted local diagnostics, and
+  the original exception chained as `__cause__`. Public summaries
+  (`diagnostic()`, doctor render) use fixed safe messages and
+  display-escaped, length-bounded identifiers; that escaping only
+  prevents log forging — it is **not secret redaction**. Public messages
+  never include credentials, raw exception text, endpoint URLs or
+  response bodies: `MalformedResponseError`,
   `EmptyResponseError`, `TruncatedResponseError`,
   `UnexpectedFinishReasonError`, `LLMTimeoutError`, `LLMHttpError`,
   `LLMTransportError`, `GatewayNotVerifiedError`.
@@ -42,7 +48,15 @@ A response is a success only when **all** of these hold:
   silently truncated).
 
 Timeouts (including URL-error timeouts) and HTTP/transport failures are
-normalized to staged errors without echoing raw exception text.
+normalized to staged errors with fixed public messages; the original
+exception is chained as `__cause__` for trusted local diagnostics.
+Deeply nested malformed JSON is likewise normalized to
+`MalformedResponseError`.
+
+Follow-up for the real gateway implementation (not this offline scope):
+decide usage-total consistency (`total_tokens` vs prompt + completion;
+some gateways may count cached/reasoning tokens separately) from the
+verified contract before rejecting on it.
 
 ## Mock and simulated clients
 
