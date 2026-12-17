@@ -23,6 +23,7 @@ from oar.clients.onedev import (
     OneDevTimeoutError,
     _default_opener,
     extract_commit_identity,
+    is_target_onedev_version,
     redact_secrets,
     sanitize_keys_only,
     validate_base_url,
@@ -413,8 +414,10 @@ class ProbeVersionEndpointsTest(unittest.TestCase):
         client = OneDevClient(_config(), opener=router.open)
         results = client.probe_version_endpoints()
         self.assertTrue(results["16.5.x"]["ok"])
+        self.assertTrue(results["16.5.x"]["matches_target"])
         self.assertNotIn("value", results["16.5.x"])
         self.assertFalse(results["17.x"]["ok"])
+        self.assertFalse(results["17.x"]["matches_target"])
 
     def test_malformed_version_not_ok(self) -> None:
         router = Router()
@@ -424,7 +427,23 @@ class ProbeVersionEndpointsTest(unittest.TestCase):
         # HTML rejected at parse; plain "also-bad" fails version shape.
         results = client.probe_version_endpoints()
         self.assertFalse(results["16.5.x"]["ok"])
+        self.assertFalse(results["16.5.x"]["matches_target"])
         self.assertFalse(results["17.x"]["ok"])
+
+    def test_legacy_path_returning_17_does_not_match_target(self) -> None:
+        # Endpoint path label is not enough: compare the actual version.
+        self.assertTrue(is_target_onedev_version("16.5.8"))
+        self.assertTrue(is_target_onedev_version("16.5.0"))
+        self.assertFalse(is_target_onedev_version("17.0.0"))
+        self.assertFalse(is_target_onedev_version("16.6.0"))
+        router = Router()
+        router.add("GET", "/version/server", json_response("17.1.0"))
+        router.add("GET", "/server/version", http_error(404, "missing"))
+        client = OneDevClient(_config(), opener=router.open)
+        results = client.probe_version_endpoints()
+        self.assertTrue(results["16.5.x"]["ok"])
+        self.assertFalse(results["16.5.x"]["matches_target"])
+        self.assertNotIn("17.1.0", json.dumps(results))
 
 
 class RedirectRejectionTest(unittest.TestCase):

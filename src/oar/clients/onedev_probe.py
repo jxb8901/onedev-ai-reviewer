@@ -91,6 +91,7 @@ def _step(name: str, ok: bool, **detail: Any) -> dict[str, Any]:
         "results",
         "detail",
         "coverage",
+        "matches_target",
     }
     row: dict[str, Any] = {"step": name, "ok": ok}
     for key, value in detail.items():
@@ -164,13 +165,17 @@ def run_probe(
         ],
     }
 
-    # Version endpoints — need a parseable version; target match is separate.
+    # Version endpoints — parseable shape vs 16.5.x target are separate.
     version_probe = od.probe_version_endpoints()
     version_any_ok = any(
         isinstance(row, Mapping) and row.get("ok")
         for row in version_probe.values()
     )
-    version_target_match = bool(version_probe.get("16.5.x", {}).get("ok"))
+    # Compare actual returned version locally (not which endpoint path worked).
+    version_target_match = any(
+        isinstance(row, Mapping) and row.get("matches_target")
+        for row in version_probe.values()
+    )
     steps.append(
         _step(
             "version_endpoints",
@@ -181,6 +186,7 @@ def run_probe(
                     "ok": row.get("ok"),
                     "http_status": row.get("http_status"),
                     "version_shape_ok": row.get("version_shape_ok"),
+                    "matches_target": row.get("matches_target"),
                     "error": row.get("error"),
                     "stage": row.get("stage"),
                 }
@@ -194,11 +200,11 @@ def run_probe(
     if version_any_ok and not version_target_match:
         steps.append(
             _step(
-                "version_path_warning",
+                "version_target_warning",
                 True,
                 detail=(
-                    "A non-16.5.x version path responded; 16.5.8 path did not. "
-                    "version_target_match=false."
+                    "A version endpoint responded with a parseable non-16.5.x "
+                    "value; version_target_match=false."
                 ),
             )
         )

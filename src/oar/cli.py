@@ -1,6 +1,8 @@
 """Command-line entry point for OAR.
 
-Subcommands are added only by the issues that implement them.
+Subcommands are added only by the issues that implement them: OAR-02
+adds ``onedev-probe``, OAR-03 adds ``doctor`` for the LLM gateway probe,
+and OAR-04 adds ``git-diff``; review orchestration is not yet available.
 """
 
 from __future__ import annotations
@@ -27,6 +29,7 @@ from oar.clients.onedev_probe import (
     run_probe,
     write_report,
 )
+from oar.llm import MODEL_ALIASES, MockLLMClient, doctor_probe
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -161,6 +164,30 @@ def build_parser() -> argparse.ArgumentParser:
             "do not paste enterprise diffs into public logs)"
         ),
     )
+
+    doctor = subparsers.add_parser(
+        "doctor",
+        help="probe the LLM gateway adapter (mock by default)",
+        description=(
+            "Send one synthetic ping through the LLM adapter and report "
+            "actual model, usage, finish reason and request ID. The live "
+            "gateway protocol is unverified, so --llm live fails closed "
+            "until internal probes verify it; it never contacts a gateway."
+        ),
+    )
+    doctor.add_argument(
+        "--llm",
+        choices=("mock", "live"),
+        default="mock",
+        help="adapter to probe (default: mock)",
+    )
+    doctor.add_argument(
+        "--model",
+        default="qwen",
+        help="model alias or ID to request (aliases: "
+        + ", ".join(MODEL_ALIASES)
+        + "; actual gateway IDs are unverified)",
+    )
     return parser
 
 
@@ -239,6 +266,25 @@ def _run_git_diff(args: argparse.Namespace) -> int:
     return 1 if result.truncated else 0
 
 
+def _run_doctor(args: argparse.Namespace) -> int:
+    if args.llm == "live":
+        # No verified endpoint/protocol exists yet (config is a later
+        # issue); report unverified instead of inventing a gateway call.
+        print("llm doctor: mode=unverified ok=false")
+        print(
+            "detail: gateway protocol, model IDs and limits are not "
+            "verified; live probe is disabled"
+        )
+        return 2
+    try:
+        report = doctor_probe(MockLLMClient(), model=args.model)
+    except ValueError:
+        print("error: --model must not be empty", file=sys.stderr)
+        return 2
+    print(report.render())
+    return 0 if report.ok else 1
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -249,6 +295,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _run_onedev_probe(args)
     if args.command == "git-diff":
         return _run_git_diff(args)
+    if args.command == "doctor":
+        return _run_doctor(args)
     parser.error(f"unknown command: {args.command}")
     return 2
 

@@ -1,7 +1,7 @@
 # OneDev AI Reviewer (OAR)
 Lightweight, memory-aware and knowledge-aware AI code reviewer for self-hosted OneDev.
 
-**Status:** V0.1.0 development. CLI bootstrap, OneDev REST client/probe (`onedev-probe`), and local Git merge-base diff (`git-diff`); not yet a working reviewer.
+**Status:** V0.1.0 development. CLI bootstrap, OneDev REST client/probe (`onedev-probe`), local Git merge-base diff (`git-diff`), and LLM gateway interface/mock with `doctor` probe; not yet a working reviewer. Live gateway protocol is unverified.
 
 Python CLI for native Linux, initially targeting OneDev 16.5.8 Community and configurable enterprise LLM gateways. No Docker, database or agent framework. Advisory review only; humans merge.
 
@@ -12,6 +12,7 @@ V1 goals: external knowledge, shared PR memory, bounded read-only source expansi
 - [Roadmap](docs/roadmap.md)
 - [OneDev API probe notes](docs/onedev-api.md) (provisional; unverified internally)
 - [Git repository access](docs/git-access.md)
+- [LLM gateway adapter](docs/llm-gateway.md)
 - [Development epic](https://github.com/jxb8901/onedev-ai-reviewer/issues/1)
 - [Contributor instructions](AGENTS.md)
 
@@ -28,6 +29,7 @@ PYTHONPATH=src python3 -m oar --help
 PYTHONPATH=src python3 -m oar --version
 PYTHONPATH=src python3 -m oar onedev-probe --help
 PYTHONPATH=src python3 -m oar git-diff --help
+PYTHONPATH=src python3 -m oar doctor --help
 ```
 
 Live OneDev probing (internal host only; never commit credentials or real
@@ -53,4 +55,11 @@ Run the offline test suite:
 
 ```sh
 PYTHONPATH=src python3 -m unittest discover -s tests -v
+```
+
+Probe the LLM adapter (mock/simulated only; there is no live transport
+until the gateway protocol is verified, and `--llm live` fails closed):
+
+```sh
+PYTHONPATH=src python3 -m oar doctor
 ```
