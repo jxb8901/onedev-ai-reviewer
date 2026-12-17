@@ -37,6 +37,9 @@ jobs:
           PYTHONPATH=src python3 -m oar --version
       - name: Installed console script smoke test
         run: |
+          # Pre-provision build tooling (newer setup-python images may not
+          # bundle setuptools); the package install itself stays offline.
+          python3 -m pip install "setuptools>=61" wheel
           python3 -m pip install --no-build-isolation --no-deps --no-index .
           cd /tmp
           oar --help
