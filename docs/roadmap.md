@@ -1,7 +1,7 @@
 # Roadmap
 | Version | Scope |
 |---|---|
-| 0.1.0 | Foundation: CLI, OneDev/gateway probes, mock, Git diff, validation, summary, model alias, basic knowledge/budget, diagnostics, offline package/doctor |
+| 0.1.0 | Foundation: CLI, OneDev/gateway probes, mock, Git diff, validation, summary, model alias, basic knowledge/budget, diagnostics, offline package/doctor, automated integration and RC, human acceptance |
 | 0.2.0 | Knowledge-aware: profiles, rules, optional AI selection POC, knowledge suggestions |
 | 0.3.0 | Memory-aware: local JSON, lifecycle, human decisions, shared model attribution |
 | 0.4.0 | Context-aware: requirements, changed files, bounded AI read-only expansion |
@@ -10,4 +10,14 @@
 | 0.7.0 | Quality and operations: benchmark, optional second opinion, upgrade/rollback/retention |
 | 1.0.0 | Production acceptance and security review |
 
-V0.1.0 epic #1, tasks #2–#13. Each phase independently testable; no release on mock evidence alone. Bootstrap #2 first; then #3–#7, #9 and #11 as dependencies allow; #8 integrates core, #10 publisher, #12 package, #13 acceptance. Actual dependencies are in issues. No dates committed.
+## V0.1.0 delivery and acceptance
+
+Epic #1. Development issues #2–#12; #13 is human-only acceptance, not a coding task. Bootstrap #2 first; then #3–#7, #9 and #11 as dependencies allow; #8 integrates core, #10 publisher. #12 packaging can start early but final RC waits for all development.
+
+1. Codex/developers complete #2–#12, local tests, independent review and human merge. #12 owns automated end-to-end integration, offline installation tests and acceptance documentation.
+2. Authorized release owner publishes GitHub prerelease v0.1.0-rc1 with complete offline Linux tar.gz, SHA256 checksum, version/source commit and acceptance guide. Mock tests are sufficient for RC preparation only; disclose live blockers. No production data in public assets.
+3. Human maintainer runs #13 in the internal environment: install, doctor, actual OneDev/gateway contracts, both model aliases, dry-run/publish, diagnostics and at least five representative PR reviews. No Codex assignment or dedicated PR for #13.
+4. Defects become separate issues and focused PRs; missing gateway/OneDev contracts return to #4/#3. Publish complete rc2/rc3 packages and repeat affected checks as needed.
+5. Only after explicit human approval publish formal v0.1.0 with offline assets and checksums, then close #13 and epic #1.
+
+Each subsequent version should provide a complete offline release package and corresponding manual acceptance guide. No formal release on mock evidence alone. No dates committed.
