@@ -72,6 +72,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="Disable TLS certificate verification (not for production)",
     )
     probe.add_argument(
+        "--allow-http",
+        action="store_true",
+        help=(
+            "Allow http:// base URLs (lab only). HTTPS is required by "
+            "default; there is no silent TLS downgrade."
+        ),
+    )
+    probe.add_argument(
         "--write-comment",
         action="store_true",
         help=(
@@ -97,12 +105,14 @@ def _run_onedev_probe(args: argparse.Namespace) -> int:
         write_comment=args.write_comment,
         timeout_s=args.timeout,
         verify_tls=not args.insecure,
+        allow_http=args.allow_http,
     )
     report = run_probe(targets, credentials)
     sys.stdout.write(format_console_summary(report))
     if args.output is not None:
         write_report(report, args.output)
         sys.stdout.write(f"wrote_sanitized_report={args.output}\n")
+    # COMPLETED = core + linked coverage ok; PARTIAL/FAILED are non-zero.
     return 0 if report.get("status") == "COMPLETED" else 1
 
 

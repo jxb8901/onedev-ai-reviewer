@@ -39,6 +39,7 @@ def _install_success_routes(router: Router) -> None:
                 {
                     "id": 7,
                     "number": 3,
+                    "targetProjectId": 42,
                     "baseCommitHash": "a" * 40,
                     "title": "ENTERPRISE TITLE MUST NOT APPEAR",
                 }
@@ -147,18 +148,117 @@ class ProbeRunnerTest(unittest.TestCase):
         self.assertEqual(report["status"], "COMPLETED")
         blob = json.dumps(report)
         self.assertNotIn("ENTERPRISE", blob)
-        self.assertIn("commit_identity", report)
-        self.assertTrue(report["commit_identity"]["source_sha"])
-        self.assertEqual(report["server_version"], "16.5.8")
-        self.assertIn("event_trigger_investigation", report)
+        self.assertNotIn("onedev.example.test", blob)
+        self.assertNotIn("a" * 40, blob)
+        # Goal version string may appear; live version value must not.
+        self.assertNotIn('"value": "16.5.8"', blob)
+        self.assertNotIn('"server_version":', blob)
+        self.assertTrue(report["server_version_obtained"])
+        self.assertEqual(report["linked_issue_coverage"], "full")
+        self.assertIn("commit_identity_present", report)
+        self.assertNotIn("commit_identity", report)
+        self.assertNotIn("host", report)
+
+    def test_version_both_fail_marks_failed(self) -> None:
+        router = Router()
+        router.add("GET", "/version/server", http_error(404, "nope"))
+        router.add("GET", "/server/version", http_error(404, "nope"))
+        client = OneDevClient(
+            OneDevClientConfig(
+                base_url="https://onedev.example.test",
+                credentials=OneDevCredentials("bot", "tok"),
+            ),
+            opener=router.open,
+        )
+        report = run_probe(
+            ProbeTargets(
+                base_url="https://onedev.example.test",
+                project_path="acme/demo",
+                pr_number=3,
+            ),
+            OneDevCredentials("bot", "tok"),
+            client=client,
+        )
+        self.assertEqual(report["status"], "FAILED")
+        self.assertFalse(
+            next(s for s in report["steps"] if s["step"] == "version_endpoints")[
+                "ok"
+            ]
+        )
+
+    def test_missing_sha_marks_failed(self) -> None:
+        router = Router()
+        _install_success_routes(router)
+        router.add(
+            "GET",
+            "/pulls/7/updates",
+            json_response(
+                [
+                    {
+                        "id": 1,
+                        "requestId": 7,
+                        "headCommitHash": "not-a-sha",
+                        "targetHeadCommitHash": "c" * 40,
+                    }
+                ]
+            ),
+        )
+        client = OneDevClient(
+            OneDevClientConfig(
+                base_url="https://onedev.example.test",
+                credentials=OneDevCredentials("bot", "tok"),
+            ),
+            opener=router.open,
+        )
+        report = run_probe(
+            ProbeTargets(
+                base_url="https://onedev.example.test",
+                project_path="acme/demo",
+                pr_number=3,
+            ),
+            OneDevCredentials("bot", "tok"),
+            client=client,
+        )
+        self.assertEqual(report["status"], "FAILED")
+
+    def test_comment_mismatch_marks_failed(self) -> None:
+        router = Router()
+        _install_success_routes(router)
+        router.add(
+            "GET",
+            "/pull-request-comments/55",
+            json_response(
+                {
+                    "id": 55,
+                    "requestId": 7,
+                    "userId": 1,
+                    "content": "WRONG",
+                }
+            ),
+        )
+        client = OneDevClient(
+            OneDevClientConfig(
+                base_url="https://onedev.example.test",
+                credentials=OneDevCredentials("bot", "tok"),
+            ),
+            opener=router.open,
+        )
+        report = run_probe(
+            ProbeTargets(
+                base_url="https://onedev.example.test",
+                project_path="acme/demo",
+                pr_number=3,
+                write_comment=True,
+            ),
+            OneDevCredentials("bot", "tok"),
+            client=client,
+        )
+        self.assertEqual(report["status"], "FAILED")
 
     def test_auth_failure_marks_failed(self) -> None:
         router = Router()
         router.add("GET", "/version/server", http_error(401, "nope"))
         router.add("GET", "/server/version", http_error(401, "nope"))
-        router.add(
-            "GET", "/projects/ids/acme/demo", http_error(401, "nope")
-        )
         client = OneDevClient(
             OneDevClientConfig(
                 base_url="https://onedev.example.test",
@@ -176,9 +276,29 @@ class ProbeRunnerTest(unittest.TestCase):
             client=client,
         )
         self.assertEqual(report["status"], "FAILED")
-        self.assertFalse(
-            next(s for s in report["steps"] if s["step"] == "project_id")["ok"]
+
+    def test_linked_issue_partial_status(self) -> None:
+        router = Router()
+        _install_success_routes(router)
+        router.add("GET", "/issues/100", http_error(403, "nope"))
+        client = OneDevClient(
+            OneDevClientConfig(
+                base_url="https://onedev.example.test",
+                credentials=OneDevCredentials("bot", "tok"),
+            ),
+            opener=router.open,
         )
+        report = run_probe(
+            ProbeTargets(
+                base_url="https://onedev.example.test",
+                project_path="acme/demo",
+                pr_number=3,
+            ),
+            OneDevCredentials("bot", "tok"),
+            client=client,
+        )
+        self.assertEqual(report["status"], "PARTIAL")
+        self.assertEqual(report["linked_issue_coverage"], "partial")
 
 
 class ProbeCliTest(unittest.TestCase):
@@ -189,8 +309,7 @@ class ProbeCliTest(unittest.TestCase):
         self.assertEqual(ctx.exception.code, 0)
         out = stdout.getvalue()
         self.assertIn("--project-path", out)
-        self.assertIn("--pr-number", out)
-        self.assertIn("OAR_ONEDEV", out)
+        self.assertIn("--allow-http", out)
 
     def test_missing_env_exits(self) -> None:
         saved = {

@@ -5,13 +5,14 @@ help. Endpoint shapes and response fields are **not** verified against an
 internal 16.5.8 instance until ``oar onedev-probe`` is run there. Do not
 treat this module as a verified contract.
 
-Stdlib only: ``urllib``, ``json``, ``ssl``, ``base64``.
+Stdlib only: ``urllib``, ``json``, ``ssl``, ``base64``, ``re``.
 """
 
 from __future__ import annotations
 
 import base64
 import json
+import re
 import ssl
 import urllib.error
 import urllib.parse
@@ -29,6 +30,42 @@ API_PREFIX = "/~api"
 VERSION_PATH_16_5 = "/version/server"
 VERSION_PATH_17 = "/server/version"
 
+# Bound reads so error pages / huge payloads cannot exhaust memory.
+MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+MAX_ERROR_BODY_BYTES = 4096
+
+# Git object id (sha-1 or sha-256 hex).
+_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}([0-9a-fA-F]{24})?$")
+_VERSION_RE = re.compile(r"^[0-9]+(\.[0-9]+){1,3}([.-][A-Za-z0-9._+-]+)?$")
+
+# Allowlisted JSON object keys when reporting field shapes (no arbitrary keys).
+_SHAPE_KEY_ALLOWLIST = frozenset(
+    {
+        "id",
+        "number",
+        "path",
+        "name",
+        "key",
+        "status",
+        "baseCommitHash",
+        "headCommitHash",
+        "targetHeadCommitHash",
+        "mergeCommitHash",
+        "mergeStrategy",
+        "targetProjectId",
+        "sourceProjectId",
+        "targetBranch",
+        "sourceBranch",
+        "requestId",
+        "userId",
+        "date",
+        "submitDate",
+        "revisionCount",
+        "commentCount",
+        "workInProgress",
+    }
+)
+
 
 @dataclass(frozen=True)
 class OneDevCredentials:
@@ -43,6 +80,12 @@ class OneDevCredentials:
         if not self.token:
             raise ValueError("OneDev token/password must be non-empty")
 
+    def __repr__(self) -> str:
+        return (
+            f"OneDevCredentials(username={self.username!r}, "
+            f"token={'***' if self.token else ''})"
+        )
+
 
 @dataclass(frozen=True)
 class OneDevClientConfig:
@@ -52,13 +95,18 @@ class OneDevClientConfig:
     credentials: OneDevCredentials
     timeout_s: float = 30.0
     verify_tls: bool = True
+    allow_http: bool = False
     user_agent: str = "oar-onedev-client/0.1"
+    max_response_bytes: int = MAX_RESPONSE_BYTES
 
     def __post_init__(self) -> None:
         if not self.base_url:
             raise ValueError("OneDev base_url must be non-empty")
         if self.timeout_s <= 0:
             raise ValueError("timeout_s must be positive")
+        if self.max_response_bytes <= 0:
+            raise ValueError("max_response_bytes must be positive")
+        validate_base_url(self.base_url, allow_http=self.allow_http)
 
 
 class OneDevError(Exception):
@@ -82,10 +130,9 @@ class OneDevError(Exception):
         self.__cause__ = cause
 
     def public_dict(self) -> dict[str, Any]:
-        """Safe diagnostic fields (no credentials, bodies, or raw prompts)."""
+        """Allowlisted diagnostics only (no bodies, hosts, or secrets)."""
         return {
             "error": self.__class__.__name__,
-            "message": str(self),
             "stage": self.stage,
             "http_status": self.http_status,
             "method": self.method,
@@ -106,6 +153,10 @@ class OneDevTimeoutError(OneDevError):
     """Request timed out."""
 
 
+class OneDevRedirectError(OneDevError):
+    """HTTP redirect rejected (Authorization must not follow off-origin)."""
+
+
 def redact_secrets(text: str, secrets: Sequence[str]) -> str:
     """Replace known secret substrings in diagnostic text."""
     redacted = text
@@ -113,6 +164,23 @@ def redact_secrets(text: str, secrets: Sequence[str]) -> str:
         if secret:
             redacted = redacted.replace(secret, "***")
     return redacted
+
+
+def validate_base_url(base_url: str, *, allow_http: bool = False) -> urllib.parse.ParseResult:
+    """Require absolute http(s) URL; HTTPS by default (no silent downgrade)."""
+    parsed = urllib.parse.urlparse(base_url.strip())
+    if parsed.scheme not in ("https", "http"):
+        raise ValueError("OneDev base_url must use https (or http only if allow_http)")
+    if parsed.scheme == "http" and not allow_http:
+        raise ValueError(
+            "OneDev base_url must be https; pass allow_http=True only for "
+            "explicit local/lab testing (no silent TLS downgrade)"
+        )
+    if not parsed.netloc:
+        raise ValueError("OneDev base_url must include a host")
+    if parsed.username or parsed.password:
+        raise ValueError("OneDev base_url must not embed credentials")
+    return parsed
 
 
 def _normalize_base_url(base_url: str) -> str:
@@ -125,18 +193,71 @@ def _join_api(base_url: str, path: str) -> str:
     return _normalize_base_url(base_url) + API_PREFIX + path
 
 
+def is_git_sha(value: Any) -> bool:
+    return isinstance(value, str) and bool(_SHA_RE.fullmatch(value))
+
+
+def is_version_string(value: Any) -> bool:
+    return isinstance(value, str) and bool(_VERSION_RE.fullmatch(value.strip()))
+
+
+def require_int_id(value: Any, *, stage: str, path: str, field: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        if isinstance(value, str) and value.isdigit():
+            return int(value)
+        raise OneDevError(
+            f"Malformed {field}: expected int id",
+            stage=stage,
+            path=path,
+        )
+    if value < 0:
+        raise OneDevError(
+            f"Malformed {field}: negative id",
+            stage=stage,
+            path=path,
+        )
+    return value
+
+
+def _read_bounded(stream: Any, limit: int) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = stream.read(min(65536, limit - total + 1))
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > limit:
+            raise OneDevError(
+                f"Response exceeded {limit} bytes",
+                stage="onedev_http_read",
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 UrlOpener = Callable[[Request, float | None], Any]
 
 
+class _RejectRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Never follow redirects: Authorization must not leave the request URL."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
+        # Returning None keeps the original HTTPError (3xx) for the caller.
+        return None
+
+
 def _default_opener(verify_tls: bool) -> UrlOpener:
-    context: ssl.SSLContext | None
-    if verify_tls:
-        context = ssl.create_default_context()
-    else:
-        context = ssl._create_unverified_context()  # noqa: SLF001 — explicit opt-out
+    context = (
+        ssl.create_default_context()
+        if verify_tls
+        else ssl._create_unverified_context()  # noqa: SLF001 — explicit opt-out
+    )
+    https_handler = urllib.request.HTTPSHandler(context=context)
+    opener = urllib.request.build_opener(https_handler, _RejectRedirectHandler)
 
     def open_url(request: Request, timeout: float | None) -> Any:
-        return urllib.request.urlopen(request, timeout=timeout, context=context)
+        return opener.open(request, timeout=timeout)
 
     return open_url
 
@@ -171,22 +292,21 @@ class OneDevClient:
         query: Mapping[str, str | int] | None = None,
         body: Any | None = None,
         expect_json: bool = True,
+        allow_empty: bool = False,
         stage: str = "onedev_http",
     ) -> Any:
         """Perform an authenticated JSON request under ``/~api``.
 
         ``path`` is API-relative (for example ``/pulls/1``), not a full URL.
+        Redirects are rejected. Error bodies are never copied into messages.
         """
         url = _join_api(self._config.base_url, path)
         if query:
-            # OneDev query strings often need raw query DSL; encode values.
-            pairs = [
-                (str(k), str(v)) for k, v in query.items() if v is not None
-            ]
+            pairs = [(str(k), str(v)) for k, v in query.items() if v is not None]
             url = url + "?" + urllib.parse.urlencode(pairs, doseq=True)
 
         headers: MutableMapping[str, str] = {
-            "Accept": "application/json, text/plain;q=0.9,*/*;q=0.8",
+            "Accept": "application/json",
             "User-Agent": self._config.user_agent,
             "Authorization": self._auth_header(),
         }
@@ -199,18 +319,35 @@ class OneDevClient:
         try:
             with self._opener(request, self._config.timeout_s) as response:
                 status = getattr(response, "status", None) or response.getcode()
-                raw = response.read()
+                if status in (301, 302, 303, 307, 308):
+                    raise OneDevRedirectError(
+                        f"OneDev redirect rejected for {method.upper()} {path}",
+                        stage=stage,
+                        http_status=int(status),
+                        method=method.upper(),
+                        path=path,
+                    )
+                raw = _read_bounded(response, self._config.max_response_bytes)
+        except OneDevError:
+            raise
         except urllib.error.HTTPError as exc:
-            err_body = ""
+            # Drain/bound error body then discard — never embed in diagnostics.
             try:
-                err_body = exc.read().decode("utf-8", errors="replace")
-            except Exception:  # noqa: BLE001 — best-effort diagnostics only
-                err_body = ""
-            message = redact_secrets(
-                f"OneDev HTTP {exc.code} for {method.upper()} {path}"
-                + (f": {err_body.strip()}" if err_body.strip() else ""),
-                self._secrets,
-            )
+                _read_bounded(exc, MAX_ERROR_BODY_BYTES)
+            except OneDevError:
+                pass
+            except Exception:  # noqa: BLE001
+                pass
+            if exc.code in (301, 302, 303, 307, 308):
+                raise OneDevRedirectError(
+                    f"OneDev redirect rejected for {method.upper()} {path}",
+                    stage=stage,
+                    http_status=exc.code,
+                    method=method.upper(),
+                    path=path,
+                    cause=exc,
+                ) from exc
+            message = f"OneDev HTTP {exc.code} for {method.upper()} {path}"
             if exc.code in (401, 403):
                 raise OneDevAuthError(
                     message,
@@ -258,10 +395,15 @@ class OneDevClient:
                     cause=exc,
                 ) from exc
             raise OneDevError(
-                redact_secrets(
-                    f"OneDev transport error for {method.upper()} {path}: {exc}",
-                    self._secrets,
-                ),
+                f"OneDev transport error for {method.upper()} {path}",
+                stage=stage,
+                method=method.upper(),
+                path=path,
+                cause=exc,
+            ) from exc
+        except OSError as exc:
+            raise OneDevError(
+                f"OneDev OS error for {method.upper()} {path}",
                 stage=stage,
                 method=method.upper(),
                 path=path,
@@ -272,18 +414,41 @@ class OneDevClient:
             return raw.decode("utf-8", errors="replace")
 
         if not raw:
-            return None
+            if allow_empty:
+                return None
+            raise OneDevError(
+                f"Empty JSON response for {method.upper()} {path}",
+                stage=stage,
+                http_status=int(status) if status is not None else None,
+                method=method.upper(),
+                path=path,
+            )
+
         try:
             text = raw.decode("utf-8")
-            # Version endpoints may return a JSON string or bare text.
-            try:
-                return json.loads(text)
-            except json.JSONDecodeError:
-                stripped = text.strip()
-                if stripped.startswith('"') and stripped.endswith('"'):
-                    raise
-                return stripped
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        except UnicodeDecodeError as exc:
+            raise OneDevError(
+                f"OneDev response was not UTF-8 for {method.upper()} {path}",
+                stage=stage,
+                http_status=int(status) if status is not None else None,
+                method=method.upper(),
+                path=path,
+                cause=exc,
+            ) from exc
+
+        stripped = text.lstrip()
+        if stripped[:1] not in "{[\"0123456789-tfn":
+            # Reject HTML/plain-text error pages posing as JSON.
+            raise OneDevError(
+                f"OneDev response was not JSON for {method.upper()} {path}",
+                stage=stage,
+                http_status=int(status) if status is not None else None,
+                method=method.upper(),
+                path=path,
+            )
+        try:
+            return json.loads(text)
+        except json.JSONDecodeError as exc:
             raise OneDevError(
                 f"OneDev response was not valid JSON for {method.upper()} {path}",
                 stage=stage,
@@ -300,16 +465,16 @@ class OneDevClient:
         value = self.request(
             "GET", VERSION_PATH_16_5, stage="onedev_server_version"
         )
-        if isinstance(value, str):
-            return value
+        if is_version_string(value):
+            return str(value).strip()
         raise OneDevError(
-            "Unexpected server version payload type",
+            "Unexpected or malformed server version payload",
             stage="onedev_server_version",
             path=VERSION_PATH_16_5,
         )
 
     def probe_version_endpoints(self) -> dict[str, Any]:
-        """Try 16.5.8 and 17.x version paths; record outcomes without failing."""
+        """Try 16.5.8 and 17.x version paths; record allowlisted outcomes."""
         results: dict[str, Any] = {}
         for label, path in (
             ("16.5.x", VERSION_PATH_16_5),
@@ -317,13 +482,17 @@ class OneDevClient:
         ):
             try:
                 value = self.request("GET", path, stage="onedev_version_probe")
+                ok = is_version_string(value)
                 results[label] = {
                     "path": path,
-                    "ok": True,
+                    "ok": ok,
                     "http_status": 200,
                     "value_type": type(value).__name__,
-                    "value": value if isinstance(value, str) else None,
+                    "version_shape_ok": ok,
                 }
+                if not ok:
+                    results[label]["error"] = "OneDevError"
+                    results[label]["stage"] = "onedev_version_probe"
             except OneDevError as exc:
                 results[label] = {
                     "path": path,
@@ -336,31 +505,27 @@ class OneDevClient:
 
     def get_project_id(self, project_path: str) -> int:
         encoded = urllib.parse.quote(project_path, safe="/")
-        value = self.request(
-            "GET",
-            f"/projects/ids/{encoded}",
-            stage="onedev_project_id",
-        )
-        if isinstance(value, int):
-            return value
-        if isinstance(value, str) and value.isdigit():
-            return int(value)
-        raise OneDevError(
-            "Unexpected project id payload",
-            stage="onedev_project_id",
-            path=f"/projects/ids/{project_path}",
+        path = f"/projects/ids/{encoded}"
+        value = self.request("GET", path, stage="onedev_project_id")
+        return require_int_id(
+            value, stage="onedev_project_id", path="/projects/ids/{path}", field="project_id"
         )
 
     def get_project(self, project_id: int) -> dict[str, Any]:
-        value = self.request(
-            "GET", f"/projects/{project_id}", stage="onedev_project"
-        )
+        path = f"/projects/{project_id}"
+        value = self.request("GET", path, stage="onedev_project")
         if not isinstance(value, dict):
             raise OneDevError(
                 "Unexpected project payload",
                 stage="onedev_project",
-                path=f"/projects/{project_id}",
+                path="/projects/{projectId}",
             )
+        require_int_id(
+            value.get("id"),
+            stage="onedev_project",
+            path="/projects/{projectId}",
+            field="id",
+        )
         return value
 
     # --- Pull requests ----------------------------------------------------
@@ -384,14 +549,28 @@ class OneDevClient:
                 stage="onedev_pr_query",
                 path="/pulls",
             )
-        return value
+        rows: list[dict[str, Any]] = []
+        for item in value:
+            if not isinstance(item, dict):
+                raise OneDevError(
+                    "Malformed pull request row",
+                    stage="onedev_pr_query",
+                    path="/pulls",
+                )
+            rows.append(item)
+        return rows
 
     def find_pull_request_by_number(
-        self, project_path: str, number: int
+        self,
+        project_path: str,
+        number: int,
+        *,
+        expected_project_id: int | None = None,
     ) -> dict[str, Any]:
         """Resolve UI PR number to internal id via Number query.
 
-        Query form from 16.5.8 help: ``"Number" is "path/to/project#100"``.
+        Validates returned ``number`` and optional ``targetProjectId`` before
+        any write path uses the id.
         """
         query = f'"Number" is "{project_path}#{number}"'
         rows = self.query_pull_requests(query, offset=0, count=10)
@@ -410,12 +589,41 @@ class OneDevClient:
                 path="/pulls",
             )
         row = rows[0]
-        if not isinstance(row, dict):
+        request_id = require_int_id(
+            row.get("id"),
+            stage="onedev_pr_resolve",
+            path="/pulls",
+            field="id",
+        )
+        row_number = require_int_id(
+            row.get("number"),
+            stage="onedev_pr_resolve",
+            path="/pulls",
+            field="number",
+        )
+        if row_number != number:
             raise OneDevError(
-                "Unexpected pull request row type",
+                "Pull request number mismatch after resolve",
                 stage="onedev_pr_resolve",
                 path="/pulls",
             )
+        if expected_project_id is not None:
+            target_project_id = require_int_id(
+                row.get("targetProjectId"),
+                stage="onedev_pr_resolve",
+                path="/pulls",
+                field="targetProjectId",
+            )
+            if target_project_id != expected_project_id:
+                raise OneDevError(
+                    "Pull request target project mismatch after resolve",
+                    stage="onedev_pr_resolve",
+                    path="/pulls",
+                )
+        # Ensure callers always see normalized id.
+        row = dict(row)
+        row["id"] = request_id
+        row["number"] = row_number
         return row
 
     def get_pull_request(self, request_id: int) -> dict[str, Any]:
@@ -426,7 +634,19 @@ class OneDevClient:
             raise OneDevError(
                 "Unexpected pull request payload",
                 stage="onedev_pr_get",
-                path=f"/pulls/{request_id}",
+                path="/pulls/{requestId}",
+            )
+        got_id = require_int_id(
+            value.get("id"),
+            stage="onedev_pr_get",
+            path="/pulls/{requestId}",
+            field="id",
+        )
+        if got_id != request_id:
+            raise OneDevError(
+                "Pull request id mismatch",
+                stage="onedev_pr_get",
+                path="/pulls/{requestId}",
             )
         return value
 
@@ -438,15 +658,25 @@ class OneDevClient:
             raise OneDevError(
                 "Unexpected pull request updates payload",
                 stage="onedev_pr_updates",
-                path=f"/pulls/{request_id}/updates",
+                path="/pulls/{requestId}/updates",
             )
-        return value
+        rows: list[dict[str, Any]] = []
+        for item in value:
+            if not isinstance(item, dict):
+                raise OneDevError(
+                    "Malformed pull request update row",
+                    stage="onedev_pr_updates",
+                    path="/pulls/{requestId}/updates",
+                )
+            rows.append(item)
+        return rows
 
     def get_merge_preview(self, request_id: int) -> dict[str, Any] | None:
         value = self.request(
             "GET",
             f"/pulls/{request_id}/merge-preview",
             stage="onedev_pr_merge_preview",
+            allow_empty=True,
         )
         if value is None:
             return None
@@ -454,7 +684,7 @@ class OneDevClient:
             raise OneDevError(
                 "Unexpected merge preview payload",
                 stage="onedev_pr_merge_preview",
-                path=f"/pulls/{request_id}/merge-preview",
+                path="/pulls/{requestId}/merge-preview",
             )
         return value
 
@@ -466,9 +696,18 @@ class OneDevClient:
             raise OneDevError(
                 "Unexpected comments payload",
                 stage="onedev_pr_comments",
-                path=f"/pulls/{request_id}/comments",
+                path="/pulls/{requestId}/comments",
             )
-        return value
+        rows: list[dict[str, Any]] = []
+        for item in value:
+            if not isinstance(item, dict):
+                raise OneDevError(
+                    "Malformed comment row",
+                    stage="onedev_pr_comments",
+                    path="/pulls/{requestId}/comments",
+                )
+            rows.append(item)
+        return rows
 
     def get_fixed_issue_ids(self, request_id: int) -> list[int]:
         value = self.request(
@@ -480,9 +719,17 @@ class OneDevClient:
             raise OneDevError(
                 "Unexpected fixed-issue-ids payload",
                 stage="onedev_pr_fixed_issues",
-                path=f"/pulls/{request_id}/fixed-issue-ids",
+                path="/pulls/{requestId}/fixed-issue-ids",
             )
-        return [int(x) for x in value]
+        return [
+            require_int_id(
+                x,
+                stage="onedev_pr_fixed_issues",
+                path="/pulls/{requestId}/fixed-issue-ids",
+                field="issue_id",
+            )
+            for x in value
+        ]
 
     def create_pull_request_comment(
         self,
@@ -504,24 +751,29 @@ class OneDevClient:
             body=body,
             stage="onedev_pr_comment_create",
         )
-        if isinstance(value, int):
-            return value
-        if isinstance(value, str) and value.isdigit():
-            return int(value)
-        raise OneDevError(
-            "Unexpected create-comment payload",
+        return require_int_id(
+            value,
             stage="onedev_pr_comment_create",
             path="/pull-request-comments",
+            field="comment_id",
         )
 
     def update_pull_request_comment(self, comment_id: int, content: str) -> None:
         """Update comment content (16.5.8: POST body is a JSON string)."""
-        self.request(
+        value = self.request(
             "POST",
             f"/pull-request-comments/{comment_id}",
             body=content,
             stage="onedev_pr_comment_update",
+            allow_empty=True,
         )
+        # 16.5.8 documents no response body; reject unexpected payloads.
+        if value is not None:
+            raise OneDevError(
+                "Unexpected update-comment payload",
+                stage="onedev_pr_comment_update",
+                path="/pull-request-comments/{commentId}",
+            )
 
     def get_pull_request_comment(self, comment_id: int) -> dict[str, Any]:
         value = self.request(
@@ -533,7 +785,19 @@ class OneDevClient:
             raise OneDevError(
                 "Unexpected comment payload",
                 stage="onedev_pr_comment_get",
-                path=f"/pull-request-comments/{comment_id}",
+                path="/pull-request-comments/{commentId}",
+            )
+        got = require_int_id(
+            value.get("id"),
+            stage="onedev_pr_comment_get",
+            path="/pull-request-comments/{commentId}",
+            field="id",
+        )
+        if got != comment_id:
+            raise OneDevError(
+                "Comment id mismatch",
+                stage="onedev_pr_comment_get",
+                path="/pull-request-comments/{commentId}",
             )
         return value
 
@@ -545,7 +809,7 @@ class OneDevClient:
             raise OneDevError(
                 "Unexpected issue payload",
                 stage="onedev_issue",
-                path=f"/issues/{issue_id}",
+                path="/issues/{issueId}",
             )
         return value
 
@@ -557,7 +821,7 @@ class OneDevClient:
             raise OneDevError(
                 "Unexpected issue pulls payload",
                 stage="onedev_issue_pulls",
-                path=f"/issues/{issue_id}/pulls",
+                path="/issues/{issueId}/pulls",
             )
         return value
 
@@ -569,41 +833,82 @@ class OneDevClient:
             raise OneDevError(
                 "Unexpected issue links payload",
                 stage="onedev_issue_links",
-                path=f"/issues/{issue_id}/links",
+                path="/issues/{issueId}/links",
             )
         return value
 
 
-def extract_commit_identity(pr: Mapping[str, Any], updates: Sequence[Mapping[str, Any]]) -> dict[str, str | None]:
+def _update_sort_key(update: Mapping[str, Any]) -> tuple[int, str, int]:
+    """Order updates: prefer numeric id, then date, then stable fallback.
+
+    16.5.8 ``getSortedUpdates`` is chronological; without a live probe we
+    treat ascending ``id`` as the best available proxy, then ``date``.
+    """
+    raw_id = update.get("id")
+    uid = raw_id if isinstance(raw_id, int) and not isinstance(raw_id, bool) else -1
+    date = update.get("date")
+    date_s = date if isinstance(date, str) else ""
+    return (uid, date_s, id(update) % 10_000_000)
+
+
+def extract_commit_identity(
+    pr: Mapping[str, Any], updates: Sequence[Mapping[str, Any]]
+) -> dict[str, str]:
     """Map provisional fields to source / target / merge-base SHAs.
 
-    From 16.5.8 source:
-    - merge base: PR ``baseCommitHash``
-    - source tip: latest update ``headCommitHash``
-    - target tip: latest update ``targetHeadCommitHash``
+    Fail closed if any SHA is missing or malformed. Latest update is the
+    highest ``id`` (then ``date``), not ``updates[-1]`` list order.
     """
     base = pr.get("baseCommitHash")
-    source = None
-    target = None
-    if updates:
-        latest = updates[-1]
-        source = latest.get("headCommitHash")
-        target = latest.get("targetHeadCommitHash")
+    if not is_git_sha(base):
+        raise OneDevError(
+            "Missing or invalid merge-base SHA (baseCommitHash)",
+            stage="onedev_commit_identity",
+            path="/pulls/{requestId}",
+        )
+    if not updates:
+        raise OneDevError(
+            "No pull request updates available for source/target SHAs",
+            stage="onedev_commit_identity",
+            path="/pulls/{requestId}/updates",
+        )
+    latest = sorted(updates, key=_update_sort_key)[-1]
+    source = latest.get("headCommitHash")
+    target = latest.get("targetHeadCommitHash")
+    if not is_git_sha(source):
+        raise OneDevError(
+            "Missing or invalid source SHA (headCommitHash)",
+            stage="onedev_commit_identity",
+            path="/pulls/{requestId}/updates",
+        )
+    if not is_git_sha(target):
+        raise OneDevError(
+            "Missing or invalid target SHA (targetHeadCommitHash)",
+            stage="onedev_commit_identity",
+            path="/pulls/{requestId}/updates",
+        )
     return {
-        "merge_base_sha": str(base) if base else None,
-        "source_sha": str(source) if source else None,
-        "target_sha": str(target) if target else None,
+        "merge_base_sha": str(base),
+        "source_sha": str(source),
+        "target_sha": str(target),
     }
 
 
 def sanitize_keys_only(payload: Any, *, max_depth: int = 4) -> Any:
-    """Return structure with keys and value types only (no enterprise text)."""
+    """Return allowlisted keys with value types only (no enterprise text)."""
 
     def walk(node: Any, depth: int) -> Any:
         if depth <= 0:
             return type(node).__name__
         if isinstance(node, dict):
-            return {str(k): walk(v, depth - 1) for k, v in node.items()}
+            out: dict[str, Any] = {}
+            for key, value in node.items():
+                key_s = str(key)
+                if key_s in _SHAPE_KEY_ALLOWLIST:
+                    out[key_s] = walk(value, depth - 1)
+                else:
+                    out["<redacted_key>"] = type(value).__name__
+            return out
         if isinstance(node, list):
             if not node:
                 return []

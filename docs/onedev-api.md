@@ -15,7 +15,10 @@ Sources used to draft the client (not a substitute for an internal probe):
 ## Authentication
 
 HTTP Basic Auth: username + password **or access token** (required when 2FA
-is enabled). TLS verification is on by default in the OAR client.
+is enabled). TLS verification is on by default. Base URL must be `https://`
+unless `--allow-http` / `allow_http=True` is set explicitly (lab only; no
+silent TLS downgrade). HTTP redirects are **rejected** so the Authorization
+header is never forwarded to another origin.
 
 Trusted configuration only (never from PR content):
 
@@ -24,6 +27,10 @@ Trusted configuration only (never from PR content):
 | `OAR_ONEDEV_URL` | Base URL, e.g. `https://onedev.example.internal` |
 | `OAR_ONEDEV_USER` | Bot username |
 | `OAR_ONEDEV_TOKEN` | Access token (or password) |
+
+Probe reports are allowlisted: statuses, path templates, field-key shapes,
+SHA presence/lengths. They omit host, raw version strings, full SHAs, HTTP
+error bodies, and enterprise text.
 
 ## API prefix
 

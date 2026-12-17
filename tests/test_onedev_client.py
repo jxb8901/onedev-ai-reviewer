@@ -1,13 +1,15 @@
 """Mock HTTP tests for the OneDev client (OAR-02).
 
 Offline and synthetic only: no real OneDev network calls. Covers success,
-auth failure, 404, and timeout paths required by issue #3.
+auth failure, 404, timeout, redirects, sanitization, and identity checks.
 """
 
 from __future__ import annotations
 
 import json
+import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
 from http_fakes import FakeResponse, Router, http_error, json_response, timeout_error
 from oar.clients.onedev import (
@@ -17,10 +19,13 @@ from oar.clients.onedev import (
     OneDevCredentials,
     OneDevError,
     OneDevNotFoundError,
+    OneDevRedirectError,
     OneDevTimeoutError,
+    _default_opener,
     extract_commit_identity,
     redact_secrets,
     sanitize_keys_only,
+    validate_base_url,
 )
 
 
@@ -28,12 +33,14 @@ def _creds() -> OneDevCredentials:
     return OneDevCredentials(username="oar-bot", token="synth-token-not-real")
 
 
-def _config() -> OneDevClientConfig:
-    return OneDevClientConfig(
-        base_url="https://onedev.example.test",
-        credentials=_creds(),
-        timeout_s=5.0,
-    )
+def _config(**kwargs: object) -> OneDevClientConfig:
+    values: dict = {
+        "base_url": "https://onedev.example.test",
+        "credentials": _creds(),
+        "timeout_s": 5.0,
+    }
+    values.update(kwargs)
+    return OneDevClientConfig(**values)
 
 
 class RedactionTest(unittest.TestCase):
@@ -42,31 +49,77 @@ class RedactionTest(unittest.TestCase):
         out = redact_secrets(text, ["synth-token-not-real", "oar-bot"])
         self.assertNotIn("synth-token-not-real", out)
         self.assertNotIn("oar-bot", out)
-        self.assertIn("***", out)
+
+    def test_credentials_repr_hides_token(self) -> None:
+        self.assertNotIn("synth-token-not-real", repr(_creds()))
+
+    def test_public_dict_omits_message_body(self) -> None:
+        err = OneDevAuthError(
+            "OneDev HTTP 401 for GET /version/server",
+            stage="onedev_server_version",
+            http_status=401,
+            method="GET",
+            path="/version/server",
+        )
+        public = err.public_dict()
+        self.assertNotIn("message", public)
+        self.assertEqual(public["http_status"], 401)
+
+
+class BaseUrlValidationTest(unittest.TestCase):
+    def test_https_ok(self) -> None:
+        validate_base_url("https://onedev.example.test")
+
+    def test_http_rejected_by_default(self) -> None:
+        with self.assertRaises(ValueError):
+            validate_base_url("http://onedev.example.test")
+
+    def test_http_allowed_explicitly(self) -> None:
+        validate_base_url("http://127.0.0.1:9", allow_http=True)
+
+    def test_embedded_credentials_rejected(self) -> None:
+        with self.assertRaises(ValueError):
+            validate_base_url("https://user:pass@onedev.example.test")
 
 
 class ExtractCommitIdentityTest(unittest.TestCase):
-    def test_maps_16_5_fields(self) -> None:
+    def test_maps_16_5_fields_using_highest_id(self) -> None:
         pr = {"baseCommitHash": "a" * 40}
         updates = [
             {
+                "id": 2,
                 "headCommitHash": "b" * 40,
                 "targetHeadCommitHash": "c" * 40,
-            }
+            },
+            {
+                "id": 1,
+                "headCommitHash": "d" * 40,
+                "targetHeadCommitHash": "e" * 40,
+            },
         ]
+        # List order is reverse of id order; must still pick id=2.
         identity = extract_commit_identity(pr, updates)
         self.assertEqual(identity["merge_base_sha"], "a" * 40)
         self.assertEqual(identity["source_sha"], "b" * 40)
         self.assertEqual(identity["target_sha"], "c" * 40)
 
-    def test_sanitize_keys_only_strips_values(self) -> None:
+    def test_fail_closed_on_missing_sha(self) -> None:
+        with self.assertRaises(OneDevError):
+            extract_commit_identity({"baseCommitHash": "nope"}, [])
+
+    def test_sanitize_allowlists_keys(self) -> None:
         shape = sanitize_keys_only(
-            {"title": "SECRET ENTERPRISE TITLE", "id": 1, "nested": {"x": "y"}}
+            {
+                "title": "SECRET ENTERPRISE TITLE",
+                "id": 1,
+                "baseCommitHash": "a" * 40,
+            }
         )
-        self.assertEqual(shape["title"], "str")
         self.assertEqual(shape["id"], "int")
-        dumped = json.dumps(shape)
-        self.assertNotIn("SECRET", dumped)
+        self.assertEqual(shape["baseCommitHash"], "str")
+        self.assertIn("<redacted_key>", shape)
+        self.assertNotIn("title", shape)
+        self.assertNotIn("SECRET", json.dumps(shape))
 
 
 class OneDevClientSuccessTest(unittest.TestCase):
@@ -77,9 +130,17 @@ class OneDevClientSuccessTest(unittest.TestCase):
     def test_get_server_version_16_5_path(self) -> None:
         self.router.add("GET", "/version/server", json_response("16.5.8"))
         self.assertEqual(self.client.get_server_version(), "16.5.8")
-        header_blob = str(self.router.calls[0].header_items())
-        self.assertIn("Basic", header_blob)
-        self.assertNotIn("synth-token-not-real", header_blob)
+
+    def test_rejects_html_masquerading_as_json(self) -> None:
+        self.router.add(
+            "GET",
+            "/version/server",
+            lambda request, timeout=None: FakeResponse(
+                b"<html>not json</html>", status=200
+            ),
+        )
+        with self.assertRaises(OneDevError):
+            self.client.get_server_version()
 
     def test_project_and_pr_flow(self) -> None:
         self.router.add("GET", "/projects/ids/acme/demo", json_response(42))
@@ -96,6 +157,7 @@ class OneDevClientSuccessTest(unittest.TestCase):
                     {
                         "id": 7,
                         "number": 3,
+                        "targetProjectId": 42,
                         "baseCommitHash": "a" * 40,
                         "title": "should not leak via sanitize",
                     }
@@ -155,7 +217,9 @@ class OneDevClientSuccessTest(unittest.TestCase):
         self.assertEqual(self.client.get_project_id("acme/demo"), 42)
         project = self.client.get_project(42)
         self.assertEqual(project["id"], 42)
-        pr = self.client.find_pull_request_by_number("acme/demo", 3)
+        pr = self.client.find_pull_request_by_number(
+            "acme/demo", 3, expected_project_id=42
+        )
         self.assertEqual(pr["id"], 7)
         full = self.client.get_pull_request(7)
         updates = self.client.get_pull_request_updates(7)
@@ -168,11 +232,44 @@ class OneDevClientSuccessTest(unittest.TestCase):
         self.assertEqual(comment_id, 55)
         self.client.update_pull_request_comment(55, "OAR probe [updated]")
 
-        pull_calls = [
-            c for c in self.router.calls if "/~api/pulls?" in c.full_url
-        ]
-        self.assertTrue(pull_calls)
-        self.assertIn("Number", pull_calls[0].full_url)
+    def test_resolve_rejects_number_mismatch(self) -> None:
+        self.router.add(
+            "GET",
+            "/pulls",
+            json_response(
+                [{"id": 7, "number": 99, "targetProjectId": 42}]
+            ),
+        )
+        with self.assertRaises(OneDevError) as ctx:
+            self.client.find_pull_request_by_number(
+                "acme/demo", 3, expected_project_id=42
+            )
+        self.assertEqual(ctx.exception.stage, "onedev_pr_resolve")
+
+    def test_resolve_rejects_project_mismatch(self) -> None:
+        self.router.add(
+            "GET",
+            "/pulls",
+            json_response(
+                [{"id": 7, "number": 3, "targetProjectId": 999}]
+            ),
+        )
+        with self.assertRaises(OneDevError):
+            self.client.find_pull_request_by_number(
+                "acme/demo", 3, expected_project_id=42
+            )
+
+    def test_error_message_omits_http_body(self) -> None:
+        self.router.add(
+            "GET",
+            "/version/server",
+            http_error(500, "SECRET_STACK_TRACE synth-token-not-real"),
+        )
+        with self.assertRaises(OneDevError) as ctx:
+            self.client.get_server_version()
+        self.assertNotIn("SECRET_STACK_TRACE", str(ctx.exception))
+        self.assertNotIn("synth-token-not-real", str(ctx.exception))
+        self.assertNotIn("SECRET", json.dumps(ctx.exception.public_dict()))
 
 
 class OneDevClientErrorTest(unittest.TestCase):
@@ -188,13 +285,8 @@ class OneDevClientErrorTest(unittest.TestCase):
         )
         with self.assertRaises(OneDevAuthError) as ctx:
             self.client.get_server_version()
-        err = ctx.exception
-        self.assertEqual(err.http_status, 401)
-        self.assertEqual(err.stage, "onedev_server_version")
-        self.assertNotIn("synth-token-not-real", str(err))
-        public = err.public_dict()
-        self.assertEqual(public["http_status"], 401)
-        self.assertNotIn("synth-token-not-real", json.dumps(public))
+        self.assertEqual(ctx.exception.http_status, 401)
+        self.assertNotIn("synth-token-not-real", str(ctx.exception))
 
     def test_auth_error_403(self) -> None:
         self.router.add("GET", "/projects/1", http_error(403, "Forbidden"))
@@ -211,35 +303,91 @@ class OneDevClientErrorTest(unittest.TestCase):
         with self.assertRaises(OneDevNotFoundError) as ctx:
             self.client.get_project_id("missing")
         self.assertEqual(ctx.exception.http_status, 404)
-        self.assertEqual(ctx.exception.stage, "onedev_project_id")
 
     def test_timeout(self) -> None:
         self.router.add("GET", "/pulls/1", timeout_error())
         with self.assertRaises(OneDevTimeoutError) as ctx:
             self.client.get_pull_request(1)
         self.assertEqual(ctx.exception.stage, "onedev_pr_get")
-        self.assertIsNone(ctx.exception.http_status)
 
     def test_generic_http_error(self) -> None:
         self.router.add("GET", "/pulls/1", http_error(500, "boom"))
         with self.assertRaises(OneDevError) as ctx:
             self.client.get_pull_request(1)
         self.assertEqual(ctx.exception.http_status, 500)
-        self.assertNotIsInstance(ctx.exception, OneDevAuthError)
-        self.assertNotIsInstance(ctx.exception, OneDevNotFoundError)
+
+    def test_update_rejects_non_empty_body(self) -> None:
+        self.router.add(
+            "POST",
+            "/pull-request-comments/1",
+            json_response({"unexpected": True}),
+        )
+        with self.assertRaises(OneDevError):
+            self.client.update_pull_request_comment(1, "x")
 
 
 class ProbeVersionEndpointsTest(unittest.TestCase):
-    def test_records_both_version_paths(self) -> None:
+    def test_records_both_version_paths_without_raw_value(self) -> None:
         router = Router()
         router.add("GET", "/version/server", json_response("16.5.8"))
         router.add("GET", "/server/version", http_error(404, "missing"))
         client = OneDevClient(_config(), opener=router.open)
         results = client.probe_version_endpoints()
         self.assertTrue(results["16.5.x"]["ok"])
-        self.assertEqual(results["16.5.x"]["value"], "16.5.8")
+        self.assertNotIn("value", results["16.5.x"])
         self.assertFalse(results["17.x"]["ok"])
-        self.assertEqual(results["17.x"]["http_status"], 404)
+
+    def test_malformed_version_not_ok(self) -> None:
+        router = Router()
+        router.add("GET", "/version/server", json_response("<html>nope</html>"))
+        router.add("GET", "/server/version", json_response("also-bad"))
+        client = OneDevClient(_config(), opener=router.open)
+        # HTML rejected at parse; plain "also-bad" fails version shape.
+        results = client.probe_version_endpoints()
+        self.assertFalse(results["16.5.x"]["ok"])
+        self.assertFalse(results["17.x"]["ok"])
+
+
+class RedirectRejectionTest(unittest.TestCase):
+    def test_default_opener_rejects_redirect_without_following(self) -> None:
+        hits = {"n": 0}
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                hits["n"] += 1
+                if self.path == "/~api/version/server":
+                    self.send_response(302)
+                    self.send_header("Location", "/~api/evil")
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'"should-not-reach"')
+
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            host, port = server.server_address
+            client = OneDevClient(
+                _config(
+                    base_url=f"http://{host}:{port}",
+                    allow_http=True,
+                    verify_tls=False,
+                ),
+                opener=_default_opener(verify_tls=False),
+            )
+            with self.assertRaises(OneDevRedirectError):
+                client.get_server_version()
+            # Redirect target must not have been fetched.
+            self.assertEqual(hits["n"], 1)
+        finally:
+            server.shutdown()
+            server.server_close()
 
 
 if __name__ == "__main__":

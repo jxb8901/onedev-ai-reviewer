@@ -1,8 +1,8 @@
 """Live OneDev connectivity probe (OAR-02).
 
-Records sanitized endpoint outcomes and field-key shapes. Never prints or
-writes comment bodies, PR titles/descriptions, issue text, tokens, or other
-enterprise content suitable for a public repository.
+Records sanitized endpoint outcomes and allowlisted field-key shapes. Never
+prints or writes comment bodies, PR titles/descriptions, issue text, tokens,
+hosts, full SHAs, raw version strings, or other enterprise content.
 """
 
 from __future__ import annotations
@@ -14,7 +14,6 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
 
 from oar.clients.onedev import (
     OneDevClient,
@@ -40,6 +39,7 @@ class ProbeTargets:
     comment_marker: str = "OAR probe (synthetic)"
     timeout_s: float = 30.0
     verify_tls: bool = True
+    allow_http: bool = False
 
 
 def credentials_from_env(
@@ -68,14 +68,34 @@ def credentials_from_env(
     return url, OneDevCredentials(username=user, token=token)
 
 
-def _host_only(base_url: str) -> str:
-    parsed = urlparse(base_url)
-    return parsed.netloc or "(invalid-url)"
-
-
 def _step(name: str, ok: bool, **detail: Any) -> dict[str, Any]:
-    row = {"step": name, "ok": ok}
-    row.update(detail)
+    allowed = {
+        "http_status",
+        "path",
+        "stage",
+        "error",
+        "cause_type",
+        "method",
+        "project_id_type",
+        "request_id_type",
+        "comment_id_type",
+        "field_shape",
+        "update_count",
+        "comment_count",
+        "count",
+        "present",
+        "has_base_commit_hash",
+        "commit_identity_keys_present",
+        "commit_identity_sha_lengths",
+        "content_matches_marker",
+        "results",
+        "detail",
+        "coverage",
+    }
+    row: dict[str, Any] = {"step": name, "ok": ok}
+    for key, value in detail.items():
+        if key in allowed:
+            row[key] = value
     return row
 
 
@@ -86,12 +106,42 @@ def run_probe(
     client: OneDevClient | None = None,
 ) -> dict[str, Any]:
     """Execute read probe (optional write) and return a sanitized report."""
-    config = OneDevClientConfig(
-        base_url=targets.base_url,
-        credentials=credentials,
-        timeout_s=targets.timeout_s,
-        verify_tls=targets.verify_tls,
-    )
+    try:
+        config = OneDevClientConfig(
+            base_url=targets.base_url,
+            credentials=credentials,
+            timeout_s=targets.timeout_s,
+            verify_tls=targets.verify_tls,
+            allow_http=targets.allow_http,
+        )
+    except ValueError as exc:
+        return {
+            "probe": "onedev",
+            "status": "FAILED",
+            "contract_status": "UNVERIFIED_UNTIL_INTERNAL_PROBE",
+            "target_onedev_version_goal": "16.5.8",
+            "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+            "tls_verify": targets.verify_tls,
+            "project_path_provided": bool(targets.project_path),
+            "pr_number_provided": True,
+            "write_comment_requested": targets.write_comment,
+            "steps": [
+                _step(
+                    "config",
+                    False,
+                    stage="onedev_config",
+                    error="ValueError",
+                    detail="invalid base URL or client configuration",
+                )
+            ],
+            "notes": [
+                "Sanitized report: allowlisted keys and statuses only.",
+                "Public docs must not claim a verified 16.5.8 contract until "
+                "an internal probe succeeds.",
+            ],
+            "config_error_type": type(exc).__name__,
+        }
+
     od = client or OneDevClient(config)
     steps: list[dict[str, Any]] = []
     report: dict[str, Any] = {
@@ -100,29 +150,47 @@ def run_probe(
         "contract_status": "UNVERIFIED_UNTIL_INTERNAL_PROBE",
         "target_onedev_version_goal": "16.5.8",
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
-        "host": _host_only(targets.base_url),
         "tls_verify": targets.verify_tls,
         "project_path_provided": bool(targets.project_path),
-        "pr_number": targets.pr_number,
+        "pr_number_provided": True,
         "write_comment_requested": targets.write_comment,
         "steps": steps,
         "notes": [
-            "Sanitized report: value types and field keys only.",
-            "Do not commit this file if it may contain internal hostnames "
-            "your org considers sensitive; prefer local retention.",
+            "Sanitized report: allowlisted keys, statuses, and shapes only. "
+            "No host, raw version, full SHAs, or enterprise text.",
+            "Do not commit probe output; prefer local retention.",
             "Public docs must not claim a verified 16.5.8 contract until "
             "an internal probe succeeds.",
         ],
     }
 
-    # Version endpoints
+    # Version endpoints — fail closed if neither path yields a version shape.
     version_probe = od.probe_version_endpoints()
-    steps.append(_step("version_endpoints", True, results=version_probe))
-    primary_version = None
-    if version_probe.get("16.5.x", {}).get("ok"):
-        primary_version = version_probe["16.5.x"].get("value")
-    elif version_probe.get("17.x", {}).get("ok"):
-        primary_version = version_probe["17.x"].get("value")
+    version_ok = any(
+        isinstance(row, Mapping) and row.get("ok")
+        for row in version_probe.values()
+    )
+    steps.append(
+        _step(
+            "version_endpoints",
+            version_ok,
+            results={
+                label: {
+                    "path": row.get("path"),
+                    "ok": row.get("ok"),
+                    "http_status": row.get("http_status"),
+                    "version_shape_ok": row.get("version_shape_ok"),
+                    "error": row.get("error"),
+                    "stage": row.get("stage"),
+                }
+                for label, row in version_probe.items()
+                if isinstance(row, Mapping)
+            },
+        )
+    )
+    if version_probe.get("17.x", {}).get("ok") and not version_probe.get(
+        "16.5.x", {}
+    ).get("ok"):
         steps.append(
             _step(
                 "version_path_warning",
@@ -134,7 +202,10 @@ def run_probe(
                 ),
             )
         )
-    report["server_version"] = primary_version
+    report["server_version_obtained"] = version_ok
+    if not version_ok:
+        report["status"] = "FAILED"
+        return report
 
     # Project id + project
     try:
@@ -155,24 +226,31 @@ def run_probe(
 
     try:
         project = od.get_project(project_id)
+        path_ok = project.get("path") == targets.project_path
         steps.append(
             _step(
                 "project_get",
-                True,
+                path_ok,
                 http_status=200,
                 field_shape=sanitize_keys_only(project),
                 path="/projects/{projectId}",
+                detail=None if path_ok else "project path mismatch",
             )
         )
+        if not path_ok:
+            report["status"] = "FAILED"
+            return report
     except OneDevError as exc:
         steps.append(_step("project_get", False, **exc.public_dict()))
         report["status"] = "FAILED"
         return report
 
-    # PR resolve + get
+    # PR resolve + get (validate number + target project before any write)
     try:
         pr_row = od.find_pull_request_by_number(
-            targets.project_path, targets.pr_number
+            targets.project_path,
+            targets.pr_number,
+            expected_project_id=project_id,
         )
         request_id = int(pr_row["id"])
         steps.append(
@@ -182,7 +260,7 @@ def run_probe(
                 http_status=200,
                 request_id_type="int",
                 field_shape=sanitize_keys_only(pr_row),
-                path="/pulls?query=Number...",
+                path="/pulls",
             )
         )
     except OneDevError as exc:
@@ -192,16 +270,25 @@ def run_probe(
 
     try:
         pr = od.get_pull_request(request_id)
+        number_ok = pr.get("number") == targets.pr_number
+        project_ok = pr.get("targetProjectId") == project_id
+        identity_ok = number_ok and project_ok
         steps.append(
             _step(
                 "pr_get",
-                True,
+                identity_ok,
                 http_status=200,
                 field_shape=sanitize_keys_only(pr),
-                has_base_commit_hash="baseCommitHash" in pr,
+                has_base_commit_hash=isinstance(pr.get("baseCommitHash"), str),
                 path="/pulls/{requestId}",
+                detail=None
+                if identity_ok
+                else "PR number or targetProjectId mismatch",
             )
         )
+        if not identity_ok:
+            report["status"] = "FAILED"
+            return report
     except OneDevError as exc:
         steps.append(_step("pr_get", False, **exc.public_dict()))
         report["status"] = "FAILED"
@@ -218,19 +305,17 @@ def run_probe(
                 update_count=len(updates),
                 field_shape=sanitize_keys_only(updates),
                 commit_identity_keys_present={
-                    key: value is not None for key, value in identity.items()
+                    key: True for key in identity
                 },
-                # Hashes themselves are commit identifiers; include only
-                # presence + length to avoid leaking full internal SHAs into
-                # casually shared reports. Full SHAs stay local if needed.
                 commit_identity_sha_lengths={
-                    key: (len(value) if value else 0)
-                    for key, value in identity.items()
+                    key: len(value) for key, value in identity.items()
                 },
                 path="/pulls/{requestId}/updates",
             )
         )
-        report["commit_identity"] = identity
+        report["commit_identity_present"] = {
+            key: True for key in identity
+        }
     except OneDevError as exc:
         steps.append(_step("pr_updates", False, **exc.public_dict()))
         report["status"] = "FAILED"
@@ -268,7 +353,8 @@ def run_probe(
         report["status"] = "FAILED"
         return report
 
-    # Linked / fixed issues
+    # Linked / fixed issues — optional coverage; failures => PARTIAL not COMPLETED
+    linked_coverage = "none"
     try:
         fixed_ids = od.get_fixed_issue_ids(request_id)
         steps.append(
@@ -280,8 +366,12 @@ def run_probe(
                 path="/pulls/{requestId}/fixed-issue-ids",
             )
         )
-        if fixed_ids:
+        if not fixed_ids:
+            linked_coverage = "empty"
+        else:
+            linked_coverage = "ids_only"
             issue_id = fixed_ids[0]
+            issue_ok = True
             try:
                 issue = od.get_issue(issue_id)
                 steps.append(
@@ -294,6 +384,7 @@ def run_probe(
                     )
                 )
             except OneDevError as exc:
+                issue_ok = False
                 steps.append(_step("issue_get", False, **exc.public_dict()))
             try:
                 links = od.get_issue_links(issue_id)
@@ -308,6 +399,7 @@ def run_probe(
                     )
                 )
             except OneDevError as exc:
+                issue_ok = False
                 steps.append(_step("issue_links", False, **exc.public_dict()))
             try:
                 issue_pulls = od.get_issue_pull_requests(issue_id)
@@ -322,11 +414,15 @@ def run_probe(
                     )
                 )
             except OneDevError as exc:
+                issue_ok = False
                 steps.append(_step("issue_pulls", False, **exc.public_dict()))
+            linked_coverage = "full" if issue_ok else "partial"
     except OneDevError as exc:
         steps.append(_step("pr_fixed_issue_ids", False, **exc.public_dict()))
+        linked_coverage = "failed"
+    report["linked_issue_coverage"] = linked_coverage
 
-    # Optional publish (create + update) — content is a fixed synthetic marker
+    # Optional publish (create + update) — fail if readback mismatches
     if targets.write_comment:
         try:
             comment_id = od.create_pull_request_comment(
@@ -356,21 +452,21 @@ def run_probe(
             steps.append(
                 _step(
                     "pr_comment_get_after_update",
-                    True,
+                    content_matches,
                     http_status=200,
                     content_matches_marker=content_matches,
                     field_shape=sanitize_keys_only(fetched),
                     path="/pull-request-comments/{commentId}",
                 )
             )
+            if not content_matches:
+                report["status"] = "FAILED"
+                return report
         except OneDevError as exc:
             steps.append(_step("pr_comment_write", False, **exc.public_dict()))
             report["status"] = "FAILED"
             return report
 
-    failed = [s for s in steps if not s.get("ok")]
-    # Soft failures (merge preview / issue links) do not fail the probe if
-    # core identity and comment list succeeded.
     core = {
         "version_endpoints",
         "project_id",
@@ -380,14 +476,21 @@ def run_probe(
         "pr_updates",
         "pr_comments_list",
     }
-    core_failed = [s for s in failed if s.get("step") in core]
-    if core_failed:
-        report["status"] = "FAILED"
-    elif targets.write_comment and any(
-        s.get("step", "").startswith("pr_comment") and not s.get("ok")
+    core_failed = [
+        s for s in steps if s.get("step") in core and not s.get("ok")
+    ]
+    write_failed = targets.write_comment and any(
+        str(s.get("step", "")).startswith("pr_comment") and not s.get("ok")
         for s in steps
-    ):
+    )
+    if core_failed or write_failed:
         report["status"] = "FAILED"
+    elif linked_coverage in {"failed", "partial"}:
+        report["status"] = "PARTIAL"
+        report["contract_status"] = (
+            "PROBED_PARTIAL — linked-issue coverage incomplete; "
+            "still not a public verified contract"
+        )
     else:
         report["status"] = "COMPLETED"
         report["contract_status"] = (
@@ -398,10 +501,8 @@ def run_probe(
     report["event_trigger_investigation"] = {
         "native_comment_command_listener": "not_in_rest_surface",
         "project_webhooks": (
-            "Configured via project settings "
-            "(GET/POST /projects/{id}/setting webHooks). "
-            "OneDev posts JSON event objects to the webhook URL. "
-            "Comment-command triggers (/oar) need a trusted receiver; "
+            "Configured via project settings webHooks. "
+            "Comment-command triggers need a trusted receiver; "
             "architecture forbids a new listener unless explicitly approved."
         ),
         "feasibility_16_5_8": "unverified_pending_internal_probe",
@@ -411,15 +512,17 @@ def run_probe(
 
 def write_report(report: Mapping[str, Any], path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    path.write_text(
+        json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
 
 
 def format_console_summary(report: Mapping[str, Any]) -> str:
     lines = [
         f"onedev-probe status={report.get('status')}",
         f"contract_status={report.get('contract_status')}",
-        f"host={report.get('host')}",
-        f"server_version={report.get('server_version')}",
+        f"server_version_obtained={report.get('server_version_obtained')}",
+        f"linked_issue_coverage={report.get('linked_issue_coverage')}",
     ]
     for step in report.get("steps", []):
         if not isinstance(step, Mapping):
@@ -429,11 +532,7 @@ def format_console_summary(report: Mapping[str, Any]) -> str:
         if not step.get("ok") and step.get("http_status") is not None:
             extra = f" http={step.get('http_status')} stage={step.get('stage')}"
         lines.append(f"  [{flag}] {step.get('step')}{extra}")
-    identity = report.get("commit_identity")
+    identity = report.get("commit_identity_present")
     if isinstance(identity, Mapping):
-        lines.append(
-            "commit_identity_present="
-            + json.dumps({k: bool(v) for k, v in identity.items()})
-        )
+        lines.append("commit_identity_present=" + json.dumps(dict(identity)))
     return "\n".join(lines) + "\n"
-

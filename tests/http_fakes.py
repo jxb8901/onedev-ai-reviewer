@@ -11,11 +11,11 @@ from urllib.request import Request
 
 class FakeResponse:
     def __init__(self, body: bytes, status: int = 200) -> None:
-        self._body = body
+        self._buf = io.BytesIO(body)
         self.status = status
 
-    def read(self) -> bytes:
-        return self._body
+    def read(self, size: int = -1) -> bytes:
+        return self._buf.read(size)
 
     def getcode(self) -> int:
         return self.status
