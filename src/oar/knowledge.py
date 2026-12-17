@@ -7,26 +7,34 @@ silent truncation). Optional files may be omitted when the remaining
 budget is insufficient; omissions are recorded with reasons.
 
 Implements the OAR-07 ``KnowledgeProvider`` seam. Path rules mirror the
-Git adapter's fail-closed style (no rewrite/normalize of malicious
-inputs): reject absolute paths, traversal, empty/``.`` segments, and
-symlinks. Stdlib only; synthetic fixtures in tests and samples.
+Git adapter's fail-closed style (no rewrite of malicious inputs): reject
+absolute paths, backslashes, traversal, empty/``.`` segments, and
+symlinks. File reads use Linux ``openat`` + ``O_NOFOLLOW`` + ``fstat``
+to close the TOCTOU window between check and open. Stdlib only;
+synthetic fixtures in tests and samples.
 """
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import os
+import stat
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from oar.reviewer import (
     CONTEXT_OUTPUT_RESERVE_TOKENS,
+    CONTEXT_SAFETY_MARGIN_TOKENS,
     MAX_KNOWLEDGE_BYTES,
     MAX_KNOWLEDGE_ITEMS,
     MAX_KNOWLEDGE_NAME_CHARS,
     KnowledgeItem,
     ReviewInput,
+    digest_knowledge,
+    measure_prompt_bytes,
+    prompt_fits_context,
 )
 
 __all__ = [
@@ -45,18 +53,16 @@ __all__ = [
 ]
 
 DEFAULT_MAX_FILE_BYTES = 64 * 1024
-DEFAULT_SAFETY_MARGIN_TOKENS = 512
-# Conservative framing pad when estimating non-knowledge prompt size
-# without importing the system prompt text (keeps this module free of
-# prompt content). Caller may override via ContextBudget.already_used_bytes.
-DEFAULT_FRAMING_PAD_BYTES = 8 * 1024
+DEFAULT_SAFETY_MARGIN_TOKENS = CONTEXT_SAFETY_MARGIN_TOKENS
 
 
 class KnowledgeError(ValueError):
-    """Knowledge load failure. ``status`` is COMPLETED-adjacent hint only.
+    """Knowledge load failure.
 
     Callers map ``incomplete=True`` to execution INCOMPLETE (budget /
     missing mandatory / oversized mandatory). Other failures are FAILED.
+    ``public_dict`` / ``trusted_dict`` feed OAR-06 diagnostics; never
+    include file bodies.
     """
 
     def __init__(
@@ -66,11 +72,28 @@ class KnowledgeError(ValueError):
         stage: str = "knowledge",
         incomplete: bool = False,
         path: str = "",
+        root: str = "",
     ) -> None:
         super().__init__(message)
         self.stage = stage
         self.incomplete = incomplete
-        self.path = path
+        self.path = path if isinstance(path, str) else ""
+        self.root = root if isinstance(root, str) else ""
+
+    def public_dict(self) -> dict[str, object]:
+        out: dict[str, object] = {}
+        if self.path:
+            out["path"] = self.path
+        return out
+
+    def trusted_dict(self) -> dict[str, object]:
+        out = dict(self.public_dict())
+        if self.root:
+            # Allowlisted trusted key (also used for git repo paths).
+            out["repo_path"] = self.root
+        out["cause_type"] = "KnowledgeError"
+        out["message"] = str(self)
+        return out
 
 
 @dataclass(frozen=True)
@@ -137,12 +160,9 @@ class KnowledgeSpec:
 class ContextBudget:
     """Token budget for knowledge selection (conservative, no tokenizer).
 
-    When ``context_limit_tokens`` is None, only per-file and total byte
-    bounds apply. Otherwise available knowledge bytes are:
-
-        limit - output_reserve - safety_margin - already_used_bytes
-
-    using the same 1-token-per-byte assumption as the review engine.
+    When a ``ReviewInput`` is supplied to the loader, selection uses the
+    same serialized prompt measurement and reserves as the review engine.
+    ``already_used_bytes`` applies only to standalone loads (no review).
     """
 
     context_limit_tokens: int | None = None
@@ -173,7 +193,7 @@ class ContextBudget:
                 raise KnowledgeError(f"{name} must be a non-negative integer")
 
     def available_bytes(self) -> int | None:
-        """Bytes remaining for knowledge, or None if unlimited by context."""
+        """Bytes remaining for knowledge when no review framing is used."""
         if self.context_limit_tokens is None:
             return None
         remaining = (
@@ -216,6 +236,7 @@ class KnowledgeManifest:
     already_used_bytes: int
     max_file_bytes: int
     max_total_bytes: int
+    prompt_bytes: int | None = None
 
     def to_public_dict(self) -> dict[str, Any]:
         return {
@@ -246,9 +267,14 @@ class KnowledgeManifest:
             "already_used_bytes": self.already_used_bytes,
             "max_file_bytes": self.max_file_bytes,
             "max_total_bytes": self.max_total_bytes,
+            "prompt_bytes": self.prompt_bytes,
             "selected_count": len(self.selected),
             "skipped_count": len(self.skipped),
         }
+
+    def skip_summaries(self) -> tuple[str, ...]:
+        """Compact ``path:reason`` entries for diagnostics (no bodies)."""
+        return tuple(f"{s.path}:{s.reason}" for s in self.skipped)
 
 
 def estimate_bytes(text: str) -> int:
@@ -264,35 +290,26 @@ def estimate_bytes(text: str) -> int:
 def estimate_review_overhead_bytes(
     review: ReviewInput,
     *,
-    framing_pad_bytes: int = DEFAULT_FRAMING_PAD_BYTES,
+    framing_pad_bytes: int | None = None,
 ) -> int:
-    """Conservative non-knowledge prompt size for budget planning."""
-    if (
-        isinstance(framing_pad_bytes, bool)
-        or not isinstance(framing_pad_bytes, int)
-        or framing_pad_bytes < 0
-    ):
-        raise KnowledgeError("framing_pad_bytes must be a non-negative integer")
-    total = framing_pad_bytes
-    for part in (
-        review.title,
-        review.description,
-        review.diff,
-        review.requirements,
-        review.project,
-        review.diff_evidence_source,
-        *review.changed_paths,
-    ):
-        total += estimate_bytes(part)
-    # Identity SHAs and PR number are small; include fixed pad already.
-    return total
+    """Non-knowledge prompt size via the same serializer as the engine.
+
+    ``framing_pad_bytes`` is accepted for backwards compatibility but
+    ignored: actual system prompt + JSON framing are measured.
+    """
+    del framing_pad_bytes
+    try:
+        return measure_prompt_bytes(review, ())
+    except ValueError as exc:
+        raise KnowledgeError("cannot measure review prompt overhead") from exc
 
 
 def validate_knowledge_relative_path(path: str) -> str:
-    """Reject absolute / traversal / empty / non-Markdown paths.
+    """Reject absolute / backslash / traversal / empty / non-Markdown paths.
 
     Preserves the string as supplied (no rewrite). Malformed inputs fail
-    closed rather than being normalized.
+    closed rather than being normalized. Backslashes are rejected so
+    ``a/b.md`` and ``a\\b.md`` cannot collide as duplicates of one file.
     """
     if not isinstance(path, str) or path == "":
         raise KnowledgeError(
@@ -302,6 +319,12 @@ def validate_knowledge_relative_path(path: str) -> str:
     if "\0" in path:
         raise KnowledgeError(
             "path must not contain NUL", stage="validate_path", path=path
+        )
+    if "\\" in path:
+        raise KnowledgeError(
+            "path must not contain backslash separators",
+            stage="validate_path",
+            path=path,
         )
     if any(ord(c) < 0x20 or ord(c) == 0x7F for c in path):
         raise KnowledgeError(
@@ -323,30 +346,26 @@ def validate_knowledge_relative_path(path: str) -> str:
             stage="validate_path",
             path=path,
         )
-    for sep in ("/", "\\"):
-        if sep == "\\" and sep not in path:
-            continue
-        parts = path.split(sep)
-        if any(part == "" for part in parts):
-            raise KnowledgeError(
-                "path contains empty segments",
-                stage="validate_path",
-                path=path,
-            )
-        if any(part == ".." for part in parts):
-            raise KnowledgeError(
-                "path traversal is not allowed",
-                stage="validate_path",
-                path=path,
-            )
-        if any(part == "." for part in parts):
-            raise KnowledgeError(
-                "path contains '.' segments",
-                stage="validate_path",
-                path=path,
-            )
-    # Require .md suffix on the final segment (case-sensitive).
-    final = path.replace("\\", "/").rsplit("/", 1)[-1]
+    parts = path.split("/")
+    if any(part == "" for part in parts):
+        raise KnowledgeError(
+            "path contains empty segments",
+            stage="validate_path",
+            path=path,
+        )
+    if any(part == ".." for part in parts):
+        raise KnowledgeError(
+            "path traversal is not allowed",
+            stage="validate_path",
+            path=path,
+        )
+    if any(part == "." for part in parts):
+        raise KnowledgeError(
+            "path contains '.' segments",
+            stage="validate_path",
+            path=path,
+        )
+    final = parts[-1]
     if not final.endswith(".md") or final == ".md":
         raise KnowledgeError(
             "knowledge path must end with a .md filename",
@@ -356,9 +375,8 @@ def validate_knowledge_relative_path(path: str) -> str:
     return path
 
 
-def _open_knowledge_root(root: Path) -> Path:
-    # Reject a root path that is itself a symlink (operator mistake /
-    # escape via linked root) before following links.
+def _open_knowledge_root(root: Path) -> tuple[Path, int]:
+    """Return (resolved root path, directory fd). Caller must close fd."""
     if os.path.lexists(root) and os.path.islink(root):
         raise KnowledgeError(
             "knowledge root must not be a symbolic link",
@@ -376,128 +394,169 @@ def _open_knowledge_root(root: Path) -> Path:
             "knowledge root must be an existing directory",
             stage="open_root",
         )
-    return resolved
-
-
-def _resolve_under_root(root: Path, rel: str) -> Path:
-    """Join and verify the candidate stays under root; reject symlinks."""
-    validate_knowledge_relative_path(rel)
-    # Join without resolving yet so we can lstat the leaf.
-    candidate = root.joinpath(*rel.replace("\\", "/").split("/"))
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     try:
-        if candidate.is_symlink():
-            raise KnowledgeError(
-                "symlink paths are not readable as knowledge",
-                stage="read_file",
-                path=rel,
-            )
-        # Ensure no symlink appears in parents under root (escape via link).
-        current = candidate.parent
-        while current != root:
-            try:
-                current.relative_to(root)
-            except ValueError:
-                break
-            if current.is_symlink():
-                raise KnowledgeError(
-                    "symlink paths are not readable as knowledge",
-                    stage="read_file",
-                    path=rel,
-                )
-            if current == current.parent:
-                break
-            current = current.parent
-        resolved = candidate.resolve(strict=False)
-        resolved.relative_to(root)
-    except KnowledgeError:
-        raise
-    except ValueError as exc:
-        raise KnowledgeError(
-            "path escapes the knowledge root",
-            stage="read_file",
-            path=rel,
-        ) from exc
+        root_fd = os.open(resolved, flags)
     except OSError as exc:
         raise KnowledgeError(
-            f"cannot resolve knowledge path: {exc.strerror or exc}",
-            stage="read_file",
-            path=rel,
+            f"cannot open knowledge root: {exc.strerror or exc}",
+            stage="open_root",
         ) from exc
-    return candidate
+    return resolved, root_fd
 
 
-def _read_markdown_file(
-    root: Path,
+def _read_via_openat(
+    root_fd: int,
     rel: str,
     *,
     max_file_bytes: int,
     mandatory: bool,
+    root_display: str,
 ) -> tuple[str, int, str]:
-    """Return (content, byte_length, sha256). Never truncates."""
-    path = _resolve_under_root(root, rel)
-    if not path.exists():
-        raise KnowledgeError(
-            "mandatory knowledge file is missing"
-            if mandatory
-            else "optional knowledge file is missing",
-            stage="read_file",
-            incomplete=mandatory,
-            path=rel,
-        )
-    if not path.is_file() or path.is_symlink():
-        # is_file() is False for broken symlinks; double-check symlink.
-        if path.is_symlink():
+    """Read ``rel`` under ``root_fd`` without following symlinks.
+
+    Uses ``openat`` + ``O_NOFOLLOW`` + ``O_NONBLOCK`` and ``fstat`` so a
+    leaf/parent cannot be swapped to a symlink or FIFO between check and
+    read. Never truncates; oversized files fail closed.
+    """
+    validate_knowledge_relative_path(rel)
+    parts = rel.split("/")
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    file_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+
+    dir_fd = root_fd
+    opened_dirs: list[int] = []
+    file_fd = -1
+    try:
+        for part in parts[:-1]:
+            try:
+                next_fd = os.open(part, dir_flags, dir_fd=dir_fd)
+            except OSError as exc:
+                if exc.errno in (errno.ENOENT, errno.ENOTDIR):
+                    raise KnowledgeError(
+                        "mandatory knowledge file is missing"
+                        if mandatory
+                        else "optional knowledge file is missing",
+                        stage="read_file",
+                        incomplete=mandatory,
+                        path=rel,
+                        root=root_display,
+                    ) from exc
+                if exc.errno in (errno.ELOOP, errno.EMLINK):
+                    raise KnowledgeError(
+                        "symlink paths are not readable as knowledge",
+                        stage="read_file",
+                        path=rel,
+                        root=root_display,
+                    ) from exc
+                raise KnowledgeError(
+                    f"cannot open knowledge directory: {exc.strerror or exc}",
+                    stage="read_file",
+                    incomplete=mandatory,
+                    path=rel,
+                    root=root_display,
+                ) from exc
+            opened_dirs.append(next_fd)
+            dir_fd = next_fd
+
+        leaf = parts[-1]
+        try:
+            file_fd = os.open(leaf, file_flags, dir_fd=dir_fd)
+        except OSError as exc:
+            if exc.errno == errno.ENOENT:
+                raise KnowledgeError(
+                    "mandatory knowledge file is missing"
+                    if mandatory
+                    else "optional knowledge file is missing",
+                    stage="read_file",
+                    incomplete=mandatory,
+                    path=rel,
+                    root=root_display,
+                ) from exc
+            if exc.errno in (errno.ELOOP, errno.EMLINK):
+                raise KnowledgeError(
+                    "symlink paths are not readable as knowledge",
+                    stage="read_file",
+                    path=rel,
+                    root=root_display,
+                ) from exc
             raise KnowledgeError(
-                "symlink paths are not readable as knowledge",
+                f"cannot open knowledge file: {exc.strerror or exc}",
                 stage="read_file",
+                incomplete=mandatory,
                 path=rel,
+                root=root_display,
+            ) from exc
+
+        try:
+            st = os.fstat(file_fd)
+        except OSError as exc:
+            raise KnowledgeError(
+                f"cannot stat knowledge file: {exc.strerror or exc}",
+                stage="read_file",
+                incomplete=mandatory,
+                path=rel,
+                root=root_display,
+            ) from exc
+        if not stat.S_ISREG(st.st_mode):
+            raise KnowledgeError(
+                "knowledge path is not a regular file",
+                stage="read_file",
+                incomplete=mandatory,
+                path=rel,
+                root=root_display,
             )
-        raise KnowledgeError(
-            "knowledge path is not a regular file",
-            stage="read_file",
-            incomplete=mandatory,
-            path=rel,
-        )
-    try:
-        with path.open("rb") as handle:
-            data = handle.read(max_file_bytes + 1)
-    except OSError as exc:
-        raise KnowledgeError(
-            f"cannot read knowledge file: {exc.strerror or exc}",
-            stage="read_file",
-            incomplete=mandatory,
-            path=rel,
-        ) from exc
-    if len(data) > max_file_bytes:
-        raise KnowledgeError(
-            "knowledge file exceeds max_file_bytes; not truncated",
-            stage="read_file",
-            incomplete=mandatory,
-            path=rel,
-        )
-    try:
-        text = data.decode("utf-8")
-    except UnicodeDecodeError as exc:
-        raise KnowledgeError(
-            "knowledge file is not valid UTF-8",
-            stage="read_file",
-            incomplete=mandatory,
-            path=rel,
-        ) from exc
-    digest = hashlib.sha256(data).hexdigest()
-    return text, len(data), digest
 
-
-def _content_digest(items: tuple[KnowledgeItem, ...]) -> str:
-    h = hashlib.sha256()
-    for item in items:
-        h.update(item.name.encode("utf-8"))
-        h.update(b"\0")
-        h.update(item.content.encode("utf-8"))
-        h.update(b"\0")
-        h.update(b"1" if item.mandatory else b"0")
-        h.update(b"\0")
-    return h.hexdigest()
+        chunks: list[bytes] = []
+        total = 0
+        limit = max_file_bytes + 1
+        while total < limit:
+            try:
+                chunk = os.read(file_fd, min(65536, limit - total))
+            except OSError as exc:
+                raise KnowledgeError(
+                    f"cannot read knowledge file: {exc.strerror or exc}",
+                    stage="read_file",
+                    incomplete=mandatory,
+                    path=rel,
+                    root=root_display,
+                ) from exc
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        data = b"".join(chunks)
+        if len(data) > max_file_bytes:
+            raise KnowledgeError(
+                "knowledge file exceeds max_file_bytes; not truncated",
+                stage="read_file",
+                incomplete=mandatory,
+                path=rel,
+                root=root_display,
+            )
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise KnowledgeError(
+                "knowledge file is not valid UTF-8",
+                stage="read_file",
+                incomplete=mandatory,
+                path=rel,
+                root=root_display,
+            ) from exc
+        digest = hashlib.sha256(data).hexdigest()
+        return text, len(data), digest
+    finally:
+        if file_fd >= 0:
+            try:
+                os.close(file_fd)
+            except OSError:
+                pass
+        for fd in reversed(opened_dirs):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 def manifest_to_summary(manifest: KnowledgeManifest) -> str:
@@ -510,6 +569,7 @@ def manifest_to_summary(manifest: KnowledgeManifest) -> str:
         f"content_digest={manifest.content_digest}",
         f"estimated_tokens={manifest.estimated_tokens}",
         f"available_bytes={manifest.available_bytes}",
+        f"prompt_bytes={manifest.prompt_bytes}",
         f"output_reserve_tokens={manifest.output_reserve_tokens}",
         f"safety_margin_tokens={manifest.safety_margin_tokens}",
         f"already_used_bytes={manifest.already_used_bytes}",
@@ -557,48 +617,88 @@ class FileKnowledgeProvider:
     def load_with_manifest(
         self, review: ReviewInput | None = None
     ) -> tuple[tuple[KnowledgeItem, ...], KnowledgeManifest]:
-        """Load selection applying budget. ``review`` is reserved for
-        future per-PR scoping; budget ``already_used_bytes`` is authoritative.
-        """
-        del review  # explicit selection only in V0.1; no PR-driven pick
-        root = _open_knowledge_root(self.spec.root)
-        available = self.budget.available_bytes()
-        # Cap by configured total as well.
-        if available is None:
-            remaining = self.spec.max_total_bytes
-            available_reported: int | None = None
-        else:
-            remaining = min(available, self.spec.max_total_bytes)
-            available_reported = available
+        """Load selection applying the aligned context budget.
 
+        When ``review`` is provided, selection uses ``measure_prompt_bytes``
+        and the same output/safety reserves as the review engine so optional
+        items are omitted before an aggregate prompt rejection. Standalone
+        loads (CLI) use ``already_used_bytes`` plus raw content bounds.
+        """
+        self._last_manifest = None
+        root_path, root_fd = _open_knowledge_root(self.spec.root)
+        root_display = str(root_path)
+        try:
+            return self._load_into(
+                root_fd=root_fd,
+                root_display=root_display,
+                review=review,
+            )
+        finally:
+            try:
+                os.close(root_fd)
+            except OSError:
+                pass
+
+    def _load_into(
+        self,
+        *,
+        root_fd: int,
+        root_display: str,
+        review: ReviewInput | None,
+    ) -> tuple[tuple[KnowledgeItem, ...], KnowledgeManifest]:
+        available = self.budget.available_bytes()
         selected_items: list[KnowledgeItem] = []
         selections: list[KnowledgeSelection] = []
         skipped: list[KnowledgeSkip] = []
         used = 0
 
+        def raw_room() -> int:
+            return self.spec.max_total_bytes - used
+
+        def would_fit(item: KnowledgeItem, nbytes: int) -> bool:
+            if nbytes > raw_room():
+                return False
+            candidate = tuple(selected_items) + (item,)
+            if review is not None:
+                try:
+                    prompt_bytes = measure_prompt_bytes(review, candidate)
+                except ValueError:
+                    return False
+                return prompt_fits_context(
+                    prompt_bytes,
+                    self.budget.context_limit_tokens,
+                    output_reserve_tokens=self.budget.output_reserve_tokens,
+                    safety_margin_tokens=self.budget.safety_margin_tokens,
+                )
+            # Standalone: raw content vs already_used budget.
+            if available is None:
+                return True
+            return used + nbytes <= available
+
         def try_select(rel: str, *, mandatory: bool) -> None:
-            nonlocal used, remaining
-            # Peek size first for optional budget decisions without
-            # consuming mandatory failure paths incorrectly.
+            nonlocal used
             try:
-                content, nbytes, digest = _read_markdown_file(
-                    root,
+                content, nbytes, file_digest = _read_via_openat(
+                    root_fd,
                     rel,
                     max_file_bytes=self.spec.max_file_bytes,
                     mandatory=mandatory,
+                    root_display=root_display,
                 )
             except KnowledgeError as exc:
                 if mandatory:
+                    if not exc.root:
+                        exc.root = root_display
                     raise
-                # Optional missing / unreadable / oversized file → skip.
                 reason = "missing"
-                if "exceeds max_file_bytes" in str(exc):
+                msg = str(exc)
+                if "exceeds max_file_bytes" in msg:
                     reason = "oversized_file"
-                elif "symlink" in str(exc):
+                elif "symlink" in msg:
                     reason = "symlink"
-                elif "UTF-8" in str(exc):
+                elif "UTF-8" in msg:
                     reason = "invalid_encoding"
-                elif "not a regular file" in str(exc):
+                elif "not a regular file" in msg:
                     reason = "not_a_file"
                 skipped.append(
                     KnowledgeSkip(
@@ -610,7 +710,8 @@ class FileKnowledgeProvider:
                 )
                 return
 
-            if nbytes > remaining:
+            item = KnowledgeItem(name=rel, content=content, mandatory=mandatory)
+            if not would_fit(item, nbytes):
                 if mandatory:
                     raise KnowledgeError(
                         "mandatory knowledge exceeds remaining context "
@@ -618,6 +719,7 @@ class FileKnowledgeProvider:
                         stage="budget",
                         incomplete=True,
                         path=rel,
+                        root=root_display,
                     )
                 skipped.append(
                     KnowledgeSkip(
@@ -629,19 +731,16 @@ class FileKnowledgeProvider:
                 )
                 return
 
-            selected_items.append(
-                KnowledgeItem(name=rel, content=content, mandatory=mandatory)
-            )
+            selected_items.append(item)
             selections.append(
                 KnowledgeSelection(
                     path=rel,
                     mandatory=mandatory,
                     byte_length=nbytes,
-                    sha256=digest,
+                    sha256=file_digest,
                 )
             )
             used += nbytes
-            remaining -= nbytes
 
         for rel in self.spec.mandatory:
             try_select(rel, mandatory=True)
@@ -649,18 +748,55 @@ class FileKnowledgeProvider:
             try_select(rel, mandatory=False)
 
         items = tuple(selected_items)
+        prompt_bytes: int | None = None
+        if review is not None:
+            try:
+                prompt_bytes = measure_prompt_bytes(review, items)
+            except ValueError as exc:
+                raise KnowledgeError(
+                    "selected knowledge is not encodable in the prompt",
+                    stage="budget",
+                    incomplete=True,
+                    root=root_display,
+                ) from exc
+            if not prompt_fits_context(
+                prompt_bytes,
+                self.budget.context_limit_tokens,
+                output_reserve_tokens=self.budget.output_reserve_tokens,
+                safety_margin_tokens=self.budget.safety_margin_tokens,
+            ):
+                # Should not happen after would_fit; fail closed.
+                raise KnowledgeError(
+                    "mandatory knowledge exceeds remaining context "
+                    "budget; not truncated",
+                    stage="budget",
+                    incomplete=True,
+                    root=root_display,
+                )
+
+        available_reported = available if review is None else None
+        if review is not None and self.budget.context_limit_tokens is not None:
+            available_reported = max(
+                0,
+                self.budget.context_limit_tokens
+                - self.budget.output_reserve_tokens
+                - self.budget.safety_margin_tokens
+                - (prompt_bytes or 0),
+            )
+
         manifest = KnowledgeManifest(
-            root=str(root),
+            root=root_display,
             selected=tuple(selections),
             skipped=tuple(skipped),
-            content_digest=_content_digest(items),
-            estimated_tokens=used,  # 1 token ≈ 1 byte
+            content_digest=digest_knowledge(items),
+            estimated_tokens=used,
             available_bytes=available_reported,
             output_reserve_tokens=self.budget.output_reserve_tokens,
             safety_margin_tokens=self.budget.safety_margin_tokens,
             already_used_bytes=self.budget.already_used_bytes,
             max_file_bytes=self.spec.max_file_bytes,
             max_total_bytes=self.spec.max_total_bytes,
+            prompt_bytes=prompt_bytes,
         )
         self._last_manifest = manifest
         return items, manifest

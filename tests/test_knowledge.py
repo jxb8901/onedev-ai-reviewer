@@ -21,8 +21,15 @@ from oar.knowledge import (
     estimate_review_overhead_bytes,
     validate_knowledge_relative_path,
 )
-from oar.reviewer import ReviewEngine, ReviewInput
 from oar.llm import MockLLMClient
+from oar.reviewer import (
+    CONTEXT_OUTPUT_RESERVE_TOKENS,
+    CONTEXT_SAFETY_MARGIN_TOKENS,
+    KnowledgeItem,
+    ReviewEngine,
+    ReviewInput,
+    measure_prompt_bytes,
+)
 
 SRC = "a" * 40
 TGT = "b" * 40
@@ -73,6 +80,7 @@ class PathValidationTests(unittest.TestCase):
             "foo//x.md",
             "~/.ssh/id.md",
             "C:\\windows\\x.md",
+            "a\\b.md",  # backslash rejected (no collision with a/b.md)
             "nope.txt",
             ".md",
             "a" * 300 + ".md",
@@ -368,8 +376,84 @@ class EngineIntegrationTests(unittest.TestCase):
             self.assertEqual(report.status.value, "INCOMPLETE")
 
     def test_estimate_review_overhead_positive(self) -> None:
+        from oar.knowledge import estimate_review_overhead_bytes
+
         n = estimate_review_overhead_bytes(make_input())
-        self.assertGreater(n, len(DIFF))
+        self.assertEqual(n, measure_prompt_bytes(make_input(), ()))
+
+    def test_serialized_budget_omits_optional_before_reject(self) -> None:
+        """Optional that fits raw bytes but not serialized prompt is omitted.
+
+        Regression: loader and engine share measure_prompt_bytes + reserves
+        so the review completes instead of failing the whole run.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "always.md").write_text("MANDATORY", encoding="utf-8")
+            # Large optional: raw content alone may look fine against a
+            # loose byte cap, but pushes the serialized prompt over.
+            optional_body = "O" * 2000
+            (root / "style.md").write_text(optional_body, encoding="utf-8")
+            review = make_input()
+            mand_item = KnowledgeItem("always.md", "MANDATORY", True)
+            opt_item = KnowledgeItem("style.md", optional_body, False)
+            with_mandatory = measure_prompt_bytes(review, (mand_item,))
+            with_both = measure_prompt_bytes(review, (mand_item, opt_item))
+            reserves = CONTEXT_OUTPUT_RESERVE_TOKENS + CONTEXT_SAFETY_MARGIN_TOKENS
+            # Limit: mandatory fits, optional does not.
+            limit = with_mandatory + reserves + 50
+            self.assertGreater(with_both + reserves, limit)
+            self.assertLessEqual(with_mandatory + reserves, limit)
+
+            provider = FileKnowledgeProvider(
+                KnowledgeSpec(
+                    root=root,
+                    mandatory=("always.md",),
+                    optional=("style.md",),
+                    max_file_bytes=8000,
+                    max_total_bytes=8000,
+                ),
+                budget=ContextBudget(
+                    context_limit_tokens=limit,
+                    output_reserve_tokens=CONTEXT_OUTPUT_RESERVE_TOKENS,
+                    safety_margin_tokens=CONTEXT_SAFETY_MARGIN_TOKENS,
+                ),
+            )
+            items, manifest = provider.load_with_manifest(review)
+            self.assertEqual([i.name for i in items], ["always.md"])
+            self.assertEqual(manifest.skipped[0].reason, "budget")
+
+            report = ReviewEngine(
+                MockLLMClient(content=result_json()),
+                knowledge=provider,
+                context_limit_tokens=limit,
+                output_reserve_tokens=CONTEXT_OUTPUT_RESERVE_TOKENS,
+                safety_margin_tokens=CONTEXT_SAFETY_MARGIN_TOKENS,
+            ).run(review, model="qwen")
+            self.assertEqual(report.status.value, "COMPLETED")
+            self.assertEqual(report.knowledge_names, ("always.md",))
+            self.assertTrue(
+                any("style.md:budget" in s for s in report.knowledge_skipped)
+                or any(s.reason == "budget" for s in (provider.last_manifest.skipped if provider.last_manifest else ()))
+            )
+
+    def test_last_manifest_reset_on_reload(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "always.md").write_text("x", encoding="utf-8")
+            provider = FileKnowledgeProvider(
+                KnowledgeSpec(root=root, mandatory=("always.md",))
+            )
+            provider.load_with_manifest()
+            self.assertIsNotNone(provider.last_manifest)
+            # Force failure path resets then raises.
+            bad = FileKnowledgeProvider(
+                KnowledgeSpec(root=root, mandatory=("missing.md",))
+            )
+            bad._last_manifest = provider.last_manifest
+            with self.assertRaises(KnowledgeError):
+                bad.load_with_manifest()
+            self.assertIsNone(bad.last_manifest)
 
 
 class CliKnowledgeTests(unittest.TestCase):

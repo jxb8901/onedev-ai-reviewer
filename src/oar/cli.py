@@ -57,9 +57,9 @@ from oar.knowledge import (
     FileKnowledgeProvider,
     KnowledgeError,
     KnowledgeSpec,
-    estimate_review_overhead_bytes,
     manifest_to_summary,
 )
+from oar.reviewer import MAX_DIFF_BYTES, ReviewEngine, ReviewInput
 from oar.llm import MockLLMClient, doctor_probe
 from oar.result import (
     FIXTURE_NAMES,
@@ -71,7 +71,6 @@ from oar.result import (
     parse_review_result_json,
     write_result,
 )
-from oar.reviewer import MAX_DIFF_BYTES, ReviewEngine, ReviewInput
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -786,11 +785,12 @@ def _run_review(args: argparse.Namespace) -> int:
             mandatory=args.knowledge_mandatory,
             optional=args.knowledge_optional,
         )
-        already_used = estimate_review_overhead_bytes(review)
+        # Provider measures serialized prompt against the same reserves
+        # as ReviewEngine when load(review) runs; already_used unused.
         provider = _build_knowledge_provider(
             knowledge_cfg,
             context_limit_tokens=selected.model.context_limit_tokens,
-            already_used_bytes=already_used,
+            already_used_bytes=0,
         )
     except (ConfigError, KnowledgeError, ValueError, OSError, UnicodeDecodeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -807,6 +807,8 @@ def _run_review(args: argparse.Namespace) -> int:
         MockLLMClient(content=mock_content),
         knowledge=provider,
         context_limit_tokens=selected.model.context_limit_tokens,
+        output_reserve_tokens=knowledge_cfg.output_reserve_tokens,
+        safety_margin_tokens=knowledge_cfg.safety_margin_tokens,
         known_secrets=known_secrets,
     )
     report = engine.run(review, model=selected.alias, publish=args.publish)
@@ -829,6 +831,20 @@ def _run_review(args: argparse.Namespace) -> int:
             f"knowledge_selected={len(manifest.selected)} "
             f"knowledge_skipped={len(manifest.skipped)} "
             f"knowledge_digest={manifest.content_digest}\n"
+        )
+        for skip in manifest.skipped:
+            est = (
+                str(skip.estimated_bytes)
+                if skip.estimated_bytes is not None
+                else "-"
+            )
+            sys.stderr.write(
+                f"knowledge_skip path={skip.path} reason={skip.reason} "
+                f"estimated_bytes={est}\n"
+            )
+    elif report.knowledge_skipped:
+        sys.stderr.write(
+            f"knowledge_skipped={','.join(report.knowledge_skipped)}\n"
         )
     else:
         sys.stderr.write("knowledge: none configured\n")

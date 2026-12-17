@@ -21,15 +21,22 @@ Explicit paths only (V0.1 — no AI catalog selection):
   a manifest entry)
 
 Paths are **knowledge-root-relative** `.md` files. Absolute paths,
-`..` / `.` segments, empty segments, control characters, non-`.md`
-names, and duplicates fail closed. Symlinks (leaf or intermediate
-under the root) are rejected. File bodies are read with a hard byte
-cap; oversized content is **never truncated**.
+backslashes, `..` / `.` segments, empty segments, control characters,
+non-`.md` names, and duplicates fail closed. Symlinks are rejected via
+`openat` + `O_NOFOLLOW` + `fstat` (regular files only; no FIFO/device).
+File bodies are read with a hard byte cap; oversized content is
+**never truncated**.
 
 ## Context budget
 
 Conservative planning without a tokenizer (same assumption as the
-review engine: up to one token per byte):
+review engine: up to one token per byte). When a review is in scope,
+selection uses the **same serialized prompt measurement**
+(`measure_prompt_bytes`) and the same
+`output_reserve_tokens` + `safety_margin_tokens` as the engine, so
+optional items are omitted before an aggregate prompt rejection.
+
+Standalone `knowledge-load` (no review) uses:
 
 ```
 available ≈ context_limit_tokens
@@ -41,11 +48,13 @@ available ≈ context_limit_tokens
 Also capped by `max_total_bytes` / `max_file_bytes`. When
 `context_limit_tokens` is unset, only the byte caps apply. Defaults:
 output reserve `4096`, safety margin `512`, max file `64 KiB`, max
-total `128 KiB` (aligned with the review engine knowledge bound).
+total `128 KiB`.
 
 If mandatory knowledge cannot fit the remaining budget, the load
 fails as incomplete. Optional files that do not fit are skipped with
 `reason=budget` (or `oversized_file` / `missing` / `symlink` / …).
+Selected/skipped reasons and estimates are recorded on the digest
+manifest and surfaced on `oar review` stderr / the review report.
 
 ## Digest manifest
 
