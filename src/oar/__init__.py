@@ -1,7 +1,8 @@
 """OneDev AI Reviewer (OAR).
 
-Bootstrap package for V0.1.0. Review functionality is added by later
-issues; this package currently provides only the CLI entry point.
+V0.1.0 foundation package. Review orchestration arrives in later issues;
+this release adds the CLI entry point and the OneDev REST client/probe
+(OAR-02).
 """
 
 __version__ = "0.1.0.dev0"

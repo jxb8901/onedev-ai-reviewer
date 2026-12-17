@@ -29,6 +29,7 @@ class CliTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("usage: oar", out)
         self.assertIn("--version", out)
+        self.assertIn("onedev-probe", out)
 
     def test_help(self):
         stdout = io.StringIO()
