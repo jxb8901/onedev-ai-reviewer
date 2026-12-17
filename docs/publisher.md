@@ -50,7 +50,9 @@ CLI subcommand yet (see Limitations), and no built-in live transport.
   reserved first; optional rows/sections/findings are added whole or
   dropped whole — never hard-cut, so the table and escapes cannot be
   split. If the minimum cannot fit, rendering refuses. Truncation
-  carries an explicit shown/total marker; never silent.
+  carries an explicit note listing shown/total findings and any
+  omitted optional rows/Summary (Usage, Knowledge, …); note budget is
+  reserved while packing so those omissions cannot be silent.
 - **Dry-run default.** `CommentPublisher(transport)` defaults to
   `dry_run=True`: it renders `last_preview` and returns a receipt
   with explicit `published=False` status without touching the

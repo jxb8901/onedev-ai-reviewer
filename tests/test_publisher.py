@@ -178,6 +178,40 @@ class RenderTests(unittest.TestCase):
         self.assertIn("of 50 findings", text)
         self.assertIn(idempotency_marker(make_report()), text)
 
+    def test_omitted_sections_marked_when_findings_fit(self) -> None:
+        """P2: dropping Usage/Knowledge/Summary must not be silent."""
+        # Tiny budget: mandatory + one short finding fit; optional
+        # attribution rows and Summary cannot — note must list them.
+        finding = Finding("info", "a.py", 1, "x", "")
+        report = make_report(
+            findings=(finding,),
+            verdict=Verdict.NO_FINDINGS,
+            summary="SUMMARY_MUST_OMIT " + ("s" * 800),
+            usage=Usage(prompt_tokens=99, completion_tokens=99, total_tokens=198),
+            knowledge_names=("rules-a", "rules-b"),
+            knowledge_digest="e" * 64,
+            actual_model="m",
+            requested_model="qwen",
+            run_id="run",
+            request_id="req",
+            project="p",
+            finish_reason="stop",
+            mode="mock",
+        )
+        text = render_markdown(report, max_chars=1600)
+        self.assertLessEqual(len(text), 1600)
+        self.assertIn("[Truncated:", text)
+        self.assertIn("sections omitted:", text)
+        # At least one optional attribution row or Summary dropped.
+        omitted_hit = any(
+            name in text
+            for name in ("Usage", "Knowledge", "Knowledge digest", "Summary")
+        )
+        self.assertTrue(omitted_hit, text)
+        # Finding still present; note is not findings-only.
+        self.assertIn("a\\.py:1", text)
+        self.assertIn("<!-- oar-review:v1", text)
+
     def test_noncurrent_refused_by_default_labelled_when_allowed(self) -> None:
         for status in (
             ExecutionStatus.STALE,

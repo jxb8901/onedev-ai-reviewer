@@ -26,8 +26,9 @@ Safety contract:
   aliases, paths): known secrets are redacted, control characters are
   neutralised, and Markdown/HTML constructs (headings, tables, links,
   images, code fences, mentions, autolinks) are escaped.
-- The comment is size-bounded with an explicit truncation marker and
-  findings count; truncation is never silent.
+- The comment is size-bounded with an explicit truncation marker;
+  omitted optional rows/sections and findings counts are listed;
+  truncation is never silent.
 - Retry ambiguity: publishing makes exactly one transport attempt and
   never silently retries. A timeout, 5xx, connection failure, unknown
   transport error, or malformed receipt after the request may have
@@ -569,26 +570,66 @@ def render_markdown(
         f"<!-- {marker} -->",
     ]
 
-    def assemble(optional: list[tuple[str, str]], sections: list[list[str]],
-                 shown: int, omitted_note: bool) -> str:
+    def omitted_names(
+        optional: list[tuple[str, str]], *, has_summary: bool
+    ) -> list[str]:
+        """Optional attribution rows and Summary dropped to fit."""
+        chosen = {name for name, _ in optional}
+        names = [name for name, _ in optional_rows if name not in chosen]
+        if not has_summary:
+            names.append("Summary")
+        return names
+
+    def truncation_lines(shown: int, omitted: list[str]) -> list[str]:
+        findings_cut = shown < len(findings)
+        if not omitted and not findings_cut:
+            return []
+        bits: list[str] = []
+        if findings_cut:
+            bits.append(f"showing {shown} of {len(findings)} findings")
+        if omitted:
+            bits.append("sections omitted: " + ", ".join(omitted))
+        return [
+            "",
+            f"[Truncated: {'; '.join(bits)}; whole sections/findings "
+            f"omitted to fit {max_chars} chars. Mandatory attribution "
+            "and the idempotency marker above are complete.]",
+        ]
+
+    def assemble(
+        optional: list[tuple[str, str]],
+        sections: list[list[str]],
+        shown: int,
+        omitted: list[str],
+        *,
+        reserve_note: bool = False,
+    ) -> str:
         parts = mandatory_lines + [f"| {n} | {v} |" for n, v in optional]
         for section in sections:
             parts = parts + section
-        if omitted_note:
-            parts = parts + [
-                "",
-                f"[Truncated: showing {shown} of {len(findings)} "
-                f"findings; whole sections/findings omitted to fit "
-                f"{max_chars} chars. Mandatory attribution and the "
-                "idempotency marker above are complete.]",
-            ]
+        note = truncation_lines(shown, omitted)
+        if reserve_note and not note:
+            # Mid-pack: keep budget for a note that may be required once
+            # later optional rows/sections/findings are dropped.
+            note = truncation_lines(
+                min(shown, max(0, len(findings) - 1)) if findings else 0,
+                omitted or ["Summary"],
+            )
+        parts = parts + note
         return "\n".join(parts + footer) + "\n"
 
-    # Reserve the complete mandatory attribution + marker first.
-    # Optional rows/sections/findings are added whole, in order, only
-    # while they fit; nothing is hard-cut, so escapes and the table
-    # can never be split. If even the minimum cannot fit, refuse.
-    minimum = assemble([], [findings_header], 0, bool(findings))
+    # Phase 1: everything that will be rendered fits → only note when
+    # max_findings already dropped findings (shown < total).
+    blocks_shown = len(findings[:max_findings]) if findings else 0
+    full_sections = [summary_section, findings_header] + blocks
+    full = assemble(optional_rows, full_sections, blocks_shown, [])
+    if len(full) <= max_chars:
+        return full
+
+    # Phase 2: truncate. Reserve note budget on every trial so omitted
+    # optional rows/Summary cannot silently disappear when all findings
+    # still fit. Optional rows/sections/findings are added whole only.
+    minimum = assemble([], [findings_header], 0, ["Summary"], reserve_note=True)
     if len(minimum) > max_chars:
         raise PublishRefusedError(
             "refusing to render: mandatory attribution and marker "
@@ -597,29 +638,50 @@ def render_markdown(
         )
     chosen_optional: list[tuple[str, str]] = []
     for row in optional_rows:
-        trial = assemble(chosen_optional + [row], [findings_header], 0, bool(findings))
+        trial_optional = chosen_optional + [row]
+        trial = assemble(
+            trial_optional,
+            [findings_header],
+            0,
+            omitted_names(trial_optional, has_summary=False),
+            reserve_note=True,
+        )
         if len(trial) <= max_chars:
             chosen_optional.append(row)
     sections: list[list[str]] = []
-    trial = assemble(chosen_optional, [summary_section, findings_header], 0, bool(findings))
+    has_summary = False
+    trial = assemble(
+        chosen_optional,
+        [summary_section, findings_header],
+        0,
+        omitted_names(chosen_optional, has_summary=True),
+        reserve_note=True,
+    )
     if len(trial) <= max_chars:
         sections.append(summary_section)
+        has_summary = True
     sections.append(findings_header)
     shown = 0
     for block in blocks:
         is_finding = bool(findings)
+        next_shown = shown + (1 if is_finding else 0)
         trial = assemble(
-            chosen_optional, sections + [block],
-            shown + (1 if is_finding else 0),
-            is_finding and shown + 1 < len(findings),
+            chosen_optional,
+            sections + [block],
+            next_shown,
+            omitted_names(chosen_optional, has_summary=has_summary),
+            reserve_note=True,
         )
         if len(trial) > max_chars:
             break
         sections.append(block)
         if is_finding:
             shown += 1
-    text = assemble(chosen_optional, sections, shown, shown < len(findings))
+    omitted = omitted_names(chosen_optional, has_summary=has_summary)
+    text = assemble(chosen_optional, sections, shown, omitted)
     assert len(text) <= max_chars
+    # Truncation is never silent once phase 2 runs.
+    assert "[Truncated:" in text
     return text
 
 
