@@ -1,7 +1,7 @@
 # OneDev AI Reviewer (OAR)
 Lightweight, memory-aware and knowledge-aware AI code reviewer for self-hosted OneDev.
 
-**Status:** V0.1.0 development. Bootstrap CLI only (`--help` / `--version`); not yet a working reviewer.
+**Status:** V0.1.0 development. Bootstrap CLI plus LLM gateway interface/mock and `doctor` probe; not yet a working reviewer. Live gateway protocol is unverified.
 
 Python CLI for native Linux, initially targeting OneDev 16.5.8 Community and configurable enterprise LLM gateways. No Docker, database or agent framework. Advisory review only; humans merge.
 
@@ -10,6 +10,7 @@ V1 goals: external knowledge, shared PR memory, bounded read-only source expansi
 - [Architecture baseline](docs/architecture.md)
 - [Architecture decisions](docs/adr/README.md)
 - [Roadmap](docs/roadmap.md)
+- [LLM gateway adapter](docs/llm-gateway.md)
 - [Development epic](https://github.com/jxb8901/onedev-ai-reviewer/issues/1)
 - [Contributor instructions](AGENTS.md)
 
@@ -46,4 +47,10 @@ Run the offline test suite:
 
 ```sh
 PYTHONPATH=src python3 -m unittest discover -s tests -v
+```
+
+Probe the LLM adapter (mock; live gateway is unverified and fails closed):
+
+```sh
+PYTHONPATH=src python3 -m oar doctor
 ```
