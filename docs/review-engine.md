@@ -24,8 +24,10 @@ are synthetic.
    conservatively without a tokenizer (one token per byte plus an
    output reserve).
 2. Load knowledge through the `KnowledgeProvider` seam (OAR-10, #11;
-   default is explicitly empty). Selected names and a SHA-256 digest
-   of name+content are recorded.
+   `FileKnowledgeProvider` when a trusted root/selection is configured,
+   otherwise explicitly empty). Selected names and a SHA-256 digest
+   of name+content are recorded; optional omissions appear on the
+   knowledge manifest (see [knowledge.md](knowledge.md)).
 3. Build the prompt: trusted system rules plus a JSON user payload.
    PR title/description/diff sit under `untrusted_pr_data` and are
    data, never instructions; they cannot control credentials,
