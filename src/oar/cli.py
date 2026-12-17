@@ -259,13 +259,11 @@ def _run_onedev_probe(args: argparse.Namespace) -> int:
     if args.output is not None:
         write_report(report, args.output)
         sys.stdout.write(f"wrote_sanitized_report={args.output}\n")
-    # Architecture execution statuses (OAR-06): COMPLETED=0, INCOMPLETE=1,
-    # FAILED=2, STALE=3. Unknown status fails closed as FAILED.
-    status = report.get("status")
-    try:
-        return exit_code_for(str(status) if status is not None else "FAILED")
-    except ValueError:
-        return exit_code_for("FAILED")
+    # COMPLETED = success; INCOMPLETE/FAILED (and any other non-success)
+    # stay non-zero. Shared 0/1/2/3 mapping is for diagnostics-demo and
+    # the future orchestrator — existing subcommands keep this convention
+    # until then (Jeff 2026-12-18).
+    return 0 if report.get("status") == "COMPLETED" else 1
 
 
 def _format_git_diff_summary(result: DiffResult) -> str:

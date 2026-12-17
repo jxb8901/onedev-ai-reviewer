@@ -27,10 +27,12 @@ treated as success. A completed run with no findings is still
 | `FAILED` | 2 |
 | `STALE` | 3 |
 
-`oar diagnostics-demo` and `oar onedev-probe` use this mapping today.
-`git-diff` and `doctor` keep narrower conventions until the review
-orchestrator adopts the shared table (truncated → non-zero; doctor
-unverified → 2).
+**Confirmed for trusted CI** (Jeff 2026-12-18 Asia/Hong_Kong).
+`oar diagnostics-demo` uses this mapping now. Existing subcommands
+(`onedev-probe`, `git-diff`, `doctor`) keep their current conventions
+until the review orchestrator adopts the shared table
+(`onedev-probe`: COMPLETED→0, else→1; `git-diff`: error/truncated→1;
+`doctor`: fail→1, unverified→2).
 
 ## Correlated fields
 

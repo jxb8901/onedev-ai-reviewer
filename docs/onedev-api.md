@@ -39,7 +39,9 @@ Probe ``status`` uses architecture execution statuses (OAR-06):
 ``COMPLETED``, ``INCOMPLETE``, ``FAILED`` (``STALE`` is for review publish
 races, not this probe). Incomplete coverage (version target mismatch,
 merge-preview failure, linked-issue sample gaps) is ``INCOMPLETE``, never
-a legacy ``PARTIAL``. CLI exit codes follow ``oar.diagnostics.exit_code_for``.
+a legacy ``PARTIAL``. The ``onedev-probe`` CLI still exits 0 only on
+``COMPLETED`` and 1 otherwise until the orchestrator adopts the shared
+0/1/2/3 mapping.
 
 ## API prefix
 
