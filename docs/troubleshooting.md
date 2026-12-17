@@ -1,0 +1,52 @@
+# Troubleshooting (OAR-11)
+
+Synthetic/public guidance. Do not paste enterprise URLs, tokens, diffs or
+prompt bodies into public issues.
+
+## Doctor
+
+| Observation | Likely cause | What to do |
+|---|---|---|
+| `check prereq: fail` Python version | Host &lt; 3.10 | Install/use Python 3.10+ |
+| `check prereq: fail` git not found | Git missing or wrong `--git` | Install Git or pass `--git /path/to/git` |
+| `check config: fail` | Invalid JSON, empty `OAR_CONFIG`/`OAR_MODEL`, unknown alias | Fix trusted config; no silent fallback |
+| `check llm: fail` with `mode=unverified` | `--llm live` | Expected; use mock until gateway verified |
+| `check onedev: skip` | Credentials unset or no `--connect` | Set `OAR_ONEDEV_URL`/`USER`/`TOKEN` and pass `--connect`, or run `oar onedev-probe` |
+| `check onedev: fail` | Auth/TLS/network/API | Inspect stage/http_status only; full probe via `onedev-probe`; gaps → #3 |
+
+Exit codes: `0` all non-skipped checks ok; `1` failed check; `2` config
+error or live-LLM unverified.
+
+## Review engine
+
+| Observation | Likely cause | What to do |
+|---|---|---|
+| `INCOMPLETE` before LLM | Truncated/empty/unlabelled diff, oversized input, knowledge budget | Supply complete evidence; reduce knowledge; see [review-engine.md](review-engine.md) |
+| `FAILED` + `UNDETERMINED` | Invalid model JSON, timeout, publisher error | Do not treat as no findings; check diagnostics |
+| `STALE` on publish | Source/target SHA moved | Re-run against current SHAs |
+| `--publish` fails closed | No OAR-09 publisher wired in CLI | Dry-run only until publisher lands (#10) |
+| Secret appears in logs | Bug | Stop; file issue; never commit the log |
+
+## Installation
+
+| Observation | Likely cause | What to do |
+|---|---|---|
+| `install.sh` refuses | Missing `src/oar` or Python &lt; 3.10 | Use a complete offline archive |
+| Config overwritten | Should not happen | Installer only writes example when `config.json` absent; restore from backup |
+| Uninstall deleted knowledge | `--purge` used | Restore from backup; default uninstall preserves `/data/oar` |
+| `oar: command not found` | Wrapper not on `PATH` | Use `$PREFIX/bin/oar` or adjust `OAR_BIN_DIR` |
+
+## Connectivity
+
+- Gateway: protocol unverified — never invent request shapes; return gaps to #4.
+- OneDev: provisional paths only; use `oar onedev-probe` for structured
+  sanitized reports; return gaps to #3.
+- No silent TLS downgrade; `http://` requires explicit lab flags on probes.
+
+## Getting a clean local signal
+
+```sh
+PYTHONPATH=src python3 -m oar doctor --check prereq
+PYTHONPATH=src python3 -m oar doctor --check config --config config.example.json
+PYTHONPATH=src python3 -m unittest discover -s tests -v
+```

@@ -1,7 +1,7 @@
 # OneDev AI Reviewer (OAR)
 Lightweight, memory-aware and knowledge-aware AI code reviewer for self-hosted OneDev.
 
-**Status:** V0.1.0 development. CLI bootstrap, OneDev REST client/probe (`onedev-probe`), local Git merge-base diff (`git-diff`), LLM gateway interface/mock with `doctor` probe, trusted configuration/model aliases, structured diagnostics (`diagnostics-demo`), structured review result validation (`validate-result`), basic knowledge loader/context budget (`knowledge-load`), a minimal dry-run review engine (`review`, mock LLM), and an advisory PR summary publisher with model attribution (library; mock transport only, not yet wired into the CLI); not yet a working live reviewer. Live gateway protocol is unverified.
+**Status:** V0.1.0 development. CLI bootstrap, OneDev REST client/probe (`onedev-probe`), local Git merge-base diff (`git-diff`), host `doctor` (prerequisites, config, LLM mock, optional OneDev), trusted configuration/model aliases, structured diagnostics (`diagnostics-demo`), structured review result validation (`validate-result`), basic knowledge loader/context budget (`knowledge-load`), a minimal dry-run review engine (`review`, mock LLM), an advisory PR summary publisher with model attribution (library; mock transport only, not yet wired into the CLI), and offline Linux packaging (`packaging/`); not yet a working live reviewer. Live gateway protocol is unverified. Formal `v0.1.0-rc1` waits on maintainer publication after packaging merge.
 
 Python CLI for native Linux, initially targeting OneDev 16.5.8 Community and configurable enterprise LLM gateways. No Docker, database or agent framework. Advisory review only; humans merge.
 
@@ -18,7 +18,13 @@ V1 goals: external knowledge, shared PR memory, bounded read-only source expansi
 - [Review result validation](docs/review-result.md)
 - [Knowledge loader & context budget](docs/knowledge.md) (samples: `samples/knowledge/`)
 - [Review engine](docs/review-engine.md) (dry-run default; mock evidence only)
+<<<<<<< HEAD
 - [PR summary publisher](docs/publisher.md) (advisory Markdown, dry-run default; mock transport only)
+=======
+- [Offline installation](docs/install.md)
+- [Acceptance (mock vs real)](docs/acceptance.md)
+- [Troubleshooting](docs/troubleshooting.md)
+>>>>>>> 727217c (feat: offline package, expanded doctor, acceptance (OAR-11))
 - [Development epic](https://github.com/jxb8901/onedev-ai-reviewer/issues/1)
 - [Contributor instructions](AGENTS.md)
 
@@ -45,10 +51,20 @@ PYTHONPATH=src python3 -m oar review --help
 Live OneDev probing (internal host only; never commit credentials or real
 payloads) is documented in [docs/onedev-api.md](docs/onedev-api.md).
 
-Or install the `oar` console script. Offline installation requires
-pre-provisioned build tooling in the environment: pip, setuptools>=61 and a
-compatible wheel build backend/tooling as required by the installed
-setuptools. With those already present and no network access:
+Preferred offline path for operators: build/install the Linux tar.gz
+(see [docs/install.md](docs/install.md)):
+
+```sh
+SOURCE_COMMIT="$(git rev-parse HEAD)" python3 packaging/build_offline_tarball.py
+# extract dist/oar-*-linux.tar.gz, then:
+./install.sh
+oar doctor
+```
+
+From a checkout you can also install the `oar` console script. That path
+requires pre-provisioned build tooling (pip, setuptools>=61 and a
+compatible wheel backend). With those already present and no network
+access:
 
 ```sh
 python3 -m pip install --no-build-isolation --no-deps --no-index .
@@ -67,8 +83,8 @@ Run the offline test suite:
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
 
-Probe the LLM adapter (mock/simulated only; there is no live transport
-until the gateway protocol is verified, and `--llm live` fails closed):
+Host doctor (prerequisites, config, LLM mock; OneDev skipped without
+credentials; `--llm live` fails closed):
 
 ```sh
 PYTHONPATH=src python3 -m oar doctor
@@ -84,7 +100,8 @@ Run one synthetic mock review (dry-run; nothing is published):
 ```sh
 PYTHONPATH=src python3 -m oar review --project group/name --pr-number 7 \
   --source-sha <40-hex> --target-sha <40-hex> --merge-base-sha <40-hex> \
-  --diff-file synthetic.patch --changed-path app.py --diff-complete
+  --diff-file samples/acceptance/synthetic.patch \
+  --changed-path app.py --diff-complete
 ```
 
 (`--diff-complete` is caller-supplied synthetic evidence, explicitly

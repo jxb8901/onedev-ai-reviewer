@@ -92,13 +92,16 @@ enabled. Endpoint and credentials will come from trusted configuration
 
 ## Doctor probe
 
+OAR-11 expanded `oar doctor` into a host suite. The LLM check still uses
+this adapter:
+
 ```sh
-oar doctor                 # mock probe, labelled mode=mock
-oar doctor --model deepseek
+oar doctor                 # prereq + config + llm mock + onedev skip
+oar doctor --check llm --model deepseek
 oar doctor --llm live      # fails closed: mode=unverified, exit 2
 ```
 
-The probe sends one synthetic ping and reports actual model, usage,
-finish reason and request ID. A mock/simulated result proves only the
-interface; live acceptance requires the verified gateway. A blank
-`--model` is a clean CLI error (exit 2).
+The LLM check sends one synthetic ping (mock) and reports mode/detail.
+A mock/simulated result proves only the interface; live acceptance
+requires the verified gateway. A blank `--model` is a clean CLI error
+(exit 2). See [install.md](install.md) and [troubleshooting.md](troubleshooting.md).

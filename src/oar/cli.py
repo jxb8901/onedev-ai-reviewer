@@ -6,7 +6,9 @@ OAR-04 adds ``git-diff``, OAR-05 adds trusted configuration/model-alias
 selection to ``doctor``, OAR-06 adds ``diagnostics-demo``, OAR-07 adds
 ``review`` (minimal dry-run-by-default engine; mock LLM until the gateway
 protocol is verified; ``--publish`` fails closed until OAR-09), OAR-08
-adds ``validate-result``, and OAR-10 adds ``knowledge-load``.
+adds ``validate-result``, OAR-10 adds ``knowledge-load``, and OAR-11
+expands ``doctor`` with prerequisites, config and optional OneDev checks
+plus offline packaging.
 """
 
 from __future__ import annotations
@@ -60,7 +62,8 @@ from oar.knowledge import (
     manifest_to_summary,
 )
 from oar.reviewer import MAX_DIFF_BYTES, ReviewEngine, ReviewInput
-from oar.llm import MockLLMClient, doctor_probe
+from oar.doctor import CHECK_NAMES, run_doctor_suite
+from oar.llm import MockLLMClient
 from oar.result import (
     FIXTURE_NAMES,
     MAX_RESULT_BYTES,
@@ -208,19 +211,37 @@ def build_parser() -> argparse.ArgumentParser:
 
     doctor = subparsers.add_parser(
         "doctor",
-        help="probe the LLM gateway adapter (mock by default)",
+        help=(
+            "host diagnostics: prerequisites, config, LLM mock probe, "
+            "optional OneDev connectivity (OAR-11)"
+        ),
         description=(
-            "Send one synthetic ping through the LLM adapter and report "
-            "actual model, usage, finish reason and request ID. The live "
-            "gateway protocol is unverified, so --llm live fails closed "
-            "until internal probes verify it; it never contacts a gateway."
+            "Run offline host diagnostics by default: Python/Git "
+            "prerequisites, trusted config validation, and a synthetic "
+            "LLM mock probe. The live gateway protocol is unverified, so "
+            "--llm live fails closed and never contacts a gateway. "
+            "OneDev connectivity is skipped unless credentials are set; "
+            "pass --connect to attempt the provisional server-version "
+            "probe (contracts remain unverified)."
+        ),
+    )
+    doctor.add_argument(
+        "--check",
+        action="append",
+        choices=CHECK_NAMES,
+        dest="checks",
+        default=None,
+        help=(
+            "limit to one check (repeatable): "
+            + ", ".join(CHECK_NAMES)
+            + " (default: all)"
         ),
     )
     doctor.add_argument(
         "--llm",
         choices=("mock", "live"),
         default="mock",
-        help="adapter to probe (default: mock)",
+        help="LLM adapter mode for the llm check (default: mock)",
     )
     doctor.add_argument(
         "--model",
@@ -238,6 +259,19 @@ def build_parser() -> argparse.ArgumentParser:
             "path to trusted JSON config "
             f"(default: env {ENV_CONFIG}; no implicit discovery)"
         ),
+    )
+    doctor.add_argument(
+        "--connect",
+        action="store_true",
+        help=(
+            "attempt a live OneDev server-version probe when "
+            "OAR_ONEDEV_URL/USER/TOKEN are set (provisional; unverified)"
+        ),
+    )
+    doctor.add_argument(
+        "--git",
+        default="git",
+        help="trusted git executable for the prereq check (default: git)",
     )
 
     diag = subparsers.add_parser(
@@ -621,26 +655,30 @@ def _run_git_diff(args: argparse.Namespace) -> int:
 
 
 def _run_doctor(args: argparse.Namespace) -> int:
+    checks = tuple(args.checks) if args.checks else CHECK_NAMES
     try:
-        config = load_config(args.config)
-        selected = resolve_model(config, explicit=args.model)
-    except ConfigError as exc:
+        report = run_doctor_suite(
+            checks=checks,
+            config_path=args.config,
+            explicit_model=args.model,
+            llm_mode=args.llm,
+            connect_onedev=args.connect,
+            git_executable=args.git,
+        )
+    except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
-    print(f"config_source: {config.source}")
-    print(f"model_alias: {selected.alias} (selection: {selected.source})")
-    if args.llm == "live":
-        # Configured endpoint/alias do not verify the gateway protocol;
-        # report unverified instead of inventing a gateway call.
-        print("llm doctor: mode=unverified ok=false")
-        print(
-            "detail: gateway protocol, model IDs and limits are not "
-            "verified; live probe is disabled"
-        )
-        return 2
-    report = doctor_probe(MockLLMClient(), model=selected.alias)
     print(report.render())
-    return 0 if report.ok else 1
+    # Preserve prior conventions: invalid config / live-unverified → 2;
+    # other failed checks → 1; all ok (skips allowed) → 0.
+    failed = [c for c in report.checks if not c.skipped and not c.ok]
+    if not failed:
+        return 0
+    if any(c.name == "config" for c in failed) or (
+        any(c.name == "llm" for c in failed) and args.llm == "live"
+    ):
+        return 2
+    return 1
 
 
 def _run_diagnostics_demo(args: argparse.Namespace) -> int:

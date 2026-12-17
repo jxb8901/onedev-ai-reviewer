@@ -200,16 +200,18 @@ class DoctorCliTests(unittest.TestCase):
     def test_doctor_builtin_default(self):
         code, out, _ = self.run_cli(["doctor"], {})
         self.assertEqual(code, 0)
-        self.assertIn("model_alias: qwen (selection: built-in-default)", out)
+        self.assertIn("alias=qwen", out)
+        self.assertIn("selection=built-in-default", out)
         self.assertIn("mode=mock", out)
 
     def test_doctor_env_model_and_unknown_no_fallback(self):
         code, out, _ = self.run_cli(["doctor"], {"OAR_MODEL": "deepseek"})
         self.assertEqual(code, 0)
-        self.assertIn("model_alias: deepseek (selection: environment)", out)
-        code, _, err = self.run_cli(["doctor", "--model", "nope"], {})
+        self.assertIn("alias=deepseek", out)
+        self.assertIn("selection=environment", out)
+        code, out, err = self.run_cli(["doctor", "--model", "nope"], {})
         self.assertEqual(code, 2)
-        self.assertIn("no fallback", err)
+        self.assertIn("no fallback", out + err)
 
     def test_doctor_config_file_disabled_explicit(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -217,12 +219,13 @@ class DoctorCliTests(unittest.TestCase):
             path.write_text(json.dumps(SAMPLE))
             code, out, _ = self.run_cli(["doctor", "--config", str(path)], {})
             self.assertEqual(code, 0)
-            self.assertIn("model_alias: deepseek (selection: config-default)", out)
-            code, _, err = self.run_cli(
+            self.assertIn("alias=deepseek", out)
+            self.assertIn("selection=config-default", out)
+            code, out, err = self.run_cli(
                 ["doctor", "--config", str(path), "--model", "legacy"], {}
             )
             self.assertEqual(code, 2)
-            self.assertIn("disabled", err)
+            self.assertIn("disabled", out + err)
 
     def test_doctor_live_still_unverified_and_secret_not_printed(self):
         code, out, err = self.run_cli(
@@ -395,12 +398,12 @@ class DoctorCliStrictTests(unittest.TestCase):
         return code, out.getvalue(), err.getvalue()
 
     def test_doctor_empty_env_vars_exit_2(self):
-        code, _, err = self.run_cli(["doctor"], {"OAR_MODEL": ""})
+        code, out, err = self.run_cli(["doctor"], {"OAR_MODEL": ""})
         self.assertEqual(code, 2)
-        self.assertIn("OAR_MODEL is set but empty", err)
-        code, _, err = self.run_cli(["doctor"], {"OAR_CONFIG": ""})
+        self.assertIn("OAR_MODEL is set but empty", out + err)
+        code, out, err = self.run_cli(["doctor"], {"OAR_CONFIG": ""})
         self.assertEqual(code, 2)
-        self.assertIn("OAR_CONFIG is set but empty", err)
+        self.assertIn("OAR_CONFIG is set but empty", out + err)
 
     def test_doctor_invalid_endpoint_and_duplicate_json_exit_2(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -409,15 +412,15 @@ class DoctorCliStrictTests(unittest.TestCase):
                 {"version": 1, "models": {"qwen": {
                     "endpoint": "https://gateway.example.invalid:99999"}}}
             ))
-            code, _, err = self.run_cli(["doctor", "--config", str(path)], {})
+            code, out, err = self.run_cli(["doctor", "--config", str(path)], {})
             self.assertEqual(code, 2)
-            self.assertIn("endpoint", err)
+            self.assertIn("endpoint", out + err)
             path.write_text(
                 '{"version": 1, "version": 1, "models": {"qwen": {}}}'
             )
-            code, _, err = self.run_cli(["doctor", "--config", str(path)], {})
+            code, out, err = self.run_cli(["doctor", "--config", str(path)], {})
             self.assertEqual(code, 2)
-            self.assertIn("duplicate key", err)
+            self.assertIn("duplicate key", out + err)
 
 
 if __name__ == "__main__":

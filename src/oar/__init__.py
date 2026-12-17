@@ -4,8 +4,9 @@ V0.1.0 foundation package. This release adds the CLI entry point, OneDev
 REST client/probe (OAR-02), LLM gateway interface/mock (OAR-03), local
 Git merge-base diff access (OAR-04), trusted configuration/model aliases
 (OAR-05), structured diagnostics (OAR-06), a minimal dry-run review
-engine (OAR-07), structured review result validation (OAR-08), and
-basic knowledge loader/context budget (OAR-10).
+engine (OAR-07), structured review result validation (OAR-08), basic
+knowledge loader/context budget (OAR-10), and offline packaging plus
+expanded host doctor / automated acceptance (OAR-11).
 """
 
 __version__ = "0.1.0.dev0"

@@ -33,7 +33,16 @@ jobs:
           test -s docs/review-result.md
           test -s docs/configuration.md
           test -s docs/knowledge.md
+          test -s docs/install.md
+          test -s docs/acceptance.md
+          test -s docs/troubleshooting.md
           test -s samples/knowledge/always.md
+          test -s samples/acceptance/synthetic.patch
+          test -s packaging/build_offline_tarball.py
+          test -s packaging/install.sh
+          test -s packaging/uninstall.sh
+          test -s VERSION
+          test -s CHANGELOG.md
       # Offline, synthetic tests only; no runtime dependencies to install.
       - name: Run unit tests
         run: |
@@ -44,6 +53,14 @@ jobs:
         run: |
           PYTHONPATH=src python3 -m oar --help
           PYTHONPATH=src python3 -m oar --version
+          PYTHONPATH=src python3 -m oar doctor --check prereq --check config --check llm
+      - name: Offline tarball build smoke
+        run: |
+          SOURCE_COMMIT="${GITHUB_SHA}" python3 packaging/build_offline_tarball.py --version 0.1.0-ci
+          test -s dist/oar-0.1.0-ci-linux.tar.gz
+          test -s dist/oar-0.1.0-ci-linux.tar.gz.sha256
+          # Guardrail: archive must not contain VCS or test trees.
+          ! tar -tzf dist/oar-0.1.0-ci-linux.tar.gz | grep -E '/(\.git|\.github|tests)/'
       - name: Installed console script smoke test
         run: |
           # Pre-provision build tooling (newer setup-python images may not
@@ -53,3 +70,4 @@ jobs:
           cd /tmp
           oar --help
           oar --version
+          oar doctor --check prereq --check llm

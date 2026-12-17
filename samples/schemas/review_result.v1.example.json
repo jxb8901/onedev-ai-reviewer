@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "summary": "Synthetic example: no findings on the supplied diff.",
+  "coverage": "complete",
+  "findings": []
+}
