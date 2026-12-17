@@ -34,6 +34,10 @@ until the review orchestrator adopts the shared table
 (`onedev-probe`: COMPLETED→0, else→1; `git-diff`: error/truncated→1;
 `doctor`: fail→1, unverified→2).
 
+`DiagnosticSession.finalize()` derives status from stages + coverage.
+An explicit status may only demote (worsen) that evidence — never
+promote COMPLETED over incomplete/failed/stale stages or empty runs.
+
 ## Correlated fields
 
 A `DiagnosticReport` carries:

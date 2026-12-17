@@ -345,13 +345,23 @@ def _run_doctor(args: argparse.Namespace) -> int:
 
 
 def _run_diagnostics_demo(args: argparse.Namespace) -> int:
-    report = build_scenario(args.scenario)
+    try:
+        report = build_scenario(args.scenario)
+    except ValueError as exc:
+        sys.stderr.write(f"diagnostics-demo failed: {exc}\n")
+        return 2
     sys.stdout.write(format_log_line(report) + "\n")
     sys.stdout.write(report.console_summary() + "\n")
     if args.json:
         sys.stdout.write(report.to_json(trusted=False))
     if args.output is not None:
-        write_public_report(report, args.output)
+        try:
+            write_public_report(report, args.output)
+        except OSError as exc:
+            sys.stderr.write(
+                f"diagnostics-demo failed to write report: {type(exc).__name__}\n"
+            )
+            return 2
         sys.stdout.write(f"wrote_sanitized_report={args.output}\n")
     return exit_code_for(report.status)
 

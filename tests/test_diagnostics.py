@@ -25,9 +25,12 @@ from oar.diagnostics import (
     build_scenario,
     display_identifier,
     ensure_no_sensitive,
+    evidence_status,
     exit_code_for,
+    format_cause_chain,
     format_log_line,
     new_run_id,
+    parse_execution_status,
     redact_prompt_content,
     redact_secrets,
     safe_message,
@@ -163,6 +166,31 @@ class SessionAndReportTest(unittest.TestCase):
         report = session.finalize(status=ExecutionStatus.COMPLETED)
         self.assertEqual(report.status, ExecutionStatus.INCOMPLETE)
 
+    def test_finalize_completed_cannot_bypass_incomplete_stage(self) -> None:
+        session = DiagnosticSession(run_id="oar-test-3b")
+        session.set_coverage(CoverageInfo(mandatory_complete=True))
+        session.record_stage("git", ExecutionStatus.INCOMPLETE, message="trunc")
+        report = session.finalize(status=ExecutionStatus.COMPLETED)
+        self.assertEqual(report.status, ExecutionStatus.INCOMPLETE)
+
+    def test_finalize_completed_empty_stages_is_incomplete(self) -> None:
+        session = DiagnosticSession(run_id="oar-test-3c")
+        session.set_coverage(CoverageInfo(mandatory_complete=True))
+        report = session.finalize(status=ExecutionStatus.COMPLETED)
+        self.assertEqual(report.status, ExecutionStatus.INCOMPLETE)
+
+    def test_explicit_incomplete_cannot_mask_failed(self) -> None:
+        session = DiagnosticSession(run_id="oar-test-3d")
+        session.record_exception("llm", RuntimeError("boom"))
+        report = session.finalize(status=ExecutionStatus.INCOMPLETE)
+        self.assertEqual(report.status, ExecutionStatus.FAILED)
+
+    def test_explicit_incomplete_cannot_mask_stale(self) -> None:
+        session = DiagnosticSession(run_id="oar-test-3e")
+        session.mark_stale("moved")
+        report = session.finalize(status=ExecutionStatus.INCOMPLETE)
+        self.assertEqual(report.status, ExecutionStatus.STALE)
+
     def test_failed_preserves_cause_type_and_redacts(self) -> None:
         session = DiagnosticSession(
             run_id="oar-test-4",
@@ -203,6 +231,7 @@ class SessionAndReportTest(unittest.TestCase):
         )
         # Cause chain preserved in trusted text (types), without secrets.
         self.assertIn("RuntimeError", trusted["stages"][-1]["cause"])
+        self.assertIn("OneDevError", trusted["stages"][-1]["cause"])
 
     def test_stale_status_and_exit(self) -> None:
         session = DiagnosticSession(run_id="oar-test-5")
@@ -235,6 +264,73 @@ class SessionAndReportTest(unittest.TestCase):
         self.assertEqual(stages[0]["request_id"], "req-llm")
         self.assertEqual(stages[1]["stage"], "unified_diff")
         self.assertEqual(stages[1]["extra"]["git_exit_code"], 128)
+        trusted_git = report.trusted_dict()["stages"][1]
+        # Git trusted_dict fields preserved (argv/repo/stderr) when present.
+        self.assertEqual(trusted_git["extra"]["git_exit_code"], 128)
+        self.assertIn("OSError", trusted_git["cause"])
+
+    def test_coverage_and_extra_redaction(self) -> None:
+        session = DiagnosticSession(
+            run_id="oar-test-redact",
+            secrets_list=[SECRET],
+            prompts=[PROMPT],
+        )
+        session.set_coverage(
+            CoverageInfo(
+                mandatory_complete=False,
+                omitted=(f"skip-{SECRET}", PROMPT),
+                detail=f"missing {SECRET} and {PROMPT}",
+            )
+        )
+        session.record_stage(
+            "git",
+            ExecutionStatus.INCOMPLETE,
+            message="ok",
+            extra={
+                "truncated": True,
+                "path": f"/x/{SECRET}",
+                "evil key": SECRET,
+                "not_allowed": SECRET,
+            },
+        )
+        report = session.finalize()
+        public = report.public_dict()
+        ensure_no_sensitive(public, secrets_list=[SECRET], prompts=[PROMPT])
+        ensure_no_sensitive(
+            report.console_summary(), secrets_list=[SECRET], prompts=[PROMPT]
+        )
+        self.assertNotIn("evil key", public["stages"][0].get("extra", {}))
+        self.assertNotIn("not_allowed", public["stages"][0].get("extra", {}))
+        self.assertTrue(public["stages"][0]["extra"]["truncated"])
+        trusted = report.trusted_dict()
+        ensure_no_sensitive(trusted, secrets_list=[SECRET], prompts=[PROMPT])
+        # Legitimate model/request kept exact when clean.
+        session2 = DiagnosticSession(run_id="oar-clean", model="qwen")
+        session2.set_model(request_id="req-exact-1")
+        session2.record_stage("config", ExecutionStatus.COMPLETED)
+        session2.set_coverage(CoverageInfo(mandatory_complete=True))
+        clean = session2.finalize()
+        self.assertEqual(clean.trusted_dict()["model"], "qwen")
+        self.assertEqual(clean.trusted_dict()["request_id"], "req-exact-1")
+
+    def test_cause_cycle_guarded(self) -> None:
+        a = RuntimeError("a")
+        b = RuntimeError("b")
+        a.__cause__ = b
+        b.__cause__ = a
+        text = format_cause_chain(a)
+        self.assertIn("cause cycle", text)
+
+    def test_mapping_log_line_escapes_status(self) -> None:
+        line = format_log_line(
+            {"run_id": "run-1", "status": "FAILED\nforged=1"}, level="INFO"
+        )
+        self.assertNotIn("\n", line)
+        self.assertIn("status=FAILED?forged?1", line)
+
+    def test_parse_execution_status_rejects_unknown(self) -> None:
+        with self.assertRaises(ValueError):
+            parse_execution_status("PARTIAL")
 
     def test_public_json_roundtrip_file(self) -> None:
         report = build_scenario("failed", secret=SECRET, prompt=PROMPT)
@@ -371,6 +467,66 @@ class DiagnosticsCliTest(unittest.TestCase):
             self.assertIn("wrote_sanitized_report=", out)
             data = json.loads(path.read_text(encoding="utf-8"))
             ensure_no_sensitive(data, secrets_list=[SECRET], prompts=[PROMPT])
+
+    def test_output_oserror_exits_2(self) -> None:
+        with mock.patch(
+            "oar.cli.write_public_report", side_effect=OSError("disk full")
+        ):
+            rc, _, err = self.run_main(
+                [
+                    "diagnostics-demo",
+                    "--scenario",
+                    "completed",
+                    "--output",
+                    "/tmp/oar-diag-should-fail.json",
+                ]
+            )
+        self.assertEqual(rc, 2)
+        self.assertIn("failed to write report", err)
+
+
+class FinalizeMonotonicityMatrixTest(unittest.TestCase):
+    """P1: evidence wins; explicit status cannot promote."""
+
+    def test_matrix(self) -> None:
+        cases = [
+            # stages, coverage_incomplete, explicit, expected
+            (("COMPLETED",), False, None, "COMPLETED"),
+            (("COMPLETED",), False, "COMPLETED", "COMPLETED"),
+            (("INCOMPLETE",), False, "COMPLETED", "INCOMPLETE"),
+            ((), False, "COMPLETED", "INCOMPLETE"),
+            (("COMPLETED",), True, "COMPLETED", "INCOMPLETE"),
+            (("FAILED",), False, "INCOMPLETE", "FAILED"),
+            (("STALE",), False, "INCOMPLETE", "STALE"),
+            (("FAILED", "STALE"), False, "COMPLETED", "FAILED"),
+            (("STALE", "INCOMPLETE"), False, None, "STALE"),
+        ]
+        for stages, cov_bad, explicit, expected in cases:
+            with self.subTest(
+                stages=stages, cov_bad=cov_bad, explicit=explicit, expected=expected
+            ):
+                session = DiagnosticSession(run_id="oar-matrix")
+                session.set_coverage(
+                    CoverageInfo(
+                        mandatory_complete=not cov_bad,
+                        omitted=("x",) if cov_bad else (),
+                    )
+                )
+                for st in stages:
+                    session.record_stage(
+                        "s",
+                        ExecutionStatus(st),
+                        message=st.lower(),
+                    )
+                kw = {}
+                if explicit is not None:
+                    kw["status"] = ExecutionStatus(explicit)
+                report = session.finalize(**kw)
+                self.assertEqual(report.status.value, expected)
+                # evidence_status alone matches when no explicit demotion beyond evidence
+                ev = evidence_status(session.stages, session.coverage)
+                if explicit is None:
+                    self.assertEqual(report.status, ev)
 
 
 if __name__ == "__main__":
