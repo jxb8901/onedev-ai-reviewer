@@ -22,8 +22,10 @@ Usage: uninstall.sh [--prefix DIR] [--bin-dir DIR] [--config-dir DIR]
 Removes the OAR runtime and owned wrapper. External config, knowledge,
 review state and logs are preserved unless --purge is supplied.
 
+All ownership and path checks run before any destructive action.
 Destructive removal requires the ownership marker under PREFIX. Purge
-refuses dangerous roots (/, /etc, /var, /home, …).
+requires ownership markers under each existing config/data/log directory
+and refuses dangerous roots (/, /etc, /var, /home, …).
 EOF
 }
 
@@ -105,11 +107,9 @@ done
 MARKER_PATH="${PREFIX}/${MARKER_NAME}"
 WRAPPER="${BIN_DIR}/oar"
 
+# --- Preflight: validate every destructive target before any rm. ---
 if [[ -e "${WRAPPER}" ]]; then
-  if grep -qF "${WRAPPER_MARKER}" "${WRAPPER}" 2>/dev/null; then
-    rm -f -- "${WRAPPER}"
-    echo "removed ${WRAPPER}"
-  else
+  if ! grep -qF "${WRAPPER_MARKER}" "${WRAPPER}" 2>/dev/null; then
     echo "error: refusing to remove unrelated wrapper at ${WRAPPER}" >&2
     exit 2
   fi
@@ -120,10 +120,9 @@ if [[ -e "${PREFIX}" ]]; then
     echo "error: PREFIX=${PREFIX} missing ${MARKER_NAME}; refuse rm -rf" >&2
     exit 2
   fi
-  rm -rf -- "${PREFIX}"
-  echo "removed ${PREFIX}"
 fi
 
+PURGE_TARGETS=()
 if [[ "${PURGE}" -eq 1 ]]; then
   for dir in "${CONFIG_DIR}" "${DATA_DIR}" "${LOG_DIR}"; do
     if is_dangerous_path "${dir}"; then
@@ -134,16 +133,31 @@ if [[ "${PURGE}" -eq 1 ]]; then
       echo "error: purge target ${dir} overlaps PREFIX" >&2
       exit 2
     fi
-    # Require a dedicated leaf name containing 'oar' to reduce accidents.
-    base="$(basename -- "${dir}")"
-    if [[ "${base}" != *oar* && "${base}" != *OAR* ]]; then
-      echo "error: refuse purge of ${dir} (basename must contain 'oar')" >&2
-      exit 2
-    fi
     if [[ -e "${dir}" ]]; then
-      rm -rf -- "${dir}"
-      echo "purged ${dir}"
+      if [[ ! -f "${dir}/${MARKER_NAME}" ]]; then
+        echo "error: refuse purge of ${dir} (missing ${MARKER_NAME} ownership marker)" >&2
+        exit 2
+      fi
+      PURGE_TARGETS+=("${dir}")
     fi
+  done
+fi
+
+# --- Destructive actions only after preflight passed. ---
+if [[ -e "${WRAPPER}" ]]; then
+  rm -f -- "${WRAPPER}"
+  echo "removed ${WRAPPER}"
+fi
+
+if [[ -e "${PREFIX}" ]]; then
+  rm -rf -- "${PREFIX}"
+  echo "removed ${PREFIX}"
+fi
+
+if [[ "${PURGE}" -eq 1 ]]; then
+  for dir in "${PURGE_TARGETS[@]}"; do
+    rm -rf -- "${dir}"
+    echo "purged ${dir}"
   done
 else
   echo "preserved ${CONFIG_DIR}, ${DATA_DIR}, ${LOG_DIR} (pass --purge to delete)"

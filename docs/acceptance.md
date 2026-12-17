@@ -56,10 +56,18 @@ Covered by `tests/test_acceptance.py` / `tests/test_packaging.py`:
 
 1. Issues #2–#11 reviewed and merged (including publisher #10 / OAR-09).
 2. Local + CI synthetic suites green.
-3. Build `oar-0.1.0-rc1-linux.tar.gz` + SHA256; no production data in archive.
+3. Build `oar-0.1.0-rc1-linux.tar.gz` + SHA256 from a **clean** verified
+   commit (`SOURCE_COMMIT` set; never `OAR_PACKAGE_ALLOW_DIRTY`); no
+   production data in archive. Align archive version with runtime and the
+   canonical OAR-08 prompt contract before tagging RC.
 4. Publish GitHub **prerelease** `v0.1.0-rc1` with archive, checksum, source
    commit and this guide. Disclose live blockers.
 5. Hand #13 to a human for internal acceptance — not a Codex coding task.
+
+`OAR_PACKAGE_ALLOW_DIRTY=1` is **test-only**: version token must contain
+`test`, `SOURCE_COMMIT` must be unset, and `PACKAGE_META` stamps
+`evidence=dirty_worktree_test_only`. CI (`0.1.0-ci`) and RC builds must
+not use it.
 
 OAR-09 / PR #27 is merged: `tests/test_acceptance.py` includes an
 installed-archive end-to-end dry-run/publish using the real

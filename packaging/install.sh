@@ -148,6 +148,18 @@ if [[ -e "${PREFIX}" ]]; then
   fi
 fi
 
+write_owned_marker() {
+  local path="$1" role="$2"
+  {
+    echo "oar_owned=1"
+    echo "role=${role}"
+    echo "installed_by=install.sh"
+    if [[ -f "${PREFIX}/VERSION" ]]; then
+      echo "package_version=$(tr -d '[:space:]' < "${PREFIX}/VERSION")"
+    fi
+  } > "${path}"
+}
+
 echo "Installing OAR into ${PREFIX}"
 mkdir -p "${PREFIX}" "${BIN_DIR}" \
   "${CONFIG_DIR}" \
@@ -174,14 +186,11 @@ cp -a "${SCRIPT_DIR}/PACKAGE_META.txt" "${PREFIX}/" 2>/dev/null || true
 cp -a "${SCRIPT_DIR}/install.sh" "${PREFIX}/"
 cp -a "${SCRIPT_DIR}/uninstall.sh" "${PREFIX}/"
 
-# Ownership marker for safe future upgrade/uninstall.
-{
-  echo "oar_owned=1"
-  echo "installed_by=install.sh"
-  if [[ -f "${PREFIX}/VERSION" ]]; then
-    echo "package_version=$(tr -d '[:space:]' < "${PREFIX}/VERSION")"
-  fi
-} > "${MARKER_PATH}"
+# Ownership markers for safe future upgrade/uninstall/purge.
+write_owned_marker "${MARKER_PATH}" "prefix"
+write_owned_marker "${CONFIG_DIR}/${MARKER_NAME}" "config"
+write_owned_marker "${DATA_DIR}/${MARKER_NAME}" "data"
+write_owned_marker "${LOG_DIR}/${MARKER_NAME}" "log"
 
 # Example config only when absent — never overwrite operator config.
 if [[ ! -e "${CONFIG_DIR}/config.json" ]]; then

@@ -98,12 +98,39 @@ def _git_tracked_files() -> list[str]:
     return files
 
 
-def _assert_verified_tracked_commit() -> str:
+def _dirty_override_requested() -> bool:
+    return os.environ.get("OAR_PACKAGE_ALLOW_DIRTY", "").strip() == "1"
+
+
+def _assert_dirty_override_allowed(version: str) -> None:
+    """Dirty override is test-only; CI/RC must build verified commits.
+
+    ``OAR_PACKAGE_ALLOW_DIRTY=1`` may skip the clean-tree check only when
+    the archive version token clearly labels a test build (contains
+    ``test``, case-insensitive) and ``SOURCE_COMMIT`` is unset. CI sets
+    ``SOURCE_COMMIT`` and uses non-test versions (``*-ci``, ``*-rc*``).
+    """
+    if "test" not in version.lower():
+        raise SystemExit(
+            "OAR_PACKAGE_ALLOW_DIRTY=1 is test-only; version token must "
+            f"contain 'test' (got {version!r})"
+        )
+    if os.environ.get("SOURCE_COMMIT", "").strip():
+        raise SystemExit(
+            "OAR_PACKAGE_ALLOW_DIRTY=1 refused when SOURCE_COMMIT is set; "
+            "CI/RC builds must use a clean verified commit"
+        )
+
+
+def _assert_verified_tracked_commit(version: str) -> tuple[str, bool]:
     """Require HEAD and a clean index/worktree for tracked files.
 
     Untracked files are ignored here (they are already excluded by
     ``git ls-files``); modified or staged tracked files would make the
-    archive differ from the stamped commit, so refuse the build.
+    archive differ from the stamped commit, so refuse the build unless a
+    clearly labeled test-only dirty override is active.
+
+    Returns ``(head_sha, dirty_override)``.
     """
     try:
         head = subprocess.run(
@@ -125,8 +152,10 @@ def _assert_verified_tracked_commit() -> str:
             "refusing unverified packaging stamp"
         )
 
-    if os.environ.get("OAR_PACKAGE_ALLOW_DIRTY", "").strip() == "1":
-        return head
+    dirty_override = _dirty_override_requested()
+    if dirty_override:
+        _assert_dirty_override_allowed(version)
+        return head, True
 
     try:
         # -uno: do not list untracked (packaging tests plant untracked
@@ -160,7 +189,7 @@ def _assert_verified_tracked_commit() -> str:
             "refusing package build: tracked allowlisted files differ "
             "from HEAD (commit first):\n  " + "\n  ".join(offending[:20])
         )
-    return head
+    return head, False
 
 
 def _is_allowlisted(rel: str) -> bool:
@@ -228,7 +257,13 @@ def _stage_destination(stage_root: Path, rel: str) -> Path:
     return stage_root / rel
 
 
-def _stage_package(stage_root: Path, version: str, source_commit: str) -> None:
+def _stage_package(
+    stage_root: Path,
+    version: str,
+    source_commit: str,
+    *,
+    dirty_override: bool = False,
+) -> None:
     if stage_root.exists():
         shutil.rmtree(stage_root)
     stage_root.mkdir(parents=True)
@@ -249,11 +284,18 @@ def _stage_package(stage_root: Path, version: str, source_commit: str) -> None:
         path.chmod(mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
     (stage_root / "VERSION").write_text(version + "\n", encoding="utf-8")
+    if dirty_override:
+        evidence = "dirty_worktree_test_only"
+        dirty_line = "dirty_override=1\n"
+    else:
+        evidence = "git_tracked_allowlist"
+        dirty_line = "dirty_override=0\n"
     provenance = (
         f"package_version={version}\n"
         f"runtime_version={runtime_version}\n"
         f"source_commit={source_commit}\n"
-        "evidence=git_tracked_allowlist\n"
+        f"{dirty_line}"
+        f"evidence={evidence}\n"
         "note=live OneDev/gateway contracts unverified\n"
     )
     (stage_root / "PACKAGE_META.txt").write_text(provenance, encoding="utf-8")
@@ -302,9 +344,14 @@ def build(version: str, dist_dir: Path) -> Path:
     archive_stem = f"oar-{version}-linux"
     stage_root = dist_dir / archive_stem
     archive_path = dist_dir / f"{archive_stem}.tar.gz"
-    source_commit = _assert_verified_tracked_commit()
+    source_commit, dirty_override = _assert_verified_tracked_commit(version)
 
-    _stage_package(stage_root, version, source_commit)
+    _stage_package(
+        stage_root,
+        version,
+        source_commit,
+        dirty_override=dirty_override,
+    )
 
     if archive_path.exists():
         archive_path.unlink()

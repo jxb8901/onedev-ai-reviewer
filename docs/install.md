@@ -78,11 +78,14 @@ into the config dir **only when** `config.json` is absent.
 
 Safety: PREFIX must be absolute, must not overlap config/data/log, and
 must not be a filesystem root. An existing PREFIX is replaced only when
-it contains the `.oar-owned` marker (written on first install). The
-wrapper is written only when absent or already marked
-`# OAR_OWNED_WRAPPER`. Default `--bin-dir` is derived from `--prefix`
-after flags are parsed. `uninstall.sh --purge` refuses dangerous roots
-and basenames that do not contain `oar`.
+it contains the `.oar-owned` marker (written on first install). Install
+also writes `.oar-owned` markers under config/data/log so purge can
+require real ownership rather than a basename heuristic. The wrapper is
+written only when absent or already marked `# OAR_OWNED_WRAPPER`.
+Default `--bin-dir` is derived from `--prefix` after flags are parsed.
+`uninstall.sh` preflights every path and ownership check before any
+`rm`; `--purge` refuses dangerous roots and any existing external
+directory that lacks `.oar-owned`.
 
 Smoke:
 
