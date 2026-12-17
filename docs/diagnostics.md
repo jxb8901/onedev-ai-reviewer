@@ -12,7 +12,7 @@ Architecture separates:
 | Kind | Values | Owner |
 |---|---|---|
 | Execution status | `COMPLETED`, `INCOMPLETE`, `FAILED`, `STALE` | diagnostics (this module) |
-| Review verdict | `NO_FINDINGS`, `CHANGES_SUGGESTED`, `CHANGES_REQUIRED`, `UNDETERMINED` | result validation (OAR-08) |
+| Review verdict | `NO_FINDINGS`, `CHANGES_SUGGESTED`, `CHANGES_REQUIRED`, `UNDETERMINED` | result validation (OAR-08; see [review-result.md](review-result.md)) |
 
 Incomplete coverage, hard failure and stale identity must never be
 treated as success. A completed run with no findings is still

@@ -3,8 +3,8 @@
 Subcommands are added only by the issues that implement them: OAR-02
 adds ``onedev-probe``, OAR-03 adds ``doctor`` for the LLM gateway probe,
 OAR-04 adds ``git-diff``, OAR-05 adds trusted configuration/model-alias
-selection to ``doctor``, and OAR-06 adds ``diagnostics-demo``. Review
-orchestration is not yet available.
+selection to ``doctor``, OAR-06 adds ``diagnostics-demo``, and OAR-08
+adds ``validate-result``. Review orchestration is not yet available.
 """
 
 from __future__ import annotations
@@ -41,6 +41,15 @@ from oar.diagnostics import (
     write_public_report,
 )
 from oar.llm import MockLLMClient, doctor_probe
+from oar.result import (
+    FIXTURE_NAMES,
+    ValidationError,
+    build_fixture_payload,
+    console_summary as result_console_summary,
+    parse_review_result,
+    parse_review_result_json,
+    write_result,
+)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -241,6 +250,43 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Print sanitized public JSON on stdout (in addition to summary)",
     )
+
+    validate = subparsers.add_parser(
+        "validate-result",
+        help=(
+            "Validate structured review result JSON (OAR-08). "
+            "Synthetic fixtures or a local file; no network."
+        ),
+        description=(
+            "Parse and validate oar.review_result.v1 JSON. Rejects "
+            "malformed/truncated JSON, invalid severity/path/line, and "
+            "verdict/status mismatches. Distinguishes empty completed "
+            "findings from incomplete reviews. Never contacts OneDev or "
+            "a gateway."
+        ),
+    )
+    validate_src = validate.add_mutually_exclusive_group(required=True)
+    validate_src.add_argument(
+        "--fixture",
+        choices=FIXTURE_NAMES,
+        help="Validate a built-in synthetic fixture",
+    )
+    validate_src.add_argument(
+        "--input",
+        type=Path,
+        help="Path to a review-result JSON document",
+    )
+    validate.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="Write the validated result JSON to this path (valid docs only)",
+    )
+    validate.add_argument(
+        "--json",
+        action="store_true",
+        help="Print validated JSON on stdout (valid docs only)",
+    )
     return parser
 
 
@@ -370,6 +416,51 @@ def _run_diagnostics_demo(args: argparse.Namespace) -> int:
     return exit_code_for(report.status)
 
 
+def _run_validate_result(args: argparse.Namespace) -> int:
+    try:
+        if args.fixture is not None:
+            payload = build_fixture_payload(args.fixture)
+            if isinstance(payload, str):
+                result = parse_review_result_json(payload)
+            else:
+                result = parse_review_result(payload)
+        else:
+            try:
+                raw = args.input.read_bytes()
+            except OSError as exc:
+                path_s = safe_message(str(args.input), limit=200)
+                reason = safe_message(exc, limit=160)
+                sys.stderr.write(
+                    "validate-result failed to read input "
+                    f"path={path_s} error={type(exc).__name__}: {reason}\n"
+                )
+                return 2
+            result = parse_review_result_json(raw)
+    except ValidationError as exc:
+        sys.stderr.write(f"validate-result failed: {exc}\n")
+        return 1
+    except ValueError as exc:
+        sys.stderr.write(f"validate-result failed: {exc}\n")
+        return 2
+
+    sys.stdout.write(result_console_summary(result))
+    if args.json:
+        sys.stdout.write(result.to_json())
+    if args.output is not None:
+        try:
+            write_result(result, args.output)
+        except OSError as exc:
+            path_s = safe_message(str(args.output), limit=200)
+            reason = safe_message(exc, limit=160)
+            sys.stderr.write(
+                "validate-result failed to write output "
+                f"path={path_s} error={type(exc).__name__}: {reason}\n"
+            )
+            return 2
+        sys.stdout.write(f"wrote_validated_result={args.output}\n")
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -384,6 +475,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _run_doctor(args)
     if args.command == "diagnostics-demo":
         return _run_diagnostics_demo(args)
+    if args.command == "validate-result":
+        return _run_validate_result(args)
     parser.error(f"unknown command: {args.command}")
     return 2
 
