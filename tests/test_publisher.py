@@ -18,6 +18,8 @@ from oar.publisher import (
     idempotency_marker,
     render_markdown,
 )
+from oar.result import Coverage, Severity
+from oar.result import Finding as ResultFinding
 from oar.reviewer import (
     Finding,
     PublishReceipt,
@@ -83,7 +85,7 @@ class RenderTests(unittest.TestCase):
         self.assertIn("run\\-1", text)
         self.assertIn("| Coverage | complete |", text)
         self.assertIn("Findings (1)", text)
-        self.assertIn("major", text)
+        self.assertIn("warning", text)  # canonical OAR-08 severity
         self.assertIn(r"app\.py:1", text)
         self.assertIn("prompt\\_tokens=10", text)
         self.assertIn(idempotency_marker(make_report()), text)
@@ -412,6 +414,212 @@ class EngineSeamTests(unittest.TestCase):
         self.assertEqual(report.publish_receipt_id, "mock-comment-1")
         self.assertEqual(len(transport.calls), 1)
         self.assertIn("mock\\:qwen", transport.calls[0]["body"])
+
+
+class ReviewFixTests(unittest.TestCase):
+    def _engine(self, publisher: CommentPublisher) -> ReviewEngine:
+        import json
+
+        payload = json.dumps(
+            {
+                "version": 1,
+                "summary": "Synthetic summary.",
+                "coverage": "complete",
+                "findings": [],
+            }
+        )
+
+        class StaticShas:
+            def current_shas(self, review: ReviewInput) -> tuple[str, str]:
+                return SRC, TGT
+
+        return ReviewEngine(
+            MockLLMClient(content=payload),
+            publisher=publisher,
+            sha_provider=StaticShas(),
+        )
+
+    def _review(self) -> ReviewInput:
+        return ReviewInput(
+            project="group/name",
+            pr_number=7,
+            title="Synthetic change",
+            description="Synthetic.",
+            source_sha=SRC,
+            target_sha=TGT,
+            merge_base_sha=BASE,
+            diff=DIFF,
+            changed_paths=("app.py",),
+            diff_complete=True,
+            diff_byte_length=len(DIFF.encode()),
+            diff_evidence_source="synthetic-test-evidence",
+        )
+
+    def test_engine_dry_run_published_false_zero_writes(self) -> None:
+        transport = MockTransport()
+        engine = self._engine(CommentPublisher(transport))  # dry-run
+        report = engine.run(
+            self._review(), model="qwen", run_id="run-1", publish=True
+        )
+        self.assertIs(report.status, ExecutionStatus.COMPLETED)
+        self.assertFalse(report.published)
+        self.assertEqual(report.publish_receipt_id, "")
+        self.assertEqual(transport.calls, [])
+
+    def test_marker_never_leaks_secret_run_id(self) -> None:
+        secret = "synthetic-secret-value"
+        report = make_report(run_id=f"run-{secret}--x")
+        marker = idempotency_marker(report)
+        self.assertNotIn(secret, marker)
+        self.assertNotIn("--", marker)
+        text = render_markdown(report, known_secrets=(secret,))
+        self.assertNotIn(secret, text)
+        # Exception marker is the same safe marker.
+        transport = MockTransport(error=TimeoutError("t"))
+        publisher = CommentPublisher(
+            transport, dry_run=False, known_secrets=(secret,)
+        )
+        with self.assertRaises(AmbiguousPublishError) as ctx:
+            publisher.publish(report)
+        self.assertEqual(ctx.exception.marker, marker)
+        self.assertNotIn(secret, ctx.exception.marker)
+        # Legitimate SHAs preserved; marker stable.
+        self.assertIn(SRC, marker)
+        self.assertIn(TGT, marker)
+        self.assertEqual(marker, idempotency_marker(report))
+
+    def test_marker_html_comment_syntax_safe(self) -> None:
+        report = make_report(source_sha="--bad--", target_sha="x-->y")
+        marker = idempotency_marker(report)
+        self.assertNotIn("--", marker)
+        self.assertNotIn("<", marker)
+        self.assertNotIn(">", marker)
+
+    def test_truncation_reserves_attribution_and_marker(self) -> None:
+        findings = tuple(
+            Finding("major", "app.py", i + 1, "m" * 900, "e" * 900)
+            for i in range(50)
+        )
+        text = render_markdown(
+            make_report(findings=findings, summary="s" * 1900),
+            max_chars=2000,
+        )
+        self.assertLessEqual(len(text), 2000)
+        for required in (
+            "| Actual model |",
+            "| Requested model alias | qwen |",
+            "| Run ID |",
+            "| Request ID |",
+            SRC,
+            TGT,
+            BASE,
+            "<!-- oar-review:v1",
+            "-->",
+            "[Truncated:",
+        ):
+            self.assertIn(required, text)
+        # No split table row / escape at end of any line.
+        for line in text.splitlines():
+            self.assertFalse(line.endswith("\\"), line)
+            if line.startswith("|"):
+                self.assertTrue(line.endswith("|"), line)
+
+    def test_minimum_cannot_fit_refuses(self) -> None:
+        report = make_report(
+            actual_model="m" * 250,
+            requested_model="r" * 250,
+            run_id="u" * 250,
+            request_id="q" * 250,
+            project="p" * 250,
+        )
+        with self.assertRaises(PublishRefusedError):
+            render_markdown(report, max_chars=1000)
+
+    def test_receipt_original_type_validated(self) -> None:
+        for bad in (True, False, 0, -1, 1.5, object(), b"42", ""):
+            transport = MockTransport(receipt_id=bad)
+            publisher = CommentPublisher(transport, dry_run=False)
+            with self.assertRaises(AmbiguousPublishError, msg=repr(bad)):
+                publisher.publish(make_report())
+        for good, expected in ((42, "42"), (" abc ", "abc")):
+            transport = MockTransport(receipt_id=good)
+            publisher = CommentPublisher(transport, dry_run=False)
+            self.assertEqual(
+                publisher.publish(make_report()).receipt_id, expected
+            )
+
+    def test_onedev_adapter_does_not_stringify_receipt(self) -> None:
+        for bad in (True, 0, object()):
+            class FakeClient:
+                def create_pull_request_comment(self, rid: int, content: str):
+                    return bad
+
+            publisher = CommentPublisher(
+                OneDevCommentTransport(FakeClient(), lambda p, n: 1),
+                dry_run=False,
+            )
+            with self.assertRaises(AmbiguousPublishError, msg=repr(bad)):
+                publisher.publish(make_report())
+
+    def test_unknown_http_status_ambiguous(self) -> None:
+        for status in (200, 301, 409, 418, 425, 500, 999, 99, "403", True):
+            transport = MockTransport(
+                error=TransportError("x", ambiguous=False, http_status=status)  # type: ignore[arg-type]
+            )
+            publisher = CommentPublisher(transport, dry_run=False)
+            with self.assertRaises(AmbiguousPublishError, msg=repr(status)):
+                publisher.publish(make_report())
+        for status in (400, 401, 403, 404, 422, 429):
+            transport = MockTransport(
+                error=TransportError("x", http_status=status)
+            )
+            publisher = CommentPublisher(transport, dry_run=False)
+            with self.assertRaises(DefinitePublishError, msg=repr(status)):
+                publisher.publish(make_report())
+
+    def test_attribution_consistency_required(self) -> None:
+        for overrides in (
+            {"requested_model": ""},
+            {"request_id": ""},
+            {"mode": ""},
+            {"mode": "live"},
+            {"finish_reason": ""},
+            {"finish_reason": "length"},
+        ):
+            transport = MockTransport()
+            publisher = CommentPublisher(transport, dry_run=False)
+            with self.assertRaises(PublishRefusedError, msg=str(overrides)):
+                publisher.publish(make_report(**overrides))
+            self.assertEqual(transport.calls, [])
+
+    def test_canonical_oar08_severity_coverage_finding(self) -> None:
+        finding = ResultFinding(
+            severity=Severity.REQUIRED,
+            summary="Canonical defect.",
+            evidence="Evidence.",
+            path="app.py",
+            start_line=3,
+        )
+        report = make_report(
+            findings=(finding,),
+            coverage=Coverage(mandatory_complete=True),
+        )
+        text = render_markdown(report)
+        self.assertIn("required", text)
+        self.assertIn("Canonical defect", text)
+        self.assertIn(r"app\.py:3", text)
+        self.assertIn("| Coverage | complete |", text)
+        incomplete = make_report(
+            findings=(finding,),
+            coverage=Coverage(mandatory_complete=True, truncated=True),
+        )
+        with self.assertRaises(PublishRefusedError):
+            render_markdown(incomplete)
+        bad = make_report(
+            findings=(Finding("bogus", "app.py", 1, "m", "e"),)
+        )
+        with self.assertRaises(PublishRefusedError):
+            render_markdown(bad)
 
 
 if __name__ == "__main__":

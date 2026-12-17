@@ -375,7 +375,11 @@ class BasicStructuralValidator:
 
 @dataclass(frozen=True)
 class PublishReceipt:
+    """Publisher outcome. ``published=False`` is a preview/dry-run:
+    no write happened and the engine must not report publication."""
+
     receipt_id: str = ""
+    published: bool = True
 
 
 class Publisher(Protocol):
@@ -968,6 +972,8 @@ class ReviewEngine:
             if not isinstance(receipt, PublishReceipt):
                 raise TypeError("publisher returned a malformed receipt")
             receipt_id = receipt.receipt_id
+            if type(receipt.published) is not bool:
+                raise TypeError("publisher receipt status is malformed")
             if (
                 not isinstance(receipt_id, str)
                 or not receipt_id.strip()
@@ -980,6 +986,16 @@ class ReviewEngine:
                 "publish",
                 "publisher failed; publication state is unknown",
                 ExecutionStatus.FAILED, exc,
+            )
+        if not receipt.published:
+            # Preview/dry-run receipt: zero writes, never claim published.
+            session.record_stage("publish", ExecutionStatus.COMPLETED,
+                                 message="dry-run preview; not published")
+            return finish(
+                ExecutionStatus.COMPLETED, report.verdict,
+                summary=report.summary, findings=report.findings,
+                coverage=report.coverage,
+                published=False, publish_receipt_id="",
             )
         session.record_stage("publish", ExecutionStatus.COMPLETED,
                              message="published")

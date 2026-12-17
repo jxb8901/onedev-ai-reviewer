@@ -47,6 +47,8 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Protocol, Sequence
 
 from oar.diagnostics import ExecutionStatus, redact_secrets
+from oar.llm import RESPONSE_MODES, SUCCESS_FINISH_REASONS
+from oar.result import Coverage, Severity, ValidationError, parse_severity
 from oar.reviewer import PublishReceipt, ReviewReport, Verdict
 
 __all__ = [
@@ -89,7 +91,27 @@ _VERDICT_LABELS = {
     Verdict.CHANGES_REQUIRED: "Changes required",
     Verdict.UNDETERMINED: "Undetermined",
 }
-_SEVERITIES = ("critical", "major", "minor", "info")
+# Canonical severities are OAR-08 (oar.result.Severity); legacy OAR-07
+# engine names map onto them instead of duplicating a validator.
+_LEGACY_SEVERITY = {
+    "critical": Severity.REQUIRED,
+    "major": Severity.WARNING,
+    "minor": Severity.SUGGESTION,
+    "info": Severity.INFO,
+}
+_SEVERITIES = tuple(sev.value for sev in Severity)
+
+
+def _canonical_severity(value: object) -> Severity | None:
+    if isinstance(value, Severity):
+        return value
+    if isinstance(value, str) and value in _LEGACY_SEVERITY:
+        return _LEGACY_SEVERITY[value]
+    try:
+        return parse_severity(value, field_path="finding.severity")
+    except ValidationError:
+        return None
+
 
 
 class PublishError(Exception):
@@ -153,18 +175,22 @@ class MockTransport:
     """Offline transport for tests/dry runs; records every call."""
 
     error: Exception | None = None
-    receipt_id: str = ""
+    receipt_id: object = None
     calls: list[dict[str, Any]] = field(default_factory=list)
 
     def post_comment(
         self, *, project: str, pr_number: int, body: str
-    ) -> str:
+    ) -> object:
         self.calls.append(
             {"project": project, "pr_number": pr_number, "body": body}
         )
         if self.error is not None:
             raise self.error
-        return self.receipt_id or f"mock-comment-{len(self.calls)}"
+        return (
+            self.receipt_id
+            if self.receipt_id is not None
+            else f"mock-comment-{len(self.calls)}"
+        )
 
 
 class OneDevCommentTransport:
@@ -189,7 +215,7 @@ class OneDevCommentTransport:
 
     def post_comment(
         self, *, project: str, pr_number: int, body: str
-    ) -> str:
+    ) -> object:
         # Resolution failure happens before any write: definite.
         try:
             request_id = self._resolve(project, pr_number)
@@ -209,10 +235,9 @@ class OneDevCommentTransport:
         # Client errors propagate; CommentPublisher classifies them by
         # http_status / timeout type (OneDevError carries http_status,
         # OneDevTimeoutError is a timeout).
-        comment_id = self._client.create_pull_request_comment(
-            request_id, body
-        )
-        return str(comment_id)
+        # Return the original value: CommentPublisher validates its
+        # type/value (bool/0/object are malformed, never stringified).
+        return self._client.create_pull_request_comment(request_id, body)
 
 
 def escape_markdown(
@@ -240,24 +265,30 @@ def escape_markdown(
 
 def _marker_component(value: object) -> str:
     text = value if isinstance(value, str) else ""
-    cleaned = _MARKER_SAFE_RE.sub("-", text).strip("-")[:128]
+    cleaned = _MARKER_SAFE_RE.sub("-", text)
+    cleaned = re.sub(r"-+", "-", cleaned).strip("-.")[:128].rstrip("-.")
     return cleaned or "unknown"
 
 
 def idempotency_marker(report: ReviewReport) -> str:
-    """Stable duplicate-detection marker: run ID + SHAs + digest.
+    """One safe, stable duplicate-detection marker.
 
-    Components are sanitised to ``[A-Za-z0-9._-]`` so untrusted values
-    cannot break out of the HTML comment that carries the marker.
+    The run ID is never embedded raw (it could carry a known secret,
+    and exception markers have no redaction context): only its digest
+    appears. Legitimate source/target SHAs are preserved. Components
+    contain no ``--`` and no ``<``/``>``, so the marker is always a
+    valid HTML comment body and cannot break out of it. The same
+    marker is used in the body, the visible line, and exceptions.
     """
-    run = _marker_component(getattr(report, "run_id", ""))
+    run = getattr(report, "run_id", "")
+    run = run if isinstance(run, str) else ""
     source = _marker_component(getattr(report, "source_sha", ""))
     target = _marker_component(getattr(report, "target_sha", ""))
     digest = hashlib.sha256(
         f"{run}\0{source}\0{target}".encode("utf-8", "replace")
     ).hexdigest()[:16]
     return (
-        f"oar-review:v1 run={run} source={source} "
+        f"oar-review:v1 source={source} "
         f"target={target} digest={digest}"
     )
 
@@ -283,18 +314,34 @@ def _check_publishable(report: ReviewReport) -> None:
             "as a current verdict",
             marker=idempotency_marker(report),
         )
-    if getattr(report, "coverage", "") != "complete":
+    coverage = getattr(report, "coverage", "")
+    # Canonical OAR-08 coverage object or the OAR-07 string form.
+    coverage_ok = (
+        not coverage.implies_incomplete()
+        if isinstance(coverage, Coverage)
+        else coverage == "complete"
+    )
+    if not coverage_ok:
         raise PublishRefusedError(
             "refusing to publish: review coverage is not complete",
             marker=idempotency_marker(report),
         )
+    for finding in tuple(getattr(report, "findings", ()) or ()):
+        if _canonical_severity(getattr(finding, "severity", None)) is None:
+            raise PublishRefusedError(
+                "refusing to publish: finding severity is not a "
+                "canonical OAR-08 severity",
+                marker=idempotency_marker(report),
+            )
     verdict = getattr(report, "verdict", None)
     if verdict not in _VERDICT_LABELS or verdict is Verdict.UNDETERMINED:
         raise PublishRefusedError(
             "refusing to publish: verdict is undetermined",
             marker=idempotency_marker(report),
         )
-    for name in ("run_id", "actual_model"):
+    # Attribution consistent with OAR-07: requested alias, actual
+    # model, request ID, mock/simulated mode, successful finish.
+    for name in ("run_id", "requested_model", "actual_model", "request_id"):
         value = getattr(report, name, "")
         if not isinstance(value, str) or not value.strip():
             raise PublishRefusedError(
@@ -302,6 +349,16 @@ def _check_publishable(report: ReviewReport) -> None:
                 "and will not be fabricated",
                 marker=idempotency_marker(report),
             )
+    if getattr(report, "mode", "") not in RESPONSE_MODES:
+        raise PublishRefusedError(
+            "refusing to publish: mode attribution is not mock/simulated",
+            marker=idempotency_marker(report),
+        )
+    if getattr(report, "finish_reason", "") not in SUCCESS_FINISH_REASONS:
+        raise PublishRefusedError(
+            "refusing to publish: finish_reason is not a successful finish",
+            marker=idempotency_marker(report),
+        )
     for name in ("source_sha", "target_sha", "merge_base_sha"):
         value = getattr(report, name, "")
         if not isinstance(value, str) or _SHA_RE.fullmatch(value) is None:
@@ -378,7 +435,12 @@ def render_markdown(
     verdict = getattr(report, "verdict", Verdict.UNDETERMINED)
     verdict_label = _VERDICT_LABELS.get(verdict, "Undetermined")
     counts = {
-        sev: sum(1 for f in findings if getattr(f, "severity", "") == sev)
+        sev: sum(
+            1
+            for f in findings
+            if (_canonical_severity(getattr(f, "severity", None)) or Severity.INFO).value == sev
+            and _canonical_severity(getattr(f, "severity", None)) is not None
+        )
         for sev in _SEVERITIES
     }
     counts_text = ", ".join(
@@ -420,7 +482,18 @@ def render_markdown(
         ("Run ID", esc(report.run_id) or "not recorded"),
         ("Request ID", esc(report.request_id) or "not recorded"),
         ("Finish reason", esc(report.finish_reason) or "not recorded"),
-        ("Coverage", esc(report.coverage) or "not recorded"),
+        (
+            "Coverage",
+            esc(
+                "complete"
+                if isinstance(report.coverage, Coverage)
+                and not report.coverage.implies_incomplete()
+                else report.coverage
+                if isinstance(report.coverage, str)
+                else "incomplete"
+            )
+            or "not recorded",
+        ),
         ("Project", esc(report.project)),
         ("Pull request", str(report.pr_number)),
         ("Source SHA", esc(report.source_sha)),
@@ -429,12 +502,13 @@ def render_markdown(
         ("Diff evidence", esc(report.diff_evidence_source) or "not recorded"),
         ("Findings", f"{len(findings)} ({counts_text})"),
     ]
+    optional_rows: list[tuple[str, str]] = []
     usage_text = _usage_text(report)
     if usage_text:
-        rows.append(("Usage", esc(usage_text)))
+        optional_rows.append(("Usage", esc(usage_text)))
     knowledge = tuple(getattr(report, "knowledge_names", ()) or ())
     if knowledge:
-        rows.append(
+        optional_rows.append(
             (
                 "Knowledge",
                 ", ".join(esc(name) for name in knowledge[:16])
@@ -442,27 +516,30 @@ def render_markdown(
             )
         )
     if getattr(report, "knowledge_digest", ""):
-        rows.append(("Knowledge digest", esc(report.knowledge_digest)))
+        optional_rows.append(("Knowledge digest", esc(report.knowledge_digest)))
     if not current and getattr(report, "error_stage", ""):
-        rows.append(("Error stage", esc(report.error_stage)))
-    for name, value in rows:
-        lines.append(f"| {name} | {value} |")
-    lines.append("")
+        optional_rows.append(("Error stage", esc(report.error_stage)))
+    mandatory_lines = lines + [f"| {n} | {v} |" for n, v in rows]
 
     summary = esc(report.summary, MAX_SUMMARY_CHARS)
-    lines.append("### Summary")
-    lines.append("")
-    lines.append(summary or "(no summary recorded)")
-    lines.append("")
-    lines.append(f"### Findings ({len(findings)})")
-    lines.append("")
-
-    shown = findings[:max_findings]
-    finding_lines: list[str] = []
-    for index, finding in enumerate(shown, start=1):
-        severity = esc(getattr(finding, "severity", ""), 32) or "unknown"
+    summary_section = [
+        "",
+        "### Summary",
+        "",
+        summary or "(no summary recorded)",
+    ]
+    findings_header = ["", f"### Findings ({len(findings)})", ""]
+    # Each finding is one whole block (never split, evidence never
+    # orphaned). Canonical OAR-08 field names (summary/start_line)
+    # and legacy OAR-07 names (message/line) both render.
+    blocks: list[list[str]] = []
+    for index, finding in enumerate(findings[:max_findings], start=1):
+        sev = _canonical_severity(getattr(finding, "severity", None))
+        severity = sev.value if sev is not None else "unknown"
         path = esc(getattr(finding, "path", ""), MAX_PATH_CHARS) or "unknown path"
         line_no = getattr(finding, "line", None)
+        if line_no is None:
+            line_no = getattr(finding, "start_line", None)
         location = path + (
             f":{line_no}"
             if isinstance(line_no, int)
@@ -470,13 +547,17 @@ def render_markdown(
             and line_no > 0
             else ""
         )
-        message = esc(getattr(finding, "message", ""), MAX_FINDING_TEXT_CHARS)
+        message = esc(
+            getattr(finding, "message", "") or getattr(finding, "summary", ""),
+            MAX_FINDING_TEXT_CHARS,
+        )
         evidence = esc(getattr(finding, "evidence", ""), MAX_FINDING_TEXT_CHARS)
-        finding_lines.append(f"{index}\\. **{severity}** {location} — {message}")
+        block = [f"{index}\\. **{severity}** {location} — {message}"]
         if evidence:
-            finding_lines.append(f"   Evidence: {evidence}")
+            block.append(f"   Evidence: {evidence}")
+        blocks.append(block)
     if not findings:
-        finding_lines.append("No findings were reported for the reviewed diff.")
+        blocks = [["No findings were reported for the reviewed diff."]]
 
     footer = [
         "",
@@ -488,48 +569,56 @@ def render_markdown(
         f"<!-- {marker} -->",
     ]
 
-    def assemble(body_lines: list[str], note: str) -> str:
-        parts = lines + body_lines
-        if note:
-            parts = parts + ["", note]
+    def assemble(optional: list[tuple[str, str]], sections: list[list[str]],
+                 shown: int, omitted_note: bool) -> str:
+        parts = mandatory_lines + [f"| {n} | {v} |" for n, v in optional]
+        for section in sections:
+            parts = parts + section
+        if omitted_note:
+            parts = parts + [
+                "",
+                f"[Truncated: showing {shown} of {len(findings)} "
+                f"findings; whole sections/findings omitted to fit "
+                f"{max_chars} chars. Mandatory attribution and the "
+                "idempotency marker above are complete.]",
+            ]
         return "\n".join(parts + footer) + "\n"
 
-    omitted = len(findings) - len(shown)
-    note = ""
-    if omitted > 0:
-        note = (
-            f"[Truncated: showing {len(shown)} of {len(findings)} "
-            f"findings; {omitted} omitted by the findings bound.]"
+    # Reserve the complete mandatory attribution + marker first.
+    # Optional rows/sections/findings are added whole, in order, only
+    # while they fit; nothing is hard-cut, so escapes and the table
+    # can never be split. If even the minimum cannot fit, refuse.
+    minimum = assemble([], [findings_header], 0, bool(findings))
+    if len(minimum) > max_chars:
+        raise PublishRefusedError(
+            "refusing to render: mandatory attribution and marker "
+            f"do not fit in {max_chars} chars",
+            marker=marker,
         )
-    text = assemble(finding_lines, note)
-    # Size bound: drop finding lines from the end, then shorten the
-    # summary line, always keeping an explicit truncation marker.
-    dropped = 0
-    while len(text) > max_chars and finding_lines:
-        finding_lines.pop()
-        dropped += 1
-        shown_count = sum(
-            1 for line in finding_lines if re.match(r"\d+\\\. ", line)
+    chosen_optional: list[tuple[str, str]] = []
+    for row in optional_rows:
+        trial = assemble(chosen_optional + [row], [findings_header], 0, bool(findings))
+        if len(trial) <= max_chars:
+            chosen_optional.append(row)
+    sections: list[list[str]] = []
+    trial = assemble(chosen_optional, [summary_section, findings_header], 0, bool(findings))
+    if len(trial) <= max_chars:
+        sections.append(summary_section)
+    sections.append(findings_header)
+    shown = 0
+    for block in blocks:
+        is_finding = bool(findings)
+        trial = assemble(
+            chosen_optional, sections + [block],
+            shown + (1 if is_finding else 0),
+            is_finding and shown + 1 < len(findings),
         )
-        note = (
-            f"[Truncated: showing {shown_count} of {len(findings)} "
-            f"findings; comment truncated to fit {max_chars} chars.]"
-        )
-        text = assemble(finding_lines, note)
-    if len(text) > max_chars:
-        # Last resort: hard-cut the summary-bearing middle, keeping
-        # header, attribution, marker and truncation note intact.
-        note = (
-            f"[Truncated: showing 0 of {len(findings)} findings; "
-            f"comment truncated to fit {max_chars} chars.]"
-        )
-        text = assemble([], note)
-        if len(text) > max_chars:
-            head = "\n".join(lines[:6]) + "\n"
-            tail = "\n".join([note] + footer) + "\n"
-            room = max_chars - len(head) - len(tail)
-            middle = "\n".join(lines[6:])
-            text = head + middle[: max(room - 1, 0)] + "\n" + tail
+        if len(trial) > max_chars:
+            break
+        sections.append(block)
+        if is_finding:
+            shown += 1
+    text = assemble(chosen_optional, sections, shown, shown < len(findings))
     assert len(text) <= max_chars
     return text
 
@@ -541,7 +630,7 @@ def _classify(exc: Exception) -> bool:
             return _http_ambiguous(exc.http_status)
         return exc.ambiguous
     http_status = getattr(exc, "http_status", None)
-    if isinstance(http_status, int) and not isinstance(http_status, bool):
+    if http_status is not None:
         return _http_ambiguous(http_status)
     name = type(exc).__name__.lower()
     if "timeout" in name or isinstance(exc, (TimeoutError, ConnectionError, OSError)):
@@ -550,20 +639,28 @@ def _classify(exc: Exception) -> bool:
     return True
 
 
-def _http_ambiguous(http_status: int) -> bool:
-    if http_status >= 500 or http_status == 408:
-        return True  # may have been processed before failing/timing out
-    return False  # other 4xx (incl. 429): rejected, not created
+# Only these statuses are known definite rejections (request rejected
+# before creation). Everything else -- 408/425, 409 (may already
+# exist), 3xx, 2xx-as-error, 5xx, and any unknown/out-of-range status
+# -- is ambiguous: the comment may already exist.
+_DEFINITE_HTTP_STATUSES = frozenset(
+    {400, 401, 403, 404, 405, 410, 411, 413, 414, 415, 422, 429, 431, 451}
+)
+
+
+def _http_ambiguous(http_status: object) -> bool:
+    if isinstance(http_status, bool) or not isinstance(http_status, int):
+        return True
+    return http_status not in _DEFINITE_HTTP_STATUSES
 
 
 class CommentPublisher:
     """Publish one completed report as one comment; never retries.
 
     ``dry_run=True`` (the default) renders and records the preview but
-    performs no transport write, returning a clearly labelled
-    ``dry-run:<run>`` receipt. Do not pass a dry-run publisher to the
-    review engine's ``publish=True`` path: the engine treats any
-    receipt as published. Use :meth:`preview` for dry runs there.
+    performs no transport write, returning a receipt with explicit
+    ``published=False`` status; the review engine therefore reports
+    ``published=False`` for a dry-run publisher on its publish path.
     """
 
     def __init__(
@@ -616,8 +713,11 @@ class CommentPublisher:
         marker = idempotency_marker(report)
         body = self.preview(report)
         if self._dry_run:
+            # Preview only: explicit published=False so the engine
+            # reports published=False despite the nonempty receipt id.
             return PublishReceipt(
-                receipt_id=f"dry-run:{_marker_component(report.run_id)}"
+                receipt_id=f"dry-run:{marker.rsplit('digest=', 1)[-1]}",
+                published=False,
             )
         assert self._transport is not None
         try:
@@ -643,7 +743,14 @@ class CommentPublisher:
                 f"({type(exc).__name__})",
                 marker=marker,
             ) from exc
-        receipt_id = str(receipt).strip() if receipt is not None else ""
+        # Validate the original type/value: bool/0/negative/object/
+        # float/bytes are malformed, never stringified into validity.
+        if isinstance(receipt, bool) or not isinstance(receipt, (str, int)):
+            receipt_id = ""
+        elif isinstance(receipt, int):
+            receipt_id = str(receipt) if receipt > 0 else ""
+        else:
+            receipt_id = receipt.strip()
         if (
             not receipt_id
             or len(receipt_id) > MAX_RECEIPT_ID_CHARS

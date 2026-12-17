@@ -16,11 +16,17 @@ CLI subcommand yet (see Limitations), and no built-in live transport.
   ID, request ID, finish reason, coverage, project/PR, source /
   target / merge-base SHAs, diff-evidence source, findings count by
   severity, token usage, and knowledge names/digest when present.
-  Attribution is never fabricated: a missing actual model or run ID,
-  or a malformed SHA, refuses publication.
+  Attribution is never fabricated and must be OAR-07-consistent:
+  requested alias, actual model, run/request ID, mock/simulated mode
+  and `finish_reason=stop` are required; a malformed SHA refuses.
+  Severities/coverage use canonical OAR-08 (`oar.result`) values;
+  legacy engine severity names map onto them.
 - Summary and findings (severity, path:line, message, evidence).
 - An idempotency marker (visible line plus an HTML comment):
-  `oar-review:v1 run=<run-id> source=<sha> target=<sha> digest=<…>`.
+  `oar-review:v1 source=<sha> target=<sha> digest=<…>` — the run ID
+  itself is never embedded (only its digest), so a secret-bearing run
+  ID cannot leak via the HTML comment or exception markers; the
+  marker contains no `--`, so it is always valid HTML-comment syntax.
 
 ## Safety rules
 
@@ -40,16 +46,16 @@ CLI subcommand yet (see Limitations), and no built-in live transport.
   headings, tables, links, images, code fences, mentions, and
   autolinks.
 - **Bounded size.** Default bound 12,000 chars and 50 findings
-  (configurable). Per-field caps apply to summary/finding text. Any
-  truncation carries an explicit marker with shown/total findings
-  counts; truncation is never silent. OneDev's real comment limit is
-  unverified, hence the conservative default.
+  (configurable). Complete mandatory attribution and the marker are
+  reserved first; optional rows/sections/findings are added whole or
+  dropped whole — never hard-cut, so the table and escapes cannot be
+  split. If the minimum cannot fit, rendering refuses. Truncation
+  carries an explicit shown/total marker; never silent.
 - **Dry-run default.** `CommentPublisher(transport)` defaults to
-  `dry_run=True`: it renders `last_preview` and returns a
-  `dry-run:<run>` receipt without touching the transport.
-  `preview(report)` renders exactly what would be posted. Do not pass
-  a dry-run publisher to the review engine's `publish=True` path —
-  the engine treats any receipt as published. Live publication
+  `dry_run=True`: it renders `last_preview` and returns a receipt
+  with explicit `published=False` status without touching the
+  transport; the review engine reports `published=False` for it.
+  `preview(report)` renders exactly what would be posted. Live publication
   requires `dry_run=False` and an explicit transport; constructing
   one without a transport fails.
 
@@ -65,10 +71,11 @@ Outcomes are classified:
 
 - `PublishRefusedError` — refused before any write (stale/incomplete/
   failed/invalid). Nothing was sent.
-- `DefinitePublishError` — the comment was definitely not created
-  (e.g. HTTP 4xx other than 408, including 429; request-id resolution
-  failure before the write). Safe to fix the cause and publish again.
+- `DefinitePublishError` — the comment was definitely not created:
+  only known definite HTTP rejections (400/401/403/404/405/410/413/
+  422/429 etc.) or request-id resolution failure before the write.
 - `AmbiguousPublishError` — outcome unknown: timeout, HTTP 5xx/408,
+  409, 3xx, any unknown/out-of-range status,
   connection failure, unknown transport error, or a malformed receipt
   after sending. The comment may already exist. **Do not re-publish
   blindly**: first search the PR's existing comments for the
