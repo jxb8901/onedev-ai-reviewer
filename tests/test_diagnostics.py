@@ -34,6 +34,7 @@ from oar.diagnostics import (
     redact_prompt_content,
     redact_secrets,
     safe_message,
+    trusted_text,
     write_public_report,
 )
 from oar.llm import LLMHttpError
@@ -179,6 +180,14 @@ class SessionAndReportTest(unittest.TestCase):
         report = session.finalize(status=ExecutionStatus.COMPLETED)
         self.assertEqual(report.status, ExecutionStatus.INCOMPLETE)
 
+    def test_default_coverage_incomplete_blocks_completed(self) -> None:
+        # P1: mandatory_complete defaults False — stages alone cannot COMPLETE.
+        session = DiagnosticSession(run_id="oar-test-3c2")
+        session.record_stage("config", ExecutionStatus.COMPLETED, message="ok")
+        report = session.finalize(status=ExecutionStatus.COMPLETED)
+        self.assertFalse(session.coverage.mandatory_complete)
+        self.assertEqual(report.status, ExecutionStatus.INCOMPLETE)
+
     def test_explicit_incomplete_cannot_mask_failed(self) -> None:
         session = DiagnosticSession(run_id="oar-test-3d")
         session.record_exception("llm", RuntimeError("boom"))
@@ -320,6 +329,24 @@ class SessionAndReportTest(unittest.TestCase):
         b.__cause__ = a
         text = format_cause_chain(a)
         self.assertIn("cause cycle", text)
+
+    def test_trusted_text_preserves_newlines(self) -> None:
+        raw = f"line1\nline2 token={SECRET}\nline3"
+        out = trusted_text(raw, secrets_list=[SECRET], limit=200)
+        self.assertIn("\n", out)
+        self.assertNotIn(SECRET, out)
+        self.assertIn("line1", out)
+        self.assertIn("line3", out)
+        # Public safe_message still flattens.
+        flat = safe_message(raw, secrets_list=[SECRET], limit=200)
+        self.assertNotIn("\n", flat)
+
+    def test_sha_prefix_redacts_before_truncation(self) -> None:
+        # Secret as full "SHA" would otherwise leak via first 7 chars.
+        identity = CommitIdentity(source_sha=SECRET + "aaaaaaaa")
+        public = identity.public_dict(secrets_list=[SECRET])
+        self.assertNotIn(SECRET[:7], public["source_sha_prefix"])
+        self.assertNotIn(SECRET, public["source_sha_prefix"])
 
     def test_mapping_log_line_escapes_status(self) -> None:
         line = format_log_line(
@@ -483,6 +510,9 @@ class DiagnosticsCliTest(unittest.TestCase):
             )
         self.assertEqual(rc, 2)
         self.assertIn("failed to write report", err)
+        self.assertIn("path=", err)
+        self.assertIn("error=OSError", err)
+        self.assertIn("disk full", err)
 
 
 class FinalizeMonotonicityMatrixTest(unittest.TestCase):

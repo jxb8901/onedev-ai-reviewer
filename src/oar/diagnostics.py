@@ -215,9 +215,31 @@ def safe_message(
     prompts: Sequence[str] | None = None,
     limit: int = _MAX_PUBLIC_MESSAGE,
 ) -> str:
-    """Bound and redact a message for public / default logs."""
+    """Bound and redact a message for public / default logs (single-line)."""
     text = redact_known(message, secrets_list=secrets_list, prompts=prompts)
     text = "".join(ch if ch >= " " and ch != "\x7f" else " " for ch in text).strip()
+    if len(text) > limit:
+        text = text[: max(0, limit - 3)] + "..."
+    return text
+
+
+def trusted_text(
+    message: object,
+    *,
+    secrets_list: Sequence[str] | None = None,
+    prompts: Sequence[str] | None = None,
+    limit: int = _MAX_TRUSTED_CAUSE,
+) -> str:
+    """Redact secrets/prompts but preserve legitimate multiline content.
+
+    Newlines and tabs are kept (unlike ``safe_message``). Other control
+    characters are replaced with ``?``. Used for trusted cause chains,
+    argv, and stderr bodies.
+    """
+    text = redact_known(message, secrets_list=secrets_list, prompts=prompts)
+    text = "".join(
+        ch if (ch >= " " or ch in "\n\t") and ch != "\x7f" else "?" for ch in text
+    )
     if len(text) > limit:
         text = text[: max(0, limit - 3)] + "..."
     return text
@@ -264,7 +286,7 @@ def _scrub_extra_value(
 ) -> Any:
     if isinstance(value, str):
         if trusted:
-            return safe_message(
+            return trusted_text(
                 value,
                 secrets_list=secrets_list,
                 prompts=prompts,
@@ -280,18 +302,28 @@ def _scrub_extra_value(
     if isinstance(value, float):
         return value
     if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
-        # argv-like lists: redact string elements only.
+        # argv-like lists: redact string elements; keep structure.
         out_list = []
         for item in value:
             if isinstance(item, str):
-                out_list.append(
-                    safe_message(
-                        item,
-                        secrets_list=secrets_list,
-                        prompts=prompts,
-                        limit=120 if not trusted else _MAX_TRUSTED_MESSAGE,
+                if trusted:
+                    out_list.append(
+                        trusted_text(
+                            item,
+                            secrets_list=secrets_list,
+                            prompts=prompts,
+                            limit=_MAX_TRUSTED_MESSAGE,
+                        )
                     )
-                )
+                else:
+                    out_list.append(
+                        safe_message(
+                            item,
+                            secrets_list=secrets_list,
+                            prompts=prompts,
+                            limit=120,
+                        )
+                    )
             elif isinstance(item, (int, float, bool)) or item is None:
                 out_list.append(item)
             else:
@@ -372,30 +404,25 @@ class CommitIdentity:
         secrets_list: Sequence[str] | None = None,
         prompts: Sequence[str] | None = None,
     ) -> dict[str, Any]:
-        """Allowlisted lengths / prefixes only — not full SHAs."""
+        """Allowlisted lengths / prefixes only — not full SHAs.
+
+        Redact known secrets/prompts before prefix truncation so a secret
+        substring cannot leak via the first N characters.
+        """
         return {
             "source_sha_len": len(self.source_sha) if self.source_sha else 0,
             "target_sha_len": len(self.target_sha) if self.target_sha else 0,
             "merge_base_sha_len": (
                 len(self.merge_base_sha) if self.merge_base_sha else 0
             ),
-            "source_sha_prefix": public_identifier(
-                _sha_prefix(self.source_sha),
-                secrets_list=secrets_list,
-                prompts=prompts,
-                limit=16,
+            "source_sha_prefix": _redacted_sha_prefix(
+                self.source_sha, secrets_list=secrets_list, prompts=prompts
             ),
-            "target_sha_prefix": public_identifier(
-                _sha_prefix(self.target_sha),
-                secrets_list=secrets_list,
-                prompts=prompts,
-                limit=16,
+            "target_sha_prefix": _redacted_sha_prefix(
+                self.target_sha, secrets_list=secrets_list, prompts=prompts
             ),
-            "merge_base_sha_prefix": public_identifier(
-                _sha_prefix(self.merge_base_sha),
-                secrets_list=secrets_list,
-                prompts=prompts,
-                limit=16,
+            "merge_base_sha_prefix": _redacted_sha_prefix(
+                self.merge_base_sha, secrets_list=secrets_list, prompts=prompts
             ),
         }
 
@@ -425,11 +452,27 @@ def _sha_prefix(sha: str, *, n: int = 7) -> str:
     return sha[:n]
 
 
+def _redacted_sha_prefix(
+    sha: str,
+    *,
+    secrets_list: Sequence[str] | None = None,
+    prompts: Sequence[str] | None = None,
+    n: int = 7,
+) -> str:
+    cleaned = redact_known(sha, secrets_list=secrets_list, prompts=prompts)
+    return display_identifier(_sha_prefix(cleaned, n=n), limit=n)
+
+
 @dataclass(frozen=True)
 class CoverageInfo:
-    """Mandatory context coverage; omissions never silently succeed."""
+    """Mandatory context coverage; omissions never silently succeed.
 
-    mandatory_complete: bool = True
+    ``mandatory_complete`` defaults to False: callers must explicitly mark
+    coverage complete after verification. A session that never sets coverage
+    cannot finalize as COMPLETED.
+    """
+
+    mandatory_complete: bool = False
     truncated: bool = False
     omitted: tuple[str, ...] = ()
     detail: str = ""
@@ -542,9 +585,13 @@ class StageRecord:
         out["actual_model"] = trusted_identifier(
             self.actual_model, secrets_list=secrets_list, prompts=prompts
         )
-        out["cause_type"] = self.cause_type
+        out["cause_type"] = trusted_identifier(
+            self.cause_type or "",
+            secrets_list=secrets_list,
+            prompts=prompts,
+        ) or None
         if self._cause_text:
-            out["cause"] = safe_message(
+            out["cause"] = trusted_text(
                 self._cause_text,
                 secrets_list=secrets_list,
                 prompts=prompts,

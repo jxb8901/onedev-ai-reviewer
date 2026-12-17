@@ -37,6 +37,9 @@ until the review orchestrator adopts the shared table
 `DiagnosticSession.finalize()` derives status from stages + coverage.
 An explicit status may only demote (worsen) that evidence — never
 promote COMPLETED over incomplete/failed/stale stages or empty runs.
+`CoverageInfo.mandatory_complete` defaults to **False**; callers must
+set it True only after coverage is verified. Mandatory stage lists belong
+to the review orchestrator (not this module).
 
 ## Correlated fields
 

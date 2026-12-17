@@ -37,6 +37,7 @@ from oar.diagnostics import (
     build_scenario,
     exit_code_for,
     format_log_line,
+    safe_message,
     write_public_report,
 )
 from oar.llm import MockLLMClient, doctor_probe
@@ -358,8 +359,11 @@ def _run_diagnostics_demo(args: argparse.Namespace) -> int:
         try:
             write_public_report(report, args.output)
         except OSError as exc:
+            path_s = safe_message(str(args.output), limit=200)
+            reason = safe_message(exc, limit=160)
             sys.stderr.write(
-                f"diagnostics-demo failed to write report: {type(exc).__name__}\n"
+                "diagnostics-demo failed to write report "
+                f"path={path_s} error={type(exc).__name__}: {reason}\n"
             )
             return 2
         sys.stdout.write(f"wrote_sanitized_report={args.output}\n")
