@@ -11,8 +11,9 @@ Safety (AGENTS.md / ADR-007 / ADR-010):
 - Does not check out reviewed SHAs into a working tree for review.
 - Disables replace-objects and lazy network fetch for partial clones.
 
-Bare-cache layout is declared for a later phase; this module does not
-fetch, mirror, or populate a cache.
+Trusted repository root/project mapping uses :class:`BareCacheLayout`.
+Controlled :meth:`GitRepository.fetch_refs` is explicit and optional;
+there is no automatic mirror or cache manager.
 """
 
 
@@ -82,10 +83,12 @@ class GitRepoConfig:
 
 @dataclass(frozen=True)
 class BareCacheLayout:
-    """Declared local bare-cache directory layout (ADR-016).
+    """Trusted local repository root / project mapping (ADR-016).
 
-    V0.1 prepares the interface only: no clone, fetch, mirror, or eviction.
-    Review still requires an already-available repository path.
+    Maps a OneDev project path to ``root/<sanitized-key>``. V0.1 prefers an
+    already-available clone (worktree or bare); controlled fetch is optional
+    and explicit. No checkout, hooks, working-tree modification, or cache
+    eviction manager.
     """
 
     root: Path
@@ -95,7 +98,7 @@ class BareCacheLayout:
             raise ValueError("bare cache root must be non-empty")
 
     def project_dir(self, project_key: str) -> Path:
-        """Return the intended bare repo path for a project key.
+        """Return the intended repo path for a project key.
 
         ``project_key`` is a trusted configuration identifier (not raw PR
         text). Path segments are sanitized; traversal is rejected.
@@ -109,6 +112,15 @@ class BareCacheLayout:
         return path.is_dir() and (path / "HEAD").is_file() and (
             (path / "objects").is_dir() or (path / "packed-refs").is_file()
         )
+
+    def is_repo(self, project_key: str) -> bool:
+        """True when the mapped path looks like a Git worktree or bare repo."""
+        path = self.project_dir(project_key)
+        if not path.is_dir():
+            return False
+        if (path / ".git").exists():
+            return True
+        return self.is_bare_repo(project_key)
 
 
 @dataclass(frozen=True)
@@ -372,6 +384,151 @@ class GitRepository:
             return True
         except GitError:
             return False
+
+    def resolve_ref(self, ref: str, *, what: str = "ref") -> str:
+        """Resolve a local ref name to a full commit id; fail if missing.
+
+        ``ref`` must be a non-empty Git ref-ish without whitespace or NUL.
+        Used for current branch tips (e.g. ``refs/heads/main`` or
+        ``refs/remotes/origin/main``), never for untrusted PR text as a
+        shell argument beyond argv.
+        """
+        if (
+            not isinstance(ref, str)
+            or not ref.strip()
+            or any(ch.isspace() or ch == "\0" for ch in ref)
+            or ref.startswith("-")
+        ):
+            raise GitError(
+                "{0} is not a valid ref name".format(what),
+                stage="resolve_ref",
+                repo_path=str(self._path),
+            )
+        try:
+            out = self._run(
+                ["rev-parse", "--verify", "--quiet", "{0}^{{commit}}".format(ref)],
+                stage="resolve_ref",
+            )
+        except GitError as exc:
+            raise GitError(
+                "{0} not found: {1}".format(what, ref),
+                stage="resolve_ref",
+                git_exit_code=exc.git_exit_code,
+                cause=exc,
+                argv=exc.argv,
+                repo_path=exc.repo_path,
+                stderr=exc.stderr,
+            ) from exc
+        full = out.stdout.strip().lower()
+        if not is_full_sha(full):
+            raise GitError(
+                "{0} did not resolve to a full object id".format(what),
+                stage="resolve_ref",
+                repo_path=str(self._path),
+            )
+        return full
+
+    def resolve_branch_tip(
+        self,
+        branch: str,
+        *,
+        remote: str = "origin",
+    ):
+        # type: (str, str) -> str
+        """Resolve the current tip of ``branch`` from local heads or remotes.
+
+        Prefers ``refs/remotes/<remote>/<branch>``, then ``refs/heads/<branch>``.
+        Fail closed when neither ref exists — callers must fetch explicitly
+        when policy allows.
+        """
+        if (
+            not isinstance(branch, str)
+            or not branch.strip()
+            or any(ch.isspace() or ch == "\0" for ch in branch)
+            or ".." in branch
+            or branch.startswith("-")
+            or branch.startswith("/")
+        ):
+            raise GitError(
+                "branch name is invalid",
+                stage="resolve_branch_tip",
+                repo_path=str(self._path),
+            )
+        if (
+            not isinstance(remote, str)
+            or not remote.strip()
+            or any(ch.isspace() or ch == "\0" for ch in remote)
+            or remote.startswith("-")
+        ):
+            raise GitError(
+                "remote name is invalid",
+                stage="resolve_branch_tip",
+                repo_path=str(self._path),
+            )
+        candidates = (
+            "refs/remotes/{0}/{1}".format(remote, branch),
+            "refs/heads/{0}".format(branch),
+        )
+        last_exc = None  # type: Optional[GitError]
+        for ref in candidates:
+            try:
+                return self.resolve_ref(ref, what="branch tip")
+            except GitError as exc:
+                last_exc = exc
+                continue
+        raise GitError(
+            "current tip for branch {0!r} not found locally "
+            "(tried remotes/{1} and heads); fetch or provide objects".format(
+                branch, remote
+            ),
+            stage="resolve_branch_tip",
+            cause=last_exc,
+            repo_path=str(self._path),
+        )
+
+    def fetch_refs(
+        self,
+        remote="origin",  # type: str
+        refspecs=(),  # type: Sequence[str]
+    ):
+        # type: (...) -> None
+        """Controlled fetch of explicit refspecs. Never checks out.
+
+        ``git fetch --no-tags`` with argv-only remote/refspecs. Disabled
+        hooks; no working-tree updates. Callers must set allow_fetch in
+        trusted config (or CLI) before invoking.
+        """
+        if (
+            not isinstance(remote, str)
+            or not remote.strip()
+            or any(ch.isspace() or ch == "\0" for ch in remote)
+            or remote.startswith("-")
+        ):
+            raise GitError(
+                "remote name is invalid",
+                stage="fetch",
+                repo_path=str(self._path),
+            )
+        specs = list(refspecs) if refspecs else []
+        for spec in specs:
+            if (
+                not isinstance(spec, str)
+                or not spec.strip()
+                or any(ch.isspace() or ch == "\0" for ch in spec)
+                or spec.startswith("-")
+            ):
+                raise GitError(
+                    "fetch refspec is invalid",
+                    stage="fetch",
+                    repo_path=str(self._path),
+                )
+        argv = ["fetch", "--no-tags", remote]
+        if specs:
+            argv.extend(specs)
+        else:
+            # Default: update remote-tracking branches only (no PR checkout).
+            argv.append("+refs/heads/*:refs/remotes/{0}/*".format(remote))
+        self._run(argv, stage="fetch")
 
     def merge_base(self, target_sha: str, source_sha: str) -> str:
         """Return the unique merge-base of target and source.

@@ -38,7 +38,7 @@ import json
 import math
 import os
 import re
-from oar.compat import dataclass
+from oar.compat import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
 from typing import Dict, FrozenSet, List, Mapping, Optional, Set, Tuple, Union
@@ -70,7 +70,12 @@ _SECRET_KEYS = frozenset(
         "token",
     }
 )
-_TOP_KEYS = frozenset({"version", "default_model", "models", "knowledge", "tls"})
+_TOP_KEYS = frozenset(
+    {"version", "default_model", "models", "knowledge", "tls", "repository"}
+)
+_REPOSITORY_KEYS = frozenset(
+    {"root", "allow_fetch", "remote", "git_executable", "projects"}
+)
 _MODEL_KEYS = frozenset(
     {
         "enabled",
@@ -254,11 +259,44 @@ class KnowledgeConfig:
 
 
 @dataclass(frozen=True)
+class RepositoryConfig:
+    """Trusted Git repository root / fetch policy (#33).
+
+    ``root`` maps OneDev project paths to local clones via BareCacheLayout
+    (or ``projects`` overrides). ``allow_fetch`` enables explicit controlled
+    fetch when objects/refs are missing; default is False (fail closed with
+    a clear missing-commit error). ``--repo`` on the CLI overrides the
+    resolved path for one run.
+    """
+
+    root: Optional[str] = None
+    allow_fetch: bool = False
+    remote: str = "origin"
+    git_executable: str = "git"
+    projects: Mapping[str, str] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "projects", MappingProxyType(dict(self.projects))
+        )
+
+    def redacted_summary(self) -> Dict[str, object]:
+        return {
+            "root": self.root,
+            "allow_fetch": self.allow_fetch,
+            "remote": self.remote,
+            "git_executable": self.git_executable,
+            "project_mappings": len(self.projects),
+        }
+
+
+@dataclass(frozen=True)
 class Config:
     models: Mapping[str, ModelConfig]
     default_model: Optional[str] = None
     knowledge: KnowledgeConfig = KnowledgeConfig()
     tls: ServiceTlsConfig = ServiceTlsConfig()
+    repository: RepositoryConfig = RepositoryConfig()
     source: str = "built-in defaults"
 
     def __post_init__(self) -> None:
@@ -270,6 +308,7 @@ class Config:
             "default_model": self.default_model,
             "knowledge": self.knowledge.redacted_summary(),
             "tls": self.tls.redacted_summary(),
+            "repository": self.repository.redacted_summary(),
             "models": {
                 alias: model.redacted_summary()
                 for alias, model in sorted(self.models.items())
@@ -618,6 +657,61 @@ def _parse_knowledge(raw: object) -> KnowledgeConfig:
     )
 
 
+def _parse_repository(raw: object) -> RepositoryConfig:
+    if raw is None:
+        return RepositoryConfig()
+    if not isinstance(raw, dict):
+        raise ConfigError("repository: must be an object or null")
+    _check_unknown(set(raw), _REPOSITORY_KEYS, "repository")
+    root = raw.get("root")
+    if root is not None and (not isinstance(root, str) or not root.strip()):
+        raise ConfigError("repository.root: must be a non-empty path string or null")
+    allow_fetch = raw.get("allow_fetch", False)
+    if type(allow_fetch) is not bool:
+        raise ConfigError("repository.allow_fetch: must be a boolean")
+    remote = raw.get("remote", "origin")
+    if not isinstance(remote, str) or not remote.strip() or any(
+        ch.isspace() for ch in remote
+    ):
+        raise ConfigError("repository.remote: must be a non-empty remote name")
+    git_executable = raw.get("git_executable", "git")
+    if git_executable is None:
+        git_executable = "git"
+    if not isinstance(git_executable, str) or not git_executable.strip():
+        raise ConfigError(
+            "repository.git_executable: must be a non-empty executable path "
+            "or null (default git)"
+        )
+    projects_raw = raw.get("projects", {})
+    if projects_raw is None:
+        projects_raw = {}
+    if not isinstance(projects_raw, dict):
+        raise ConfigError("repository.projects: must be an object")
+    projects = {}  # type: Dict[str, str]
+    for key, value in projects_raw.items():
+        if not isinstance(key, str) or not key.strip():
+            raise ConfigError("repository.projects: keys must be project paths")
+        if not isinstance(value, str) or not value.strip():
+            raise ConfigError(
+                "repository.projects[{0!r}]: must be a relative path string".format(
+                    key
+                )
+            )
+        if value.startswith("/") or ".." in Path(value).parts:
+            raise ConfigError(
+                "repository.projects[{0!r}]: must be a relative path without "
+                "traversal".format(key)
+            )
+        projects[key] = value
+    return RepositoryConfig(
+        root=root.strip() if isinstance(root, str) else None,
+        allow_fetch=allow_fetch,
+        remote=remote.strip(),
+        git_executable=git_executable.strip(),
+        projects=projects,
+    )
+
+
 def _parse_tls(raw: object) -> ServiceTlsConfig:
     where = "tls"
     if raw is None:
@@ -669,12 +763,14 @@ def parse_config(raw: object, *, source: str) -> Config:
     models = {alias: _parse_model(alias, entry) for alias, entry in raw_models.items()}
     knowledge = _parse_knowledge(raw.get("knowledge"))
     tls = _parse_tls(raw.get("tls"))
+    repository = _parse_repository(raw.get("repository"))
     _cross_validate_unified_budgets(models, knowledge)
     return Config(
         models=models,
         default_model=default_model,
         knowledge=knowledge,
         tls=tls,
+        repository=repository,
         source=source,
     )
 

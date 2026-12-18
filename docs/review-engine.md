@@ -115,10 +115,17 @@ verifies commits and merge-base via Git (`oar-04-git-diff` evidence),
 calls the OpenAI-compatible adapter once, and refuses stale /
 incomplete / failed / undetermined results before any write.
 
-Synthetic mode (explicit SHAs + diff; mock LLM; never publishes):
+Live mode resolves the PR source tip from the latest OneDev update and
+the target tip from the **current Git tip** of `targetBranch` (not the
+historical update `targetHeadCommitHash`). Configure `repository.root`
+(+ optional `repository.projects` mapping) or pass `--repo`. Missing
+objects fail closed unless `repository.allow_fetch` / `--fetch` enables
+one controlled fetch (never checkout).
+
+Synthetic / mock mode (explicit `--mode mock`, SHAs + diff; never publishes):
 
 ```sh
-PYTHONPATH=src python3 -m oar review \
+PYTHONPATH=src python3 -m oar review --mode mock \
   --project group/name --pr-number 7 \
   --source-sha <40-hex> --target-sha <40-hex> \
   --merge-base-sha <40-hex> \

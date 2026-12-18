@@ -25,11 +25,14 @@ Foundation work toward v0.1.0-rc1 (issues #12 / OAR-11, #29 runtime baseline).
   Decimal-exact ceiling/margin, unified `max_output_tokens` + reasoning
   reserve (cross-validated with knowledge), optional usage, and doctor
   wiring of trusted per-service TLS (OAR-29 review follow-up).
-- Live PR review CLI integration (#33): project + PR + trusted `--repo`,
-  OneDev/Git identity and verified merge-base diff, OpenAI client,
-  adaptive budget, CommentPublisher + SHA recheck, dry-run default and
-  explicit `--publish`; synthetic mock path stays separate and never
-  publishes to OneDev; synthetic HTTP/Git CLI E2E acceptance.
+- Live PR review CLI integration (#33): live is the default review and
+  doctor LLM mode; explicit `--mode mock` / `--llm mock` for offline;
+  project + PR + `repository.root` mapping or `--repo`; authoritative
+  source tip from OneDev updates and target tip from current Git
+  `targetBranch`; optional controlled `--fetch`; verified merge-base
+  diff, OpenAI client, adaptive budget, CommentPublisher + SHA recheck,
+  dry-run default and explicit `--publish`; mock path never publishes
+  to OneDev; synthetic HTTP/Git CLI E2E acceptance.
 
 ### Notes
 

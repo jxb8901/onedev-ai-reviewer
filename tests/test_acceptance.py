@@ -165,6 +165,8 @@ class AcceptanceCliTests(unittest.TestCase):
     def test_cli_dry_run_fixture_and_publish_fails_closed(self) -> None:
         args = [
             "review",
+            "--mode",
+            "mock",
             "--project",
             "group/name",
             "--pr-number",
@@ -199,7 +201,19 @@ class AcceptanceCliTests(unittest.TestCase):
         for alias in ("qwen", "deepseek"):
             out = io.StringIO()
             with redirect_stdout(out):
-                code = main(["doctor", "--check", "config", "--check", "llm", "--model", alias])
+                code = main(
+                    [
+                        "doctor",
+                        "--llm",
+                        "mock",
+                        "--check",
+                        "config",
+                        "--check",
+                        "llm",
+                        "--model",
+                        alias,
+                    ]
+                )
             self.assertEqual(code, 0, out.getvalue())
             self.assertIn(f"alias={alias}", out.getvalue())
             self.assertIn("mode=mock", out.getvalue())

@@ -18,16 +18,17 @@ PYTHONPATH=src python3 -m unittest discover -s tests -v
 # CI also runs the suite in an isolated Python 3.6 container; do not
 # substitute a syntax-only check if that gate is missing.
 
-# Host doctor (offline)
-PYTHONPATH=src python3 -m oar doctor
+# Host doctor (offline/CI: explicit mock; live is the default and fails closed)
+PYTHONPATH=src python3 -m oar doctor --llm mock
 # Expect: overall: ok; llm mode=mock; onedev skipped without credentials
 
 # Both model aliases (mock)
-PYTHONPATH=src python3 -m oar doctor --model qwen
-PYTHONPATH=src python3 -m oar doctor --check config --check llm --model deepseek
+PYTHONPATH=src python3 -m oar doctor --llm mock --model qwen
+PYTHONPATH=src python3 -m oar doctor --llm mock \
+  --check config --check llm --model deepseek
 
-# Synthetic dry-run review (mock LLM; never publishes)
-PYTHONPATH=src python3 -m oar review \
+# Synthetic dry-run review (explicit --mode mock; never publishes)
+PYTHONPATH=src python3 -m oar review --mode mock \
   --project group/name --pr-number 7 \
   --source-sha aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
   --target-sha bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb \
@@ -38,10 +39,10 @@ PYTHONPATH=src python3 -m oar review \
 #         review_mode: synthetic
 
 # Synthetic --publish is refused (never write mock results to OneDev)
-PYTHONPATH=src python3 -m oar review ... --diff-complete --publish
+PYTHONPATH=src python3 -m oar review --mode mock ... --diff-complete --publish
 # Expect: non-zero; refusing to publish synthetic/mock review results
 
-# Live CLI shape (enterprise host / #13 only — do not paste real data):
+# Live CLI shape (default mode; enterprise host / #13 only — no real data):
 # oar review --project group/name --pr-number 128 \
 #   --repo /path/to/trusted/clone --config /etc/oar/config.json \
 #   --model deepseek
@@ -129,6 +130,7 @@ oar review --project group/name --pr-number 128 \
 | `--llm live` exit 2 | Doctor live probe still fail-closed until
   verified gateway acceptance (#13); transport adapter exists (OAR-29) |
 | Python 3.6.8 full suite | Required synthetic gate (OAR-29); not syntax-only |
+| Python 3.6.15 (or other 3.6.x) local runs | Compatible for development; **RC/CI gate remains actual 3.6.8** |
 | Synthetic `--publish` refused | Expected (#33); use live mode for OneDev writes |
 | Live missing credentials | Set `OAR_ONEDEV_*` and model `api_key_env` |
 | Package contains `.git` / `.env` | Fail the release; fix builder exclusions |

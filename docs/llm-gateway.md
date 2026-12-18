@@ -116,8 +116,8 @@ this adapter:
 
 ```sh
 oar doctor                 # prereq + config + llm mock + onedev skip
-oar doctor --check llm --model deepseek
-oar doctor --llm live      # fails closed: mode=unverified, exit 2
+oar doctor --llm mock --check llm --model deepseek
+oar doctor                  # default --llm live; fails closed: mode=unverified
 ```
 
 The LLM check sends one synthetic ping (mock) and reports mode/detail.

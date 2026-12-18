@@ -23,8 +23,9 @@ from unset — it does not fall back to built-in defaults.
 
 See [`config.example.json`](../config.example.json) (mock/fictional).
 Top level: `version` (must be `1`), optional `default_model`, optional
-`knowledge` (OAR-10; see [knowledge.md](knowledge.md)), and a
-non-empty `models` object. Each model entry may set:
+`knowledge` (OAR-10; see [knowledge.md](knowledge.md)), optional
+`repository` (#33 live Git mapping), and a non-empty `models` object.
+Each model entry may set:
 
 - `enabled` (boolean, default `true`)
 - `model_id` (string or `null`; actual gateway ID, unknown until verified)
@@ -66,6 +67,20 @@ objects (OAR-29):
   `@SECLEVEL` only — never a global policy change)
 
 Doctor warns when verification is disabled or a security level is set.
+
+Optional `repository` object (#33 live review):
+
+- `root` (path string or `null`; trusted cache/clone root)
+- `allow_fetch` (boolean, default `false`; one controlled `git fetch`
+  when objects/refs are missing — never checkout)
+- `remote` (remote name, default `origin`)
+- `git_executable` (path string or `null`; default `git` on `PATH`)
+- `projects` (object mapping OneDev project paths to root-relative
+  directories; when omitted, BareCacheLayout derives the subdirectory)
+
+CLI `--repo` overrides the resolved path for one run. `--fetch` forces
+`allow_fetch` on for that invocation. Live review fails closed when
+neither `repository.root` nor `--repo` is set.
 
 Optional `knowledge` object (when present):
 

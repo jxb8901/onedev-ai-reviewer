@@ -735,6 +735,8 @@ class DoctorReport:
     finish_reason: str = ""
     request_id: str = ""
     usage: Usage = field(default_factory=Usage)
+    http_status: Optional[int] = None
+    latency_ms: Optional[int] = None
 
     def render(self) -> str:
         lines = [
@@ -757,10 +759,16 @@ class DoctorReport:
             lines.append(
                 "request_id: {0}".format(_display_identifier(self.request_id))
             )
+        if self.http_status is not None:
+            lines.append("http_status: {0}".format(self.http_status))
+        if self.latency_ms is not None:
+            lines.append("latency_ms: {0}".format(self.latency_ms))
         if self.usage.total_tokens is not None:
             lines.append(
                 "usage_total_tokens: {0}".format(self.usage.total_tokens)
             )
+        elif self.mode == "live":
+            lines.append("usage_total_tokens: unavailable")
         if self.mode in ("mock", "simulated"):
             lines.append(
                 "note: {0} evidence only; no gateway was contacted".format(
@@ -769,8 +777,9 @@ class DoctorReport:
             )
         elif self.mode == "live":
             lines.append(
-                "note: live transport path used; enterprise gateway "
-                "contract and limits remain unverified (#13)"
+                "note: live transport path used (consumes tokens); "
+                "enterprise gateway contract and limits remain "
+                "unverified (#13)"
             )
         return "\n".join(lines)
 
@@ -799,6 +808,7 @@ def doctor_probe(client: LLMClient, *, model: str = "qwen", run_id: str = "docto
             ok=False,
             detail=f"probe failed [{exc.diagnostic()}]",
             request_id=exc.request_id,
+            http_status=exc.http_status,
         )
     return DoctorReport(
         mode=response.mode,
@@ -808,6 +818,8 @@ def doctor_probe(client: LLMClient, *, model: str = "qwen", run_id: str = "docto
         finish_reason=response.finish_reason,
         request_id=response.request_id,
         usage=response.usage,
+        latency_ms=response.latency_ms,
+        http_status=200 if response.mode == "live" else None,
     )
 
 

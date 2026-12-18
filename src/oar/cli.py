@@ -217,13 +217,12 @@ def build_parser() -> argparse.ArgumentParser:
             "optional OneDev connectivity (OAR-11)"
         ),
         description=(
-            "Run offline host diagnostics by default: Python/Git "
-            "prerequisites, trusted config validation, and a synthetic "
-            "LLM mock probe. The live gateway protocol is unverified, so "
-            "--llm live fails closed and never contacts a gateway. "
-            "OneDev connectivity is skipped unless credentials are set; "
-            "pass --connect to attempt the provisional server-version "
-            "probe (contracts remain unverified)."
+            "Host diagnostics: Python/Git prerequisites, trusted config, "
+            "and an LLM probe. LLM default is live (one real synthetic "
+            "ping; consumes tokens; enterprise contracts unverified). "
+            "Pass --llm mock for offline/CI. OneDev connectivity is "
+            "skipped unless credentials are set; pass --connect to "
+            "attempt the provisional server-version probe."
         ),
     )
     doctor.add_argument(
@@ -241,8 +240,11 @@ def build_parser() -> argparse.ArgumentParser:
     doctor.add_argument(
         "--llm",
         choices=("mock", "live"),
-        default="mock",
-        help="LLM adapter mode for the llm check (default: mock)",
+        default="live",
+        help=(
+            "LLM adapter mode for the llm check (default: live; "
+            "consumes tokens). Use --llm mock for offline/CI."
+        ),
     )
     doctor.add_argument(
         "--model",
@@ -430,19 +432,27 @@ def build_parser() -> argparse.ArgumentParser:
     review = subparsers.add_parser(
         "review",
         help=(
-            "run one advisory review: live (project+PR) or synthetic "
-            "mock (explicit SHAs/diff); dry-run default (#33)"
+            "run one advisory review (live default: project+PR; "
+            "explicit --mode mock for synthetic; dry-run default)"
         ),
         description=(
             "Orchestrate PR identity, immutable merge-base diff, "
-            "knowledge and the LLM into one advisory review. Dry-run is "
-            "the default (no OneDev writes). Live mode takes --project, "
-            "--pr-number and --repo; resolves SHAs via OneDev+Git and "
-            "uses the OpenAI-compatible adapter from trusted config. "
-            "Synthetic mode requires explicit --source-sha/--target-sha/"
-            "--merge-base-sha/--diff-file and the mock LLM; it never "
-            "publishes to OneDev. Explicit --publish is live-only and "
-            "creates at most one attributed comment after a SHA recheck."
+            "knowledge and the LLM into one advisory review. Mode "
+            "defaults to live: --project/--pr-number, repository.root "
+            "or --repo, OpenAI-compatible adapter (consumes tokens even "
+            "on dry-run). Dry-run means no OneDev writes. Explicit "
+            "--publish creates at most one attributed comment after a "
+            "SHA recheck. Mock/synthetic mode requires --mode mock plus "
+            "explicit SHAs/diff and never publishes to OneDev."
+        ),
+    )
+    review.add_argument(
+        "--mode",
+        choices=("live", "mock"),
+        default="live",
+        help=(
+            "review mode (default: live). Use mock only for offline/"
+            "synthetic fixtures; never writes to OneDev."
         ),
     )
     review.add_argument("--project", required=True, help="project path")
@@ -452,8 +462,17 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help=(
-            "trusted local Git repository path (required for live mode; "
-            "never checks out reviewed commits)"
+            "override trusted local Git repository path (default: "
+            "repository.root project mapping from config; never checks "
+            "out reviewed commits)"
+        ),
+    )
+    review.add_argument(
+        "--fetch",
+        action="store_true",
+        help=(
+            "allow one controlled git fetch when objects/refs are missing "
+            "(or set repository.allow_fetch in trusted config)"
         ),
     )
     review.add_argument("--title", default="", help="PR title (synthetic mode)")
@@ -872,18 +891,6 @@ def _run_knowledge_load(args: argparse.Namespace) -> int:
 _LIVE_ADAPTERS_FOR_TESTS = None  # type: Optional[LiveReviewAdapters]
 
 
-def _synthetic_review_requested(args: argparse.Namespace) -> bool:
-    return any(
-        getattr(args, name) is not None
-        for name in (
-            "source_sha",
-            "target_sha",
-            "merge_base_sha",
-            "diff_file",
-        )
-    )
-
-
 def _emit_review_side_channel(
     config,  # type: Config
     selected,  # type: Any
@@ -960,7 +967,7 @@ def _run_synthetic_review(args: argparse.Namespace) -> int:
     missing = [name for name, value in required.items() if value is None]
     if missing:
         print(
-            "error: synthetic review requires --{0}".format(
+            "error: --mode mock requires --{0}".format(
                 ", --".join(name.replace("_", "-") for name in missing)
             ),
             file=sys.stderr,
@@ -969,13 +976,14 @@ def _run_synthetic_review(args: argparse.Namespace) -> int:
     if args.publish:
         print(
             "error: refusing to publish synthetic/mock review results to "
-            "OneDev; use live mode (project+PR+--repo) with --publish",
+            "OneDev; use --mode live with --publish",
             file=sys.stderr,
         )
         return 2
-    if args.repo is not None:
+    if args.repo is not None or getattr(args, "fetch", False):
         print(
-            "error: --repo is live-mode only; omit it for synthetic review",
+            "error: --repo/--fetch are live-mode only; omit them for "
+            "--mode mock",
             file=sys.stderr,
         )
         return 2
@@ -1062,24 +1070,27 @@ def _run_synthetic_review(args: argparse.Namespace) -> int:
 
 
 def _run_live_review(args: argparse.Namespace) -> int:
-    if args.repo is None:
+    if any(
+        getattr(args, name) is not None
+        for name in ("source_sha", "target_sha", "merge_base_sha", "diff_file")
+    ):
         print(
-            "error: live review requires --repo (trusted local Git path); "
-            "or pass synthetic --source-sha/--target-sha/--merge-base-sha/"
-            "--diff-file for mock mode",
+            "error: --source-sha/--target-sha/--merge-base-sha/--diff-file "
+            "are --mode mock only; live mode resolves identity via "
+            "OneDev+Git",
             file=sys.stderr,
         )
         return 2
     if args.mock_response_file is not None:
         print(
-            "error: --mock-response-file is synthetic-mode only",
+            "error: --mock-response-file is --mode mock only",
             file=sys.stderr,
         )
         return 2
     if args.diff_complete or args.diff_truncated or args.changed_path:
         print(
             "error: --diff-complete/--diff-truncated/--changed-path are "
-            "synthetic-mode only; live mode derives evidence from Git",
+            "--mode mock only; live mode derives evidence from Git",
             file=sys.stderr,
         )
         return 2
@@ -1095,12 +1106,13 @@ def _run_live_review(args: argparse.Namespace) -> int:
         report = run_live_review(
             project=args.project,
             pr_number=args.pr_number,
-            repo_path=args.repo,
             config=config,
             selected=selected,
             knowledge=knowledge_cfg,
+            repo_override=args.repo,
             publish=bool(args.publish),
             allow_http=bool(args.allow_http),
+            allow_fetch=True if args.fetch else None,
             git_executable=args.git,
             timeout_s=float(args.timeout),
             adapters=_LIVE_ADAPTERS_FOR_TESTS,
@@ -1127,9 +1139,13 @@ def _run_live_review(args: argparse.Namespace) -> int:
 
 
 def _run_review(args: argparse.Namespace) -> int:
-    if _synthetic_review_requested(args):
+    mode = getattr(args, "mode", "live") or "live"
+    if mode == "mock":
         return _run_synthetic_review(args)
-    return _run_live_review(args)
+    if mode == "live":
+        return _run_live_review(args)
+    print("error: unknown --mode {0!r}".format(mode), file=sys.stderr)
+    return 2
 
 
 def _run_validate_result(args: argparse.Namespace) -> int:

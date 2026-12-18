@@ -80,22 +80,25 @@ Run the offline test suite:
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
 
-Host doctor (prerequisites, config, LLM mock; OneDev skipped without
-credentials; `--llm live` fails closed):
+Host doctor (prerequisites, config, LLM; OneDev skipped without
+credentials). LLM probe defaults to **live** (fails closed /
+`mode=unverified` until #13). Offline/CI must pass `--llm mock`:
 
 ```sh
-PYTHONPATH=src python3 -m oar doctor
-PYTHONPATH=src python3 -m oar doctor --config config.example.json --model qwen
+PYTHONPATH=src python3 -m oar doctor --llm mock
+PYTHONPATH=src python3 -m oar doctor --llm mock \
+  --config config.example.json --model qwen
 PYTHONPATH=src python3 -m oar diagnostics-demo --scenario failed
 PYTHONPATH=src python3 -m oar validate-result --fixture empty-completed
 PYTHONPATH=src python3 -m oar knowledge-load \
   --root samples/knowledge --mandatory always.md --optional style.md
 ```
 
-Run one synthetic mock review (dry-run; nothing is published):
+Run one synthetic mock review (`--mode mock`; dry-run; nothing is published):
 
 ```sh
-PYTHONPATH=src python3 -m oar review --project group/name --pr-number 7 \
+PYTHONPATH=src python3 -m oar review --mode mock \
+  --project group/name --pr-number 7 \
   --source-sha <40-hex> --target-sha <40-hex> --merge-base-sha <40-hex> \
   --diff-file samples/acceptance/synthetic.patch \
   --changed-path app.py --diff-complete
@@ -103,10 +106,14 @@ PYTHONPATH=src python3 -m oar review --project group/name --pr-number 7 \
 
 (`--diff-complete` is caller-supplied synthetic evidence, explicitly
 unverified; without it the review is INCOMPLETE. Synthetic `--publish`
-is refused.)
+is refused. Review mode defaults to **live**.)
 
 Live review shape (trusted clone + OneDev/gateway credentials; dry-run
-default; enterprise contracts unverified until #13):
+default; enterprise contracts unverified until #13). Source tip comes
+from the latest OneDev update; target tip is the current Git tip of the
+PR `targetBranch` (not the historical update `targetHeadCommitHash`).
+Optional `--fetch` / `repository.allow_fetch` enables one controlled
+fetch when objects are missing:
 
 ```sh
 PYTHONPATH=src python3 -m oar review \

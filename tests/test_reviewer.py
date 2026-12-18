@@ -245,6 +245,7 @@ class ReviewCliTests(unittest.TestCase):
     def _args(self, diff_file: Path, *extra: str) -> List[str]:
         return [
             "review",
+            "--mode", "mock",
             "--project", "group/name",
             "--pr-number", "7",
             "--source-sha", SRC,
@@ -457,7 +458,7 @@ class ReviewP1RegressionTests(unittest.TestCase):
             diff_file = Path(tmp) / "diff.patch"
             diff_file.write_text(DIFF)
             args = [
-                "review", "--project", "group/name", "--pr-number", "7",
+                "review", "--mode", "mock", "--project", "group/name", "--pr-number", "7",
                 "--source-sha", SRC, "--target-sha", TGT,
                 "--merge-base-sha", BASE, "--diff-file", str(diff_file),
                 "--changed-path", "app.py",
