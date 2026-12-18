@@ -194,6 +194,90 @@ class ReviewEngineTests(unittest.TestCase):
         self.assertEqual(stage.extra.get("timeout_seconds"), 60.0)
         self.assertEqual(stage.extra.get("retries"), 0)
 
+    def test_publish_identity_failure_trusted_diagnostic_redacts_secrets(self) -> None:
+        secret = "publish-identity-secret-value"
+        prompt_sentinel = "PROMPT_SENTINEL_BODY_FOR_REDACTION_TEST_XX"
+
+        class BoomIdentity(object):
+            def resolve_authenticated_user_id(self):
+                raise RuntimeError(
+                    "identity failed token={0} body={1}".format(
+                        secret, prompt_sentinel
+                    )
+                )
+
+        engine = ReviewEngine(
+            MockLLMClient(content=result_json()),
+            publisher=RecordingPublisher(),
+            sha_provider=StaticShas(),
+            identity_resolver=BoomIdentity(),
+            known_secrets=(secret,),
+            debug=True,
+        )
+        # Register prompt material via a review that includes the sentinel.
+        report = engine.run(
+            make_input(description=prompt_sentinel),
+            model="qwen",
+            publish=True,
+        )
+        self.assertIs(report.status, ExecutionStatus.FAILED)
+        trusted = report.render_trusted_failure()
+        self.assertIn("review_error: stage=publish", trusted)
+        self.assertIn("traceback:", trusted)
+        self.assertNotIn(secret, trusted)
+        self.assertNotIn(prompt_sentinel, trusted)
+        # CLI emit must not invent an unsanitized format_cause_chain fallback.
+        import contextlib
+        import io
+        from oar.cli import _emit_review_side_channel
+        from oar.config import load_config, resolve_model
+
+        config = load_config(environ={})
+        selected = resolve_model(config, explicit=None)
+        err_buf = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err_buf):
+            _emit_review_side_channel(
+                config,
+                selected,
+                report,
+                publish=True,
+                mode_label="synthetic",
+                diff_evidence="test",
+                debug=True,
+            )
+        emitted = err_buf.getvalue()
+        self.assertNotIn(secret, emitted)
+        self.assertNotIn(prompt_sentinel, emitted)
+        self.assertIn("review_error: stage=publish", emitted)
+
+    def test_stale_publish_emits_trusted_failure_diagnostic(self) -> None:
+        engine = ReviewEngine(
+            MockLLMClient(content=result_json()),
+            publisher=RecordingPublisher(),
+            sha_provider=StaticShas(source="d" * 40, target=TGT),
+            debug=True,
+        )
+        report = engine.run(make_input(), model="qwen", publish=True)
+        self.assertIs(report.status, ExecutionStatus.STALE)
+        trusted = report.render_trusted_failure()
+        self.assertIn("review_error: stage=publish.stale_check", trusted)
+        self.assertIn("traceback:", trusted)
+
+    def test_validate_debug_redacts_model_body_in_trusted_failure(self) -> None:
+        body = (
+            '{"version":1,"summary":"SENSITIVE_MODEL_BODY_SENTINEL_ABC123",'
+            '"coverage":"complete","findings":[],'
+            '"version":1}'
+        )
+        report = ReviewEngine(
+            MockLLMClient(content=body), debug=True
+        ).run(make_input(), model="qwen")
+        self.assertIs(report.status, ExecutionStatus.FAILED)
+        trusted = report.render_trusted_failure()
+        self.assertIn("validation_kind=schema", trusted)
+        self.assertIn("rule=json_parse", trusted)
+        self.assertNotIn("SENSITIVE_MODEL_BODY_SENTINEL_ABC123", trusted)
+
     def test_engine_trusted_failure_includes_llm_endpoint_tls(self) -> None:
         from types import SimpleNamespace
 

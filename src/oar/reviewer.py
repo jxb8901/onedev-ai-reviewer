@@ -308,7 +308,8 @@ def _no_duplicates(pairs: List[Tuple[str, object]]) -> Dict[str, object]:
     obj: Dict[str, object] = {}
     for key, value in pairs:
         if key in obj:
-            raise ValueError(f"duplicate key: {key}")
+            # Do not echo the key (may be model-controlled).
+            raise ValueError("duplicate object key")
         obj[key] = value
     return obj
 
@@ -1048,7 +1049,9 @@ class ReviewEngine:
                 exc.status,
                 Verdict.UNDETERMINED,
                 error=exc,
-                trusted_failure_diagnostic=self._trusted_failure_text(exc),
+                trusted_failure_diagnostic=self._trusted_failure_text(
+                    exc, session
+                ),
             )
 
         try:
@@ -1196,19 +1199,29 @@ class ReviewEngine:
             extra["estimated_mandatory_tokens"] = self._last_mandatory_estimate
         return extra
 
-    def _trusted_failure_text(self, exc):
-        # type: (ReviewError) -> str
+    def _trusted_failure_text(self, exc, session=None):
+        # type: (ReviewError, Optional[Any]) -> str
         """Build redacted trusted failure detail for CLI stderr.
 
         Reuses format_llm_diagnostic / format_onedev_diagnostic with the
         configured client so operators see endpoint/method/TLS and the
-        redacted cause chain from real engine failures — not doctor-only.
+        redacted cause chain. Always session-aware: prompt/response bodies
+        registered on the DiagnosticSession are redacted. Validate and
+        publish failures use the same path (no unsanitized fallback).
         """
         from oar.clients.onedev import OneDevError, format_onedev_diagnostic
-        from oar.diagnostics import format_cause_chain, redact_known
+        from oar.diagnostics import (
+            format_cause_chain,
+            format_cause_summary,
+            redact_known,
+            safe_message,
+        )
         from oar.llm import LLMError, format_llm_diagnostic
 
         secrets = self._known_secrets
+        prompts = ()  # type: Tuple[str, ...]
+        if session is not None:
+            prompts = tuple(getattr(session, "_prompts", ()) or ())
         debug = self._debug
         lines = []  # type: List[str]
         seen = set()  # type: set
@@ -1224,6 +1237,7 @@ class ReviewEngine:
                     current,
                     client=self._llm,
                     secrets_list=secrets,
+                    prompts=prompts,
                     debug=debug,
                 )
                 if text.strip():
@@ -1231,21 +1245,77 @@ class ReviewEngine:
                 break
             if isinstance(current, OneDevError):
                 text = format_onedev_diagnostic(
-                    current, secrets_list=secrets, debug=debug
+                    current,
+                    secrets_list=secrets,
+                    debug=debug,
                 )
                 if text.strip():
-                    lines.append(text.strip())
+                    # Final pass also covers prompt bodies if present.
+                    lines.append(
+                        redact_known(
+                            text.strip(),
+                            secrets_list=secrets,
+                            prompts=prompts,
+                        )
+                    )
                 break
             current = getattr(current, "__cause__", None)
             depth += 1
-        if not lines and debug:
-            chain = format_cause_chain(exc, secrets_list=secrets)
-            if chain:
-                lines.append(chain)
+        if not lines:
+            # Identity / stale / publish / validate / other ReviewError.
+            lines.append(
+                "review_error: stage={0} status={1}".format(
+                    exc.stage or "?",
+                    getattr(exc.status, "value", exc.status),
+                )
+            )
+            msg = safe_message(
+                str(exc),
+                secrets_list=secrets,
+                prompts=prompts,
+                limit=240,
+            )
+            if msg:
+                lines.append("message: {0}".format(msg))
+            extra = getattr(exc, "diag_extra", None) or {}
+            for key in (
+                "validation_kind",
+                "rule",
+                "field_path",
+                "expected",
+                "actual_type",
+                "actual_count",
+                "actual_shape",
+                "extra_key_count",
+                "missing_key_count",
+                "bound_kind",
+                "bound_name",
+            ):
+                if key in extra and extra[key] is not None:
+                    lines.append("{0}={1}".format(key, extra[key]))
+            # Cause: type/summary only by default; full chain when debug.
+            # Always pass prompts so model/parser bodies cannot leak.
+            if debug:
+                chain = format_cause_chain(
+                    exc, secrets_list=secrets, prompts=prompts
+                )
+                if chain:
+                    lines.append("traceback:")
+                    lines.append(chain)
+            else:
+                summary = format_cause_summary(
+                    getattr(exc, "__cause__", None),
+                    secrets_list=secrets,
+                    prompts=prompts,
+                )
+                if summary:
+                    lines.append("cause: {0}".format(summary))
         if not lines:
             return ""
         joined = "\n".join(lines)
-        return redact_known(joined, secrets_list=secrets)
+        return redact_known(
+            joined, secrets_list=secrets, prompts=prompts
+        )
 
     @staticmethod
     def _record_failure(
@@ -1636,6 +1706,9 @@ class ReviewEngine:
                 status, Verdict.UNDETERMINED, error=err,
                 summary=report.summary, findings=report.findings,
                 coverage=report.coverage,
+                trusted_failure_diagnostic=self._trusted_failure_text(
+                    err, session
+                ),
             )
             return updated
 

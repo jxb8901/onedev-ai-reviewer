@@ -974,21 +974,13 @@ def _emit_review_side_channel(
     else:
         sys.stderr.write("knowledge: none configured\n")
     sys.stderr.write(report.render_diagnostics())
-    # Trusted local detail for engine failures (endpoint/TLS/cause).
-    # Present whenever built; --debug expands traceback chains inside.
-    trusted = ""
+    # Trusted local detail for engine failures only via the session-aware
+    # path built into the report — never format_cause_chain here without
+    # known secrets / prompt redaction context.
     if hasattr(report, "render_trusted_failure"):
         trusted = report.render_trusted_failure()
-    if trusted:
-        sys.stderr.write(trusted)
-    elif debug and getattr(report, "error", None) is not None:
-        from oar.diagnostics import format_cause_chain
-
-        chain = format_cause_chain(report.error)
-        if chain:
-            sys.stderr.write(chain)
-            if not chain.endswith("\n"):
-                sys.stderr.write("\n")
+        if trusted:
+            sys.stderr.write(trusted)
     sys.stdout.write(report.render_result())
 
 

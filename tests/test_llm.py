@@ -384,8 +384,8 @@ class SimulatedAdapterTest(unittest.TestCase):
 class DiagnosticsSafetyTest(unittest.TestCase):
     def test_exact_identifiers_preserved_display_escaping_not_redaction(self):
         # Exact correlation IDs stay on the object for trusted local
-        # diagnostics; diagnostic() only display-escapes/bounds them
-        # (log-forging protection, not secret redaction).
+        # diagnostics; diagnostic() display-escapes/bounds them. Pass
+        # secrets_list to redact before escaping/truncation.
         long_id = "req/" + "x" * 200
         error = LLMError(
             "fixed message",
@@ -407,6 +407,18 @@ class DiagnosticsSafetyTest(unittest.TestCase):
         self.assertIn("http_status=503", diagnostic)
         for part in diagnostic.split(" "):
             self.assertLessEqual(len(part.split("=", 1)[-1]), 64)
+        redacted = error.diagnostic(secrets_list=(SECRET,))
+        self.assertNotIn(SECRET, redacted)
+        # Long secret with punctuation: redact before truncate.
+        long_secret = "tok/" + ("s" * 80)
+        long_err = LLMError(
+            "fixed",
+            request_id="id-" + long_secret + "-tail",
+            model="m",
+        )
+        out = long_err.diagnostic(secrets_list=(long_secret,))
+        self.assertNotIn(long_secret, out)
+        self.assertNotIn("ssssssss", out)
 
     def test_prompt_and_response_hidden_from_reprs(self):
         req = ChatRequest(

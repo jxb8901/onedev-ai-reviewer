@@ -217,10 +217,22 @@ class LLMError(Exception):
             else None
         )
 
-    def diagnostic(self) -> str:
+    def diagnostic(self, secrets_list=None):
+        # type: (Optional[Sequence[str]]) -> str
+        """Compact public diagnostic fields.
+
+        Redact known secrets **before** display escaping / truncation so a
+        credential that shares punctuation with identifiers cannot leave a
+        transformed or length-truncated fragment.
+        """
+        from oar.diagnostics import public_identifier
+
+        secrets = secrets_list
         parts = [f"stage={self.stage}", f"error={type(self).__name__}"]
         for name in ("run_id", "model", "actual_model", "request_id", "finish_reason"):
-            value = _display_identifier(getattr(self, name))
+            value = public_identifier(
+                getattr(self, name), secrets_list=secrets
+            )
             if value:
                 parts.append(f"{name}={value}")
         if self.http_status is not None:
@@ -964,6 +976,7 @@ def format_llm_diagnostic(
     exc,  # type: BaseException
     client=None,  # type: Optional[Any]
     secrets_list=None,  # type: Optional[Sequence[str]]
+    prompts=None,  # type: Optional[Sequence[str]]
     debug=False,  # type: bool
 ):
     # type: (...) -> str
@@ -997,7 +1010,7 @@ def format_llm_diagnostic(
         # output uses diagnostic() fields only — never raw str(exc).
         lines.append(
             "diagnostic: {0}".format(
-                redact_known(exc.diagnostic(), secrets_list=secrets_t)
+                exc.diagnostic(secrets_list=secrets_t)
             )
         )
         if exc.http_status is not None:
@@ -1072,15 +1085,21 @@ def format_llm_diagnostic(
         if tls_bits:
             lines.append("tls: {0}".format(" ".join(tls_bits)))
     cause = getattr(exc, "__cause__", None)
-    summary = format_cause_summary(cause, secrets_list=secrets_t)
+    summary = format_cause_summary(
+        cause, secrets_list=secrets_t, prompts=prompts
+    )
     if summary:
         lines.append("cause: {0}".format(summary))
     if debug:
-        chain = format_cause_chain(exc, secrets_list=secrets_t)
+        chain = format_cause_chain(
+            exc, secrets_list=secrets_t, prompts=prompts
+        )
         if chain:
             lines.append("traceback:")
             lines.append(chain)
-    return redact_known("\n".join(lines), secrets_list=secrets_t)
+    return redact_known(
+        "\n".join(lines), secrets_list=secrets_t, prompts=prompts
+    )
 
 
 def doctor_probe(
