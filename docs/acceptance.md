@@ -59,7 +59,9 @@ Covered by `tests/test_acceptance.py`, `tests/test_live_review_e2e.py`,
 |---|---|
 | Dry-run end-to-end (qwen + deepseek) | mock / synthetic HTTP+Git |
 | Live CLI dry-run zero OneDev comment writes | synthetic HTTP+Git via CLI |
-| Live CLI `--publish` exactly one attributed comment | synthetic HTTP+Git via CLI |
+| Live CLI `--publish` exactly one attributed comment (`requestId`/`userId`/`content`) | synthetic HTTP+Git via CLI |
+| Dry-run never calls `/users/me` or comment POST | synthetic HTTP+Git via CLI |
+| Missing/malformed `/users/me` refuses publish with zero writes | synthetic HTTP+Git via CLI |
 | Verified merge-base diff / identity mismatch fail-closed | synthetic HTTP+Git |
 | Stale source/target block publish | mock + synthetic HTTP+Git |
 | Invalid / timeout / truncated LLM output | mock + synthetic HTTP |

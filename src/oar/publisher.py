@@ -195,15 +195,18 @@ class MockTransport:
 
 
 class OneDevCommentTransport:
-    """Adapt the provisional OneDev client comment shape (unverified).
+    """Adapt the OneDev client comment create shape (16.5.8 write path).
 
     ``client`` is duck-typed: anything with
-    ``create_pull_request_comment(request_id, content) -> int`` (the
-    OAR-02 client's provisional ``POST /pull-request-comments`` shape).
+    ``get_authenticated_user_id() -> int`` and
+    ``create_pull_request_comment(request_id, content, user_id=...) -> int``.
     OneDev's internal request id differs from the PR number, so the
     caller must inject ``resolve_request_id(project, pr_number)``.
-    No live behaviour is claimed; verify against 16.5.8 via the probe
-    before trusting this in production.
+
+    On each write this transport resolves the authenticated ``userId``
+    via ``GET /users/me`` (fail closed), then issues exactly one POST
+    with ``requestId`` / ``userId`` / ``content``. No manual userId
+    config, persistent cache, dry-run identity lookup, or blind retry.
     """
 
     def __init__(
@@ -217,7 +220,7 @@ class OneDevCommentTransport:
     def post_comment(
         self, *, project: str, pr_number: int, body: str
     ) -> object:
-        # Resolution failure happens before any write: definite.
+        # Resolution failures happen before any write: definite.
         try:
             request_id = self._resolve(project, pr_number)
         except Exception as exc:
@@ -233,12 +236,30 @@ class OneDevCommentTransport:
             raise TransportError(
                 "resolved OneDev request id is malformed", ambiguous=False
             )
+        try:
+            user_id = self._client.get_authenticated_user_id()
+        except Exception as exc:
+            raise TransportError(
+                "could not resolve authenticated OneDev user id "
+                f"({type(exc).__name__})",
+                ambiguous=False,
+            ) from exc
+        if (
+            isinstance(user_id, bool)
+            or not isinstance(user_id, int)
+            or user_id <= 0
+        ):
+            raise TransportError(
+                "authenticated OneDev user id is malformed", ambiguous=False
+            )
         # Client errors propagate; CommentPublisher classifies them by
         # http_status / timeout type (OneDevError carries http_status,
         # OneDevTimeoutError is a timeout).
         # Return the original value: CommentPublisher validates its
         # type/value (bool/0/object are malformed, never stringified).
-        return self._client.create_pull_request_comment(request_id, body)
+        return self._client.create_pull_request_comment(
+            request_id, body, user_id=user_id
+        )
 
 
 def escape_markdown(

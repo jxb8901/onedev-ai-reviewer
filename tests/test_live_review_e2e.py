@@ -331,6 +331,11 @@ def _onedev_router(
             )
 
     router.add("GET", "/pulls/{0}/updates".format(request_id), updates_handler)
+    router.add(
+        "GET",
+        "/users/me",
+        json_response({"id": 9, "name": "oar-bot"}),
+    )
     if comment_handler is None:
         comment_handler = json_response(901)
     router.add("POST", "/pull-request-comments", comment_handler)
@@ -425,11 +430,19 @@ class LiveReviewCliE2ETests(unittest.TestCase):
             with self.subTest(alias=alias):
                 router = _onedev_router(self.fixture)
                 comment_calls = []
+                me_calls = []
 
                 def comment_handler(request, timeout=None):
                     comment_calls.append(request)
                     return FakeResponse(json.dumps(901).encode("utf-8"))
 
+                def me_handler(request, timeout=None):
+                    me_calls.append(request)
+                    return FakeResponse(
+                        json.dumps({"id": 9}).encode("utf-8")
+                    )
+
+                router.add("GET", "/users/me", me_handler)
                 router.add("POST", "/pull-request-comments", comment_handler)
                 adapters, llm_calls, _ = self._adapters(
                     router, lambda request: _llm_payload()
@@ -442,6 +455,7 @@ class LiveReviewCliE2ETests(unittest.TestCase):
                 self.assertIn("dry_run: true", err)
                 self.assertIn("diff_evidence: oar-04-git-diff", err)
                 self.assertEqual(comment_calls, [])
+                self.assertEqual(me_calls, [])
                 self.assertEqual(len(llm_calls), 1)
                 self.assertEqual(
                     out.split("source_sha: ")[1].split("\n")[0],
@@ -451,6 +465,11 @@ class LiveReviewCliE2ETests(unittest.TestCase):
     def test_publish_exactly_one_attributed_comment(self):
         router = _onedev_router(self.fixture)
         comment_bodies = []
+        me_calls = []
+
+        def me_handler(request, timeout=None):
+            me_calls.append(request)
+            return FakeResponse(json.dumps({"id": 9}).encode("utf-8"))
 
         def comment_handler(request, timeout=None):
             raw = request.data
@@ -461,6 +480,7 @@ class LiveReviewCliE2ETests(unittest.TestCase):
             comment_bodies.append(body)
             return FakeResponse(json.dumps(555).encode("utf-8"))
 
+        router.add("GET", "/users/me", me_handler)
         router.add("POST", "/pull-request-comments", comment_handler)
         adapters, _, _ = self._adapters(router, lambda request: _llm_payload())
         code, out, err = self._run_cli(
@@ -469,7 +489,10 @@ class LiveReviewCliE2ETests(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertIn("published: true", out)
         self.assertIn("dry_run: false", err)
+        self.assertEqual(len(me_calls), 1)
         self.assertEqual(len(comment_bodies), 1)
+        self.assertEqual(comment_bodies[0]["requestId"], 77)
+        self.assertEqual(comment_bodies[0]["userId"], 9)
         content = comment_bodies[0]["content"]
         # Markdown escaping may backslash punctuation in attribution cells.
         self.assertIn("synthetic", content)
@@ -481,9 +504,7 @@ class LiveReviewCliE2ETests(unittest.TestCase):
         self.assertIn("oar-review:v1", content)
         self.assertIn("not a formal approval", content.lower())
 
-    def test_stale_source_via_remote_advance_refuse_publish(self):
-        # OneDev update rows stay fixed; local tracking refs stay stale;
-        # only upstream feature advances — ls-remote publish recheck → STALE.
+    def test_missing_users_me_refuses_publish(self):
         router = _onedev_router(self.fixture)
         comment_calls = []
 
@@ -491,6 +512,41 @@ class LiveReviewCliE2ETests(unittest.TestCase):
             comment_calls.append(request)
             return FakeResponse(json.dumps(1).encode("utf-8"))
 
+        def me_handler(request, timeout=None):
+            raise urllib.error.HTTPError(
+                url=request.full_url,
+                code=404,
+                msg="missing",
+                hdrs=None,
+                fp=io.BytesIO(b"missing"),
+            )
+
+        router.add("GET", "/users/me", me_handler)
+        router.add("POST", "/pull-request-comments", comment_handler)
+        adapters, _, _ = self._adapters(router, lambda request: _llm_payload())
+        code, out, err = self._run_cli(
+            self._base_args() + ["--publish"], adapters
+        )
+        self.assertEqual(code, 2, err)
+        self.assertIn("published: false", out)
+        self.assertEqual(comment_calls, [])
+
+    def test_stale_source_via_remote_advance_refuse_publish(self):
+        # OneDev update rows stay fixed; local tracking refs stay stale;
+        # only upstream feature advances — ls-remote publish recheck → STALE.
+        router = _onedev_router(self.fixture)
+        comment_calls = []
+        me_calls = []
+
+        def me_handler(request, timeout=None):
+            me_calls.append(request)
+            return FakeResponse(json.dumps({"id": 9}).encode("utf-8"))
+
+        def comment_handler(request, timeout=None):
+            comment_calls.append(request)
+            return FakeResponse(json.dumps(1).encode("utf-8"))
+
+        router.add("GET", "/users/me", me_handler)
         router.add("POST", "/pull-request-comments", comment_handler)
         advance = {"done": False}
 
@@ -510,6 +566,7 @@ class LiveReviewCliE2ETests(unittest.TestCase):
         self.assertIn("status: STALE", out)
         self.assertIn("published: false", out)
         self.assertEqual(comment_calls, [])
+        self.assertEqual(me_calls, [])
 
     def test_stale_target_via_remote_advance_refuse_publish(self):
         # Historical update targetHeadCommitHash stays fixed; local refs
@@ -863,11 +920,16 @@ class MockPublishRefusalTests(unittest.TestCase):
                 "C",
                 (),
                 {
+                    "get_authenticated_user_id": staticmethod(
+                        lambda: (_ for _ in ()).throw(
+                            AssertionError("must not resolve user")
+                        )
+                    ),
                     "create_pull_request_comment": staticmethod(
                         lambda *a, **k: (_ for _ in ()).throw(
                             AssertionError("must not write")
                         )
-                    )
+                    ),
                 },
             )(),
             resolve_request_id=lambda project, number: 1,

@@ -270,10 +270,22 @@ class OneDevClientSuccessTest(unittest.TestCase):
             json_response([100]),
         )
         self.router.add(
-            "POST",
-            "/pull-request-comments",
-            json_response(55),
+            "GET",
+            "/users/me",
+            json_response({"id": 9, "name": "oar-bot"}),
         )
+        created_bodies = []
+
+        def create_comment(request, timeout=None):
+            raw = request.data
+            if isinstance(raw, bytes):
+                body = json.loads(raw.decode("utf-8"))
+            else:
+                body = json.loads(raw)
+            created_bodies.append(body)
+            return FakeResponse(json.dumps(55).encode("utf-8"))
+
+        self.router.add("POST", "/pull-request-comments", create_comment)
         self.router.add(
             "POST",
             "/pull-request-comments/55",
@@ -297,9 +309,40 @@ class OneDevClientSuccessTest(unittest.TestCase):
         comments = self.client.get_pull_request_comments(7)
         self.assertEqual(len(comments), 1)
         self.assertEqual(self.client.get_fixed_issue_ids(7), [100])
-        comment_id = self.client.create_pull_request_comment(7, "OAR probe")
+        user_id = self.client.get_authenticated_user_id()
+        self.assertEqual(user_id, 9)
+        comment_id = self.client.create_pull_request_comment(
+            7, "OAR probe", user_id=user_id
+        )
         self.assertEqual(comment_id, 55)
+        self.assertEqual(
+            created_bodies,
+            [{"requestId": 7, "userId": 9, "content": "OAR probe"}],
+        )
         self.client.update_pull_request_comment(55, "OAR probe [updated]")
+
+    def test_users_me_requires_positive_id(self) -> None:
+        for payload in (
+            {"id": 0},
+            {"id": -1},
+            {"id": True},
+            {"name": "bot"},
+            "9",
+            [],
+        ):
+            router = Router()
+            client = OneDevClient(_config(), opener=router.open)
+            router.add("GET", "/users/me", json_response(payload))
+            with self.assertRaises(OneDevError):
+                client.get_authenticated_user_id()
+
+    def test_create_comment_requires_positive_user_id(self) -> None:
+        self.router.add("POST", "/pull-request-comments", json_response(1))
+        for bad in (0, -1, True, None):
+            with self.assertRaises(OneDevError):
+                self.client.create_pull_request_comment(
+                    7, "x", user_id=bad  # type: ignore[arg-type]
+                )
 
     def test_resolve_rejects_number_mismatch(self) -> None:
         self.router.add(

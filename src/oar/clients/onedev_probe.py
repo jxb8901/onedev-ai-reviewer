@@ -441,8 +441,20 @@ def run_probe(
     # Optional publish: verify ownership/content before and after update.
     if targets.write_comment:
         try:
+            user_id = od.get_authenticated_user_id()
+            steps.append(
+                _step(
+                    "users_me",
+                    True,
+                    http_status=200,
+                    user_id_type="int",
+                    path="/users/me",
+                )
+            )
             comment_id = od.create_pull_request_comment(
-                request_id, targets.comment_marker
+                request_id,
+                targets.comment_marker,
+                user_id=user_id,
             )
             steps.append(
                 _step(

@@ -95,15 +95,15 @@ classification by HTTP status / timeout type.
   body) -> receipt id`.
 - `MockTransport`: offline, records calls, optional injected error.
   All tests use this; there is no live evidence in this change.
-- `OneDevCommentTransport`: adapts the OAR-02 client's provisional
-  `create_pull_request_comment(request_id, content)` shape
-  (`POST /pull-request-comments`, body `requestId`/`content`, per
-  [onedev-api.md](onedev-api.md)). That shape is **unverified**
-  against an internal OneDev 16.5.8 instance. OneDev's internal
-  request id differs from the PR number, so the caller injects
-  `resolve_request_id(project, pr_number)`. Verify the endpoint,
-  permissions, comment size limit, and Markdown rendering with
-  `onedev-probe` on the internal host before any live use.
+- `OneDevCommentTransport`: adapts the OAR-02 client write path.
+  On each publish write it resolves the authenticated account via
+  `GET /users/me`, then calls
+  `create_pull_request_comment(request_id, content, user_id=...)`
+  (`POST /pull-request-comments` with `requestId`/`userId`/`content`,
+  per [onedev-api.md](onedev-api.md)). Dry-run never calls `/users/me`
+  or POST. No manual `userId` config, persistent cache, or blind
+  retry. OneDev's internal request id differs from the PR number, so
+  the caller injects `resolve_request_id(project, pr_number)`.
 
 ## Limitations
 

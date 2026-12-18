@@ -33,6 +33,8 @@ error or live-LLM unverified.
 | Publish fails after PR retarget | Metadata re-read before write | Re-run review against the new target/source identity |
 | Live review missing credentials | `OAR_ONEDEV_*` or model `api_key_env` unset | Set trusted env vars; never put secrets in JSON |
 | Ambiguous publish failure | Timeout/5xx after comment may exist | Search PR for idempotency marker; do not blind-retry |
+| Publish fails resolving `/users/me` | Token lacks identity or endpoint unavailable | Fix OneDev credentials/permissions; dry-run does not call `/users/me` |
+| Comment create HTTP 500 without `userId` | 16.5.8 requires authenticated `userId` | Use a build that resolves `/users/me` on `--publish` only |
 | Secret appears in logs | Bug | Stop; file issue; never commit the log |
 
 ## Installation

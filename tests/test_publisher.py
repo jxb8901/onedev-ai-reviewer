@@ -340,14 +340,19 @@ class PublishTests(unittest.TestCase):
 
 
 class OneDevAdapterTests(unittest.TestCase):
-    def test_adapter_uses_provisional_client_shape(self) -> None:
-        seen: List[Tuple[int, str]]= []
+    def test_adapter_uses_authenticated_user_id(self) -> None:
+        seen: List[Tuple[int, str, int]] = []
+        me_calls = []
 
         class FakeClient:
+            def get_authenticated_user_id(self) -> int:
+                me_calls.append(1)
+                return 9
+
             def create_pull_request_comment(
-                self, request_id: int, content: str
+                self, request_id: int, content: str, *, user_id: int
             ) -> int:
-                seen.append((request_id, content))
+                seen.append((request_id, content, user_id))
                 return 42
 
         transport = OneDevCommentTransport(
@@ -359,13 +364,78 @@ class OneDevAdapterTests(unittest.TestCase):
             make_report(mode="live", actual_model="synthetic-live-model")
         )
         self.assertEqual(receipt.receipt_id, "42")
+        self.assertEqual(len(me_calls), 1)
         self.assertEqual(seen[0][0], 107)  # internal id, not PR number
+        self.assertEqual(seen[0][2], 9)
         self.assertIn("oar-review:v1", seen[0][1])
+
+    def test_dry_run_skips_identity_lookup_and_write(self) -> None:
+        class FakeClient:
+            def get_authenticated_user_id(self) -> int:
+                raise AssertionError("dry-run must not call /users/me")
+
+            def create_pull_request_comment(
+                self, request_id: int, content: str, *, user_id: int
+            ) -> int:
+                raise AssertionError("dry-run must not write")
+
+        publisher = CommentPublisher(
+            OneDevCommentTransport(FakeClient(), lambda p, n: 1),
+            dry_run=True,
+        )
+        receipt = publisher.publish(
+            make_report(mode="live", actual_model="synthetic-live-model")
+        )
+        self.assertFalse(receipt.published)
+
+    def test_missing_user_identity_is_definite_no_write(self) -> None:
+        class FakeClient:
+            def get_authenticated_user_id(self) -> int:
+                raise LookupError("no /users/me")
+
+            def create_pull_request_comment(
+                self, request_id: int, content: str, *, user_id: int
+            ) -> int:
+                raise AssertionError("write attempted")
+
+        publisher = CommentPublisher(
+            OneDevCommentTransport(FakeClient(), lambda p, n: 1),
+            dry_run=False,
+        )
+        with self.assertRaises(DefinitePublishError):
+            publisher.publish(
+                make_report(mode="live", actual_model="synthetic-live-model")
+            )
+
+    def test_malformed_user_identity_is_definite_no_write(self) -> None:
+        for bad in (0, -1, True, "9", 1.5, None):
+            class FakeClient:
+                def get_authenticated_user_id(self):
+                    return bad
+
+                def create_pull_request_comment(
+                    self, request_id: int, content: str, *, user_id: int
+                ) -> int:
+                    raise AssertionError("write attempted")
+
+            publisher = CommentPublisher(
+                OneDevCommentTransport(FakeClient(), lambda p, n: 1),
+                dry_run=False,
+            )
+            with self.assertRaises(DefinitePublishError, msg=repr(bad)):
+                publisher.publish(
+                    make_report(
+                        mode="live", actual_model="synthetic-live-model"
+                    )
+                )
 
     def test_resolver_failure_is_definite_no_write(self) -> None:
         class FakeClient:
+            def get_authenticated_user_id(self) -> int:
+                raise AssertionError("must not resolve user before request id")
+
             def create_pull_request_comment(
-                self, request_id: int, content: str
+                self, request_id: int, content: str, *, user_id: int
             ) -> int:  # pragma: no cover - must not be called
                 raise AssertionError("write attempted")
 
@@ -389,8 +459,11 @@ class OneDevAdapterTests(unittest.TestCase):
         FakeTimeout.__name__ = "OneDevTimeoutError"
 
         class FakeClient:
+            def get_authenticated_user_id(self) -> int:
+                return 9
+
             def create_pull_request_comment(
-                self, request_id: int, content: str
+                self, request_id: int, content: str, *, user_id: int
             ) -> int:
                 raise FakeTimeout("timed out")
 
@@ -593,7 +666,12 @@ class ReviewFixTests(unittest.TestCase):
     def test_onedev_adapter_does_not_stringify_receipt(self) -> None:
         for bad in (True, 0, object()):
             class FakeClient:
-                def create_pull_request_comment(self, rid: int, content: str):
+                def get_authenticated_user_id(self) -> int:
+                    return 9
+
+                def create_pull_request_comment(
+                    self, rid: int, content: str, *, user_id: int
+                ):
                     return bad
 
             publisher = CommentPublisher(
