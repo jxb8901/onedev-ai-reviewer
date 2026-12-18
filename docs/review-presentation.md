@@ -6,11 +6,11 @@ Status: approved, planned; #36 V0.1.0 and #37 V0.2.0. Not a claim of implemented
 
 Optional configuration:
 ```json
-{"review":{"language":"zh-TW"}}
+{"review":{"language":"zh-TW-en"}}
 ```
-Supported locales: `en` (default), `zh-CN`, `zh-TW`. CLI `--language` overrides config. Invalid locale fails before network calls. Generate localized summary and findings in the existing single LLM request using trusted locale instructions; include these in exact prompt measurement. Localize built-in Markdown headings, verdict/severity display labels and advisory notice. Keep canonical JSON keys/enums, machine-readable CLI status, paths, SHAs, code identifiers and publication marker unchanged. No translation request, retry or new dependency. Preserve English defaults.
+Supported locales: `zh-TW-en` (default, Traditional Chinese + English), `zh-CN-en` (Simplified Chinese + English), `en`, `zh-CN`, `zh-TW`. Omitted config defaults to bilingual. CLI `--language` overrides config. Invalid locale fails before network calls. Generate localized summary and findings in the existing single LLM request using trusted locale instructions; include these in exact prompt measurement. Localize built-in Markdown headings, verdict/severity display labels and advisory notice. Keep canonical JSON keys/enums, machine-readable CLI status, paths, SHAs, code identifiers and publication marker unchanged. No translation request, retry or new dependency. Preserve explicit English-only behavior. Bilingual output pairs Chinese then English inside each existing summary/finding string field, with one finding/location/severity and one LLM request. Use bilingual labels and notices; do not duplicate findings or change schema. Keep bounds and account for increased completion usage.
 
-Synthetic example: `oar review --project group/example --pr-number 7 --language zh-TW --publish`.
+Synthetic example: `oar review --project group/example --pr-number 7 --language zh-TW-en --publish`.
 
 ## V0.2.0 (#37)
 
@@ -18,4 +18,4 @@ Optional `review.instructions_file` and `publication.template_file` default to n
 
 ## Acceptance
 
-Python 3.6.8 standard library only. Test default compatibility, all locales, CLI override, invalid inputs, UTF-8, prompt measurement, unchanged schema/verdict, injection escaping, redaction, bounds, no extra LLM calls and no weakened stale/coverage checks. #13 includes one real Chinese advisory publication with human verification. #37 is not a V0.1.0 gate. Use synthetic examples only.
+Python 3.6.8 standard library only. Test default compatibility, all locales, CLI override, invalid inputs, UTF-8, prompt measurement, unchanged schema/verdict, injection escaping, redaction, bounds, no extra LLM calls and no weakened stale/coverage checks. #13 includes one real default bilingual advisory publication with human verification. #37 is not a V0.1.0 gate. Use synthetic examples only.
