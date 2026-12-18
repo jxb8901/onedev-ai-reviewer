@@ -209,7 +209,16 @@ def _llm_check_detail(report, secrets_list=None):
     """
     from oar.diagnostics import public_identifier, redact_known, safe_message
 
-    secrets = tuple(s for s in (secrets_list or ()) if isinstance(s, str) and s)
+    # Prefer explicit caller secrets; fall back to DoctorReport._secrets so
+    # probe-time credentials still redact before display escape/truncation.
+    combined = []
+    seen = set()
+    for source in (secrets_list or (), getattr(report, "_secrets", ()) or ()):
+        for item in source:
+            if isinstance(item, str) and item and item not in seen:
+                seen.add(item)
+                combined.append(item)
+    secrets = tuple(combined)
     bits = [
         "mode={0}".format(report.mode),
         safe_message(report.detail, secrets_list=secrets, limit=240),

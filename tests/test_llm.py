@@ -559,6 +559,51 @@ class DoctorTest(unittest.TestCase):
         self.assertIn("traceback:", report.trusted_diagnostic)
         self.assertEqual(report.request_max_tokens, DOCTOR_PROBE_MAX_TOKENS_CAP)
 
+    def test_doctor_probe_redacts_long_punctuated_credential_before_truncate(self):
+        # Jeff P1: diagnostic()/render must redact before display escape
+        # and 64-char truncation, or a punctuated >64 API key fragment
+        # can survive in doctor detail / request_id / actual_model.
+        long_secret = "sk/" + ("a" * 80) + ".tail"
+        err = LLMTransportError(
+            "gateway transport failed",
+            run_id="r",
+            model="qwen",
+            actual_model="mdl-" + long_secret,
+            request_id="req-" + long_secret + "-end",
+        )
+        err.__cause__ = OSError("Authorization: Bearer " + long_secret)
+
+        class BoomClient(object):
+            mode = "live"
+
+            def __init__(self):
+                self._config = OpenAIClientConfig(
+                    endpoint="https://gateway.example.invalid/v1",
+                    api_key=long_secret,
+                    model_id="synthetic-model",
+                    max_output_tokens=4096,
+                    verify_tls=True,
+                )
+
+            def complete(self, request):
+                raise err
+
+        report = doctor_probe(BoomClient())
+        self.assertFalse(report.ok)
+        self.assertIn("probe failed", report.detail)
+        self.assertNotIn(long_secret, report.detail)
+        self.assertNotIn("aaaaaaaa", report.detail)
+        rendered = report.render()
+        self.assertNotIn(long_secret, rendered)
+        self.assertNotIn("aaaaaaaa", rendered)
+        from oar.doctor import _llm_check_detail
+
+        # report._secrets alone must be enough (no separate secrets_list).
+        check = _llm_check_detail(report)
+        self.assertNotIn(long_secret, check)
+        self.assertNotIn("aaaaaaaa", check)
+        self.assertIn("probe failed", check)
+
     def test_format_llm_diagnostic_never_emits_authorization(self):
         exc = LLMTransportError("gateway transport failed", run_id="r", model="qwen")
         exc.__cause__ = urllib.error.URLError("Authorization: Bearer " + SECRET)

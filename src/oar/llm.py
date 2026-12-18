@@ -904,13 +904,20 @@ class DoctorReport:
     latency_ms: Optional[int] = None
     reasoning_present: bool = False
     trusted_diagnostic: str = ""
+    # Known secrets for render/detail paths (never printed; redact-only).
+    _secrets: Tuple[str, ...] = field(default=(), repr=False, compare=False)
 
     def render(self) -> str:
+        from oar.diagnostics import public_identifier, safe_message
+
+        secrets = self._secrets
         lines = [
             "llm doctor: mode={0} ok={1}".format(
                 self.mode, str(self.ok).lower()
             ),
-            "detail: {0}".format(self.detail),
+            "detail: {0}".format(
+                safe_message(self.detail, secrets_list=secrets, limit=240)
+            ),
         ]
         if self.request_max_tokens is not None:
             lines.append(
@@ -918,17 +925,27 @@ class DoctorReport:
             )
         if self.actual_model:
             lines.append(
-                "actual_model: {0}".format(_display_identifier(self.actual_model))
+                "actual_model: {0}".format(
+                    public_identifier(
+                        self.actual_model, secrets_list=secrets
+                    )
+                )
             )
         if self.finish_reason:
             lines.append(
                 "finish_reason: {0}".format(
-                    _display_identifier(self.finish_reason)
+                    public_identifier(
+                        self.finish_reason, secrets_list=secrets
+                    )
                 )
             )
         if self.request_id:
             lines.append(
-                "request_id: {0}".format(_display_identifier(self.request_id))
+                "request_id: {0}".format(
+                    public_identifier(
+                        self.request_id, secrets_list=secrets
+                    )
+                )
             )
         if self.http_status is not None:
             lines.append("http_status: {0}".format(self.http_status))
@@ -1116,9 +1133,19 @@ def doctor_probe(
     16-token probe). One request only; length failures stay failed
     (no retry/fallback). Review budgets are not modified.
     """
+    from oar.diagnostics import expand_credential_secrets
+
     effective_max = resolve_doctor_probe_max_tokens(
         max_output_tokens, client=client
     )
+    # Client credential context before any diagnostic formatting/truncation.
+    api_key = ""
+    cfg = getattr(client, "_config", None)
+    if cfg is not None:
+        key = getattr(cfg, "api_key", None)
+        if isinstance(key, str) and key:
+            api_key = key
+    secrets = expand_credential_secrets(api_key=api_key)
     request = ChatRequest(
         model=model,
         messages=(Message("user", "Reply with the single word: ok"),),
@@ -1132,28 +1159,33 @@ def doctor_probe(
             mode="unverified",
             ok=False,
             detail="gateway protocol is not verified [{0}]".format(
-                exc.diagnostic()
+                exc.diagnostic(secrets_list=secrets)
             ),
             request_max_tokens=effective_max,
             trusted_diagnostic=format_llm_diagnostic(
-                exc, client=client, debug=debug
+                exc, client=client, secrets_list=secrets, debug=debug
             ),
+            _secrets=secrets,
         )
     except LLMError as exc:
         # Public summary only; exact IDs stay on the error object and the
         # chained cause remains available to trusted local diagnostics.
+        # Redact known secrets before display escape/truncation in detail.
         return DoctorReport(
             mode=getattr(client, "mode", "simulated"),
             ok=False,
-            detail="probe failed [{0}]".format(exc.diagnostic()),
+            detail="probe failed [{0}]".format(
+                exc.diagnostic(secrets_list=secrets)
+            ),
             request_id=exc.request_id,
             actual_model=exc.actual_model,
             finish_reason=exc.finish_reason,
             http_status=exc.http_status,
             request_max_tokens=effective_max,
             trusted_diagnostic=format_llm_diagnostic(
-                exc, client=client, debug=debug
+                exc, client=client, secrets_list=secrets, debug=debug
             ),
+            _secrets=secrets,
         )
     return DoctorReport(
         mode=response.mode,
@@ -1169,6 +1201,7 @@ def doctor_probe(
         reasoning_present=bool(
             isinstance(response.reasoning, str) and response.reasoning.strip()
         ),
+        _secrets=secrets,
     )
 
 
