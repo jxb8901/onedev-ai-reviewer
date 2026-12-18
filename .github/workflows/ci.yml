@@ -137,3 +137,89 @@ jobs:
             dist/oar-0.1.0-ci-linux-${{ github.sha }}.tar.gz.sha256
           retention-days: 3
           if-no-files-found: error
+
+  operator-acceptance:
+    name: Versioned operator package
+    needs: [test-python36, test]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Detect and validate a new acceptance version
+        id: version
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          set -euo pipefail
+          version="$(cat VERSION)"
+          previous="$(git show "${BASE_SHA}:VERSION")"
+          if [ "$version" = "$previous" ]; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          printf '%s\n' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(\.dev[0-9]+|[-.]?rc[0-9]+)?$'
+          # A delivered version must not be reused even after a revert.
+          for commit in $(git log --first-parent --format=%H "$BASE_SHA" -- VERSION); do
+            if [ "$(git show "${commit}:VERSION" 2>/dev/null || true)" = "$version" ]; then
+              echo "Refusing previously allocated version: $version" >&2
+              exit 1
+            fi
+          done
+          test -s "docs/acceptance/$version.md"
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-python@v5
+        if: steps.version.outputs.changed == 'true'
+        with:
+          python-version: '3.10'
+      - name: Build strict package, verify identity and offline installation
+        if: steps.version.outputs.changed == 'true'
+        env:
+          VERSION_ID: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          dist="$RUNNER_TEMP/oar-acceptance-dist"
+          extracted="$RUNNER_TEMP/oar-acceptance-extract"
+          installed="$RUNNER_TEMP/oar-acceptance-install"
+          stem="oar-$VERSION_ID-linux"
+          SOURCE_COMMIT="$GITHUB_SHA" python3 packaging/build_offline_tarball.py --acceptance --dist-dir "$dist"
+          ( cd "$dist" && sha256sum -c "$stem.tar.gz.sha256" )
+          ! tar -tzf "$dist/$stem.tar.gz" | grep -E '/(\.git|\.github|tests)/'
+          mkdir -p "$extracted"
+          tar -xzf "$dist/$stem.tar.gz" -C "$extracted"
+          pkg="$extracted/$stem"
+          test "$(cat "$pkg/VERSION")" = "$VERSION_ID"
+          grep -Fx "package_version=$VERSION_ID" "$pkg/PACKAGE_META.txt"
+          grep -Fx "runtime_version=$VERSION_ID" "$pkg/PACKAGE_META.txt"
+          grep -Fx "source_commit=$GITHUB_SHA" "$pkg/PACKAGE_META.txt"
+          grep -Fx 'dirty_override=0' "$pkg/PACKAGE_META.txt"
+          grep -Fx 'purpose=operator_acceptance' "$pkg/PACKAGE_META.txt"
+          grep -Fx "acceptance_document=docs/acceptance/$VERSION_ID.md" "$pkg/PACKAGE_META.txt"
+          test ! -e "$pkg/VERSION_NOTE.txt"
+          cmp "docs/acceptance/$VERSION_ID.md" "$pkg/docs/acceptance/$VERSION_ID.md"
+          bash "$pkg/install.sh" --prefix "$installed/runtime" --config-dir "$installed/config" --data-dir "$installed/data" --log-dir "$installed/log" --bin-dir "$installed/bin"
+          test "$("$installed/bin/oar" --version)" = "oar $VERSION_ID"
+          "$installed/bin/oar" doctor --check prereq --check config --check llm --llm mock --config "$installed/config/config.json"
+          cmp "docs/acceptance/$VERSION_ID.md" "$installed/runtime/docs/acceptance/$VERSION_ID.md"
+          # The artifact contains only the archive, checksum, matching guide.
+          mkdir -p "$RUNNER_TEMP/oar-acceptance-delivery"
+          cp "$dist/$stem.tar.gz" "$dist/$stem.tar.gz.sha256" "$RUNNER_TEMP/oar-acceptance-delivery/"
+          cp "$pkg/docs/acceptance/$VERSION_ID.md" "$RUNNER_TEMP/oar-acceptance-delivery/ACCEPTANCE-$VERSION_ID.md"
+          {
+            echo "Operator acceptance candidate: $VERSION_ID"
+            echo "Source: $GITHUB_SHA"
+            cat "$dist/$stem.tar.gz.sha256"
+            echo "Synthetic CI only; live acceptance remains #13."
+          } >> "$GITHUB_STEP_SUMMARY"
+      # PR packages are tested but not delivered; only a version-changing
+      # push to main after every regression job succeeds uploads the package.
+      - name: Retain immutable main operator handoff
+        if: steps.version.outputs.changed == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@v4
+        with:
+          name: oar-acceptance-${{ steps.version.outputs.version }}-${{ github.sha }}
+          path: ${{ runner.temp }}/oar-acceptance-delivery/
+          retention-days: 90
+          if-no-files-found: error
+          overwrite: false
