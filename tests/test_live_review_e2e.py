@@ -22,7 +22,9 @@ import oar.cli as cli_mod
 from http_fakes import FakeResponse, Router, json_response
 from oar.cli import main
 from oar.diagnostics import ExecutionStatus
-from oar.live_review import LiveReviewAdapters
+from oar.clients.onedev import OneDevError
+from oar.live_review import LiveReviewAdapters, _format_cause
+from oar.llm import LLMTransportError
 from oar.publisher import (
     CommentPublisher,
     MockTransport,
@@ -594,6 +596,40 @@ class LiveReviewCliE2ETests(unittest.TestCase):
         self.assertIn("published: false", out)
         self.assertEqual(comment_calls, [])
 
+    def test_pr_resolve_failure_emits_trusted_onedev_diagnostics(self):
+        secret = "onedev-synthetic-token"
+
+        class BoomClient(object):
+            def get_project_id(self, project):
+                raise OneDevError(
+                    "project lookup failed {0}".format(secret),
+                    stage="onedev_project_lookup",
+                    http_status=500,
+                    method="GET",
+                    path="/projects",
+                    request_url=(
+                        "https://onedev.example.invalid/~api/projects"
+                    ),
+                    query='path:"group/name" and {0}'.format(secret),
+                    tls_verify=True,
+                    cause=OSError(
+                        "certificate verify failed {0}".format(secret)
+                    ),
+                )
+
+        adapters = LiveReviewAdapters(onedev_client=BoomClient())
+        code, _out, err = self._run_cli(self._base_args(), adapters)
+        self.assertEqual(code, 2, err)
+        self.assertIn("live review failed", err)
+        self.assertIn("onedev_error:", err)
+        self.assertIn("stage=onedev_project_lookup", err)
+        self.assertIn("GET /projects", err)
+        self.assertIn("url:", err)
+        self.assertIn("query:", err)
+        self.assertIn("tls: verify=True", err)
+        self.assertIn("http_status: 500", err)
+        self.assertNotIn(secret, err)
+
     def test_stale_source_via_remote_advance_refuse_publish(self):
         # OneDev update rows stay fixed; local tracking refs stay stale;
         # only upstream feature advances — ls-remote publish recheck → STALE.
@@ -1069,6 +1105,40 @@ class SyntheticCliPublishRefusalTests(unittest.TestCase):
             code = main(args)
         self.assertEqual(code, 2)
         self.assertIn("refusing to publish synthetic", err.getvalue().lower())
+
+
+class LiveReviewCauseFormatTests(unittest.TestCase):
+    def test_format_cause_uses_trusted_onedev_and_llm_diagnostics(self):
+        secret = "cause-format-secret-value"
+        onedev_exc = OneDevError(
+            "transport failed {0}".format(secret),
+            stage="onedev_pr_query",
+            http_status=404,
+            method="GET",
+            path="/pulls",
+            request_url="https://onedev.example.invalid/~api/pulls",
+            query='number:1 and "{0}"'.format(secret),
+            tls_verify=True,
+            cause=ValueError("nested {0}".format(secret)),
+        )
+        text = _format_cause(onedev_exc, secrets_list=[secret])
+        self.assertIn("onedev_error:", text)
+        self.assertIn("GET /pulls", text)
+        self.assertIn("query:", text)
+        self.assertIn("tls: verify=True", text)
+        self.assertNotIn(secret, text)
+
+        llm_exc = LLMTransportError(
+            "gateway transport failed",
+            run_id="run-1",
+            model="qwen",
+        )
+        llm_exc.__cause__ = OSError("Authorization: Bearer {0}".format(secret))
+        llm_text = _format_cause(llm_exc, secrets_list=[secret])
+        self.assertIn("llm_error: LLMTransportError", llm_text)
+        self.assertIn("stage=llm.transport", llm_text)
+        self.assertNotIn(secret, llm_text)
+        self.assertNotIn("Bearer {0}".format(secret), llm_text)
 
 
 if __name__ == "__main__":

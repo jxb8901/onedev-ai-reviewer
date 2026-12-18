@@ -31,6 +31,7 @@ from oar.clients.onedev import (
 )
 from oar.clients.onedev_probe import ENV_BASE_URL, ENV_TOKEN, ENV_USER
 from oar.config import Config, ConfigError, load_config, resolve_model
+from oar.diagnostics import display_identifier
 from oar.llm import MockLLMClient, build_openai_client, doctor_probe
 
 # Approved baseline: RHEL 8.10 / CPython 3.6.8 (OAR-29 / ADR-018).
@@ -200,26 +201,51 @@ def check_config(
 
 def _llm_check_detail(report):
     # type: (Any) -> str
-    """Format doctor probe fields for the llm check line."""
+    """Format doctor probe fields for the llm check line.
+
+    Identifiers are display-escaped like DoctorReport.render / format_llm_diagnostic.
+    Prompt and completion usage are exposed when present; live probes without
+    usage metadata report unavailable rather than omitting the fields.
+    """
     bits = [
         "mode={0}".format(report.mode),
         report.detail,
         "request_max_tokens={0}".format(report.request_max_tokens),
     ]
-    if report.actual_model:
-        bits.append("actual_model={0}".format(report.actual_model))
-    if report.request_id:
-        bits.append("request_id={0}".format(report.request_id))
+    actual_model = display_identifier(report.actual_model)
+    if actual_model:
+        bits.append("actual_model={0}".format(actual_model))
+    request_id = display_identifier(report.request_id)
+    if request_id:
+        bits.append("request_id={0}".format(request_id))
     if report.http_status is not None:
         bits.append("http_status={0}".format(report.http_status))
-    if report.finish_reason:
-        bits.append("finish_reason={0}".format(report.finish_reason))
+    finish_reason = display_identifier(report.finish_reason)
+    if finish_reason:
+        bits.append("finish_reason={0}".format(finish_reason))
     if report.latency_ms is not None:
         bits.append("latency_ms={0}".format(report.latency_ms))
     if report.usage.total_tokens is not None:
         bits.append("usage_total_tokens={0}".format(report.usage.total_tokens))
+        if report.usage.prompt_tokens is not None:
+            bits.append(
+                "usage_prompt_tokens={0}".format(report.usage.prompt_tokens)
+            )
+        if report.usage.completion_tokens is not None:
+            bits.append(
+                "usage_completion_tokens={0}".format(
+                    report.usage.completion_tokens
+                )
+            )
     elif report.mode == "live":
         bits.append("usage_total_tokens=unavailable")
+        bits.append("usage_prompt_tokens=unavailable")
+        bits.append("usage_completion_tokens=unavailable")
+    bits.append(
+        "reasoning_present={0}".format(
+            "true" if report.reasoning_present else "false"
+        )
+    )
     if report.trusted_diagnostic and not report.ok:
         bits.append(report.trusted_diagnostic.replace("\n", " | "))
     return " ".join(bits)

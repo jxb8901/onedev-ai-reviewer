@@ -11,10 +11,12 @@ from unittest import mock
 
 from oar.cli import main
 from oar.doctor import (
+    _llm_check_detail,
     check_onedev,
     check_prerequisites,
     run_doctor_suite,
 )
+from oar.llm import DoctorReport, Usage
 
 
 class DoctorSuiteTests(unittest.TestCase):
@@ -220,6 +222,39 @@ class DoctorCliSuiteTests(unittest.TestCase):
         text = out.getvalue()
         self.assertIn("mode=live", text)
         self.assertNotIn("mode=mock", text)
+
+    def test_cli_doctor_mock_exposes_usage_and_reasoning(self) -> None:
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = main(["doctor", "--llm", "mock", "--check", "llm"])
+        self.assertEqual(code, 0)
+        text = out.getvalue()
+        self.assertIn("reasoning_present=", text)
+        self.assertIn("usage_prompt_tokens=", text)
+        self.assertIn("usage_completion_tokens=", text)
+        self.assertIn("usage_total_tokens=", text)
+
+    def test_llm_check_detail_escapes_identifiers_and_live_usage(self) -> None:
+        report = DoctorReport(
+            mode="live",
+            ok=True,
+            detail="probe ok",
+            actual_model="model\nraw!value",
+            request_id="req\x00id",
+            finish_reason="stop\n",
+            usage=Usage(),
+            reasoning_present=False,
+        )
+        detail = _llm_check_detail(report)
+        self.assertNotIn("\n", detail)
+        self.assertNotIn("\x00", detail)
+        self.assertIn("actual_model=model?raw?value", detail)
+        self.assertIn("request_id=req?id", detail)
+        self.assertIn("finish_reason=stop?", detail)
+        self.assertIn("usage_total_tokens=unavailable", detail)
+        self.assertIn("usage_prompt_tokens=unavailable", detail)
+        self.assertIn("usage_completion_tokens=unavailable", detail)
+        self.assertIn("reasoning_present=false", detail)
 
 
 if __name__ == "__main__":
