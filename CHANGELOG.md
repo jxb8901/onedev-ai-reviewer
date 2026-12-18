@@ -34,9 +34,10 @@ Foundation work toward v0.1.0-rc1 (issues #12 / OAR-11, #29 runtime baseline).
   dry-run default and explicit `--publish`; mock path never publishes
   to OneDev; synthetic HTTP/Git CLI E2E acceptance.
 - Comment publish requires authenticated `userId` from `GET /users/me`
-  (resolved only on explicit `--publish`, fail closed) then a single
-  `POST /pull-request-comments` with `requestId`/`userId`/`content`
-  for OneDev 16.5.8 (#33 operator write-contract finding).
+  (resolved only on explicit `--publish`, before the final freshness
+  check, fail closed) then a single `POST /pull-request-comments`
+  with `requestId`/`userId`/`content` and no intervening identity
+  reads for OneDev 16.5.8 (#33 operator write-contract finding).
 
 ### Notes
 

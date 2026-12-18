@@ -493,6 +493,23 @@ class LiveReviewCliE2ETests(unittest.TestCase):
         self.assertEqual(len(comment_bodies), 1)
         self.assertEqual(comment_bodies[0]["requestId"], 77)
         self.assertEqual(comment_bodies[0]["userId"], 9)
+        # Ordering: /users/me before final PR re-read before POST.
+        paths = []
+        for req in router.calls:
+            full = req.full_url.split("?", 1)[0]
+            marker = "/~api"
+            idx = full.find(marker)
+            if idx >= 0:
+                paths.append(
+                    (req.get_method().upper(), full[idx + len(marker) :])
+                )
+        me_idx = paths.index(("GET", "/users/me"))
+        final_pr_idx = max(
+            i for i, item in enumerate(paths) if item == ("GET", "/pulls/77")
+        )
+        post_idx = paths.index(("POST", "/pull-request-comments"))
+        self.assertLess(me_idx, final_pr_idx)
+        self.assertLess(final_pr_idx, post_idx)
         content = comment_bodies[0]["content"]
         # Markdown escaping may backslash punctuation in attribution cells.
         self.assertIn("synthetic", content)
@@ -503,6 +520,52 @@ class LiveReviewCliE2ETests(unittest.TestCase):
         self.assertIn(self.fixture.source, content)
         self.assertIn("oar-review:v1", content)
         self.assertIn("not a formal approval", content.lower())
+
+    def test_users_me_before_stale_check_advances_source_zero_post(self):
+        # Identity lookup must precede final freshness; advancing the
+        # authoritative tip during /users/me must refuse publish with
+        # zero comment POST (no intervening identity read after stale).
+        router = _onedev_router(self.fixture)
+        comment_calls = []
+        me_calls = []
+
+        def comment_handler(request, timeout=None):
+            comment_calls.append(request)
+            return FakeResponse(json.dumps(1).encode("utf-8"))
+
+        def me_handler(request, timeout=None):
+            me_calls.append(request)
+            self.fixture.advance_upstream_branch(
+                "feature", "after_me.py", "print('after-me')\n"
+            )
+            return FakeResponse(json.dumps({"id": 9}).encode("utf-8"))
+
+        router.add("GET", "/users/me", me_handler)
+        router.add("POST", "/pull-request-comments", comment_handler)
+        adapters, _, _ = self._adapters(router, lambda request: _llm_payload())
+        code, out, err = self._run_cli(
+            self._base_args() + ["--publish", "--fetch"], adapters
+        )
+        self.assertEqual(code, 3, err)
+        self.assertIn("status: STALE", out)
+        self.assertIn("published: false", out)
+        self.assertEqual(len(me_calls), 1)
+        self.assertEqual(comment_calls, [])
+        paths = []
+        for req in router.calls:
+            full = req.full_url.split("?", 1)[0]
+            marker = "/~api"
+            idx = full.find(marker)
+            if idx >= 0:
+                paths.append(
+                    (req.get_method().upper(), full[idx + len(marker) :])
+                )
+        me_idx = paths.index(("GET", "/users/me"))
+        final_pr_idx = max(
+            i for i, item in enumerate(paths) if item == ("GET", "/pulls/77")
+        )
+        self.assertLess(me_idx, final_pr_idx)
+        self.assertNotIn(("POST", "/pull-request-comments"), paths)
 
     def test_missing_users_me_refuses_publish(self):
         router = _onedev_router(self.fixture)
@@ -566,7 +629,8 @@ class LiveReviewCliE2ETests(unittest.TestCase):
         self.assertIn("status: STALE", out)
         self.assertIn("published: false", out)
         self.assertEqual(comment_calls, [])
-        self.assertEqual(me_calls, [])
+        # Identity is resolved before the final freshness check.
+        self.assertEqual(len(me_calls), 1)
 
     def test_stale_target_via_remote_advance_refuse_publish(self):
         # Historical update targetHeadCommitHash stays fixed; local refs
@@ -920,11 +984,6 @@ class MockPublishRefusalTests(unittest.TestCase):
                 "C",
                 (),
                 {
-                    "get_authenticated_user_id": staticmethod(
-                        lambda: (_ for _ in ()).throw(
-                            AssertionError("must not resolve user")
-                        )
-                    ),
                     "create_pull_request_comment": staticmethod(
                         lambda *a, **k: (_ for _ in ()).throw(
                             AssertionError("must not write")
@@ -953,7 +1012,7 @@ class MockPublishRefusalTests(unittest.TestCase):
             coverage="complete",
         )
         with self.assertRaises(PublishRefusedError) as ctx:
-            publisher.publish(report)
+            publisher.publish(report, user_id=9)
         self.assertIn("mock/simulated", str(ctx.exception).lower())
 
     def test_mock_transport_still_allows_offline_publish(self):

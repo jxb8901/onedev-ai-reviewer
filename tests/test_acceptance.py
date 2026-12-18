@@ -74,7 +74,7 @@ class RecordingPublisher:
     def __init__(self) -> None:
         self.calls: List[object]= []
 
-    def publish(self, report: object) -> PublishReceipt:
+    def publish(self, report: object, user_id=None) -> PublishReceipt:
         self.calls.append(report)
         return PublishReceipt(receipt_id="acceptance-mock-1")
 

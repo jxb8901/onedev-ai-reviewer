@@ -392,7 +392,9 @@ class PublishReceipt:
 class Publisher(Protocol):
     """OAR-09 (#10) seam: publish one completed, non-stale report."""
 
-    def publish(self, report: "ReviewReport") -> PublishReceipt:
+    def publish(
+        self, report: "ReviewReport", user_id: Optional[int] = None
+    ) -> PublishReceipt:
         ...
 
 
@@ -400,6 +402,19 @@ class ShaProvider(Protocol):
     """Re-read current source/target SHAs immediately before publish."""
 
     def current_shas(self, review: ReviewInput) -> Tuple[str, str]:
+        ...
+
+
+class PublishIdentityResolver(Protocol):
+    """Resolve authenticated publisher identity before the final stale check.
+
+    OneDev 16.5.8 comment create requires a positive ``userId``. Call
+    this only on an explicit publish path, before the final PR
+    metadata / tip freshness check, so the write path can POST without
+    intervening identity network reads.
+    """
+
+    def resolve_authenticated_user_id(self) -> int:
         ...
 
 
@@ -615,6 +630,7 @@ class ReviewEngine:
         validator=None,  # type: Optional[ResultValidator]
         publisher=None,  # type: Optional[Publisher]
         sha_provider=None,  # type: Optional[ShaProvider]
+        identity_resolver=None,  # type: Optional[PublishIdentityResolver]
         context_limit_tokens=None,  # type: Optional[int]
         max_context_length=None,  # type: Optional[int]
         server_context_limit=None,  # type: Optional[int]
@@ -655,6 +671,7 @@ class ReviewEngine:
         self._validator = validator or BasicStructuralValidator()
         self._publisher = publisher
         self._sha_provider = sha_provider
+        self._identity_resolver = identity_resolver
         self._context_limit_tokens = context_limit_tokens
         self._max_context_length = max_context_length
         self._server_context_limit = server_context_limit
@@ -1153,6 +1170,31 @@ class ReviewEngine:
             )
             return updated
 
+        # Ordering: authenticated identity (if required) -> final
+        # freshness check -> single POST with no intervening reads.
+        user_id = None  # type: Optional[int]
+        if self._identity_resolver is not None:
+            try:
+                user_id = self._identity_resolver.resolve_authenticated_user_id()
+            except Exception as exc:
+                return fail_with(
+                    "publish",
+                    "could not resolve authenticated publisher identity "
+                    "before publication",
+                    ExecutionStatus.FAILED,
+                    exc,
+                )
+            if (
+                isinstance(user_id, bool)
+                or not isinstance(user_id, int)
+                or user_id <= 0
+            ):
+                return fail_with(
+                    "publish",
+                    "authenticated publisher identity is malformed",
+                    ExecutionStatus.FAILED,
+                    None,
+                )
         try:
             shas = self._sha_provider.current_shas(review)
             source, target = shas
@@ -1174,7 +1216,7 @@ class ReviewEngine:
         session.record_stage("stale_check", ExecutionStatus.COMPLETED,
                              message="SHAs unchanged")
         try:
-            receipt = self._publisher.publish(report)
+            receipt = self._publisher.publish(report, user_id=user_id)
             # Receipt validation inside the try.
             if not isinstance(receipt, PublishReceipt):
                 raise TypeError("publisher returned a malformed receipt")

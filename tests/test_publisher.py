@@ -340,15 +340,10 @@ class PublishTests(unittest.TestCase):
 
 
 class OneDevAdapterTests(unittest.TestCase):
-    def test_adapter_uses_authenticated_user_id(self) -> None:
+    def test_adapter_uses_pre_resolved_user_id(self) -> None:
         seen: List[Tuple[int, str, int]] = []
-        me_calls = []
 
         class FakeClient:
-            def get_authenticated_user_id(self) -> int:
-                me_calls.append(1)
-                return 9
-
             def create_pull_request_comment(
                 self, request_id: int, content: str, *, user_id: int
             ) -> int:
@@ -361,19 +356,16 @@ class OneDevAdapterTests(unittest.TestCase):
         publisher = CommentPublisher(transport, dry_run=False)
         # OneDev transport refuses mock/simulated modes (#33).
         receipt = publisher.publish(
-            make_report(mode="live", actual_model="synthetic-live-model")
+            make_report(mode="live", actual_model="synthetic-live-model"),
+            user_id=9,
         )
         self.assertEqual(receipt.receipt_id, "42")
-        self.assertEqual(len(me_calls), 1)
         self.assertEqual(seen[0][0], 107)  # internal id, not PR number
         self.assertEqual(seen[0][2], 9)
         self.assertIn("oar-review:v1", seen[0][1])
 
-    def test_dry_run_skips_identity_lookup_and_write(self) -> None:
+    def test_dry_run_skips_write_even_with_user_id(self) -> None:
         class FakeClient:
-            def get_authenticated_user_id(self) -> int:
-                raise AssertionError("dry-run must not call /users/me")
-
             def create_pull_request_comment(
                 self, request_id: int, content: str, *, user_id: int
             ) -> int:
@@ -384,15 +376,13 @@ class OneDevAdapterTests(unittest.TestCase):
             dry_run=True,
         )
         receipt = publisher.publish(
-            make_report(mode="live", actual_model="synthetic-live-model")
+            make_report(mode="live", actual_model="synthetic-live-model"),
+            user_id=9,
         )
         self.assertFalse(receipt.published)
 
     def test_missing_user_identity_is_definite_no_write(self) -> None:
         class FakeClient:
-            def get_authenticated_user_id(self) -> int:
-                raise LookupError("no /users/me")
-
             def create_pull_request_comment(
                 self, request_id: int, content: str, *, user_id: int
             ) -> int:
@@ -410,9 +400,6 @@ class OneDevAdapterTests(unittest.TestCase):
     def test_malformed_user_identity_is_definite_no_write(self) -> None:
         for bad in (0, -1, True, "9", 1.5, None):
             class FakeClient:
-                def get_authenticated_user_id(self):
-                    return bad
-
                 def create_pull_request_comment(
                     self, request_id: int, content: str, *, user_id: int
                 ) -> int:
@@ -426,14 +413,12 @@ class OneDevAdapterTests(unittest.TestCase):
                 publisher.publish(
                     make_report(
                         mode="live", actual_model="synthetic-live-model"
-                    )
+                    ),
+                    user_id=bad,  # type: ignore[arg-type]
                 )
 
     def test_resolver_failure_is_definite_no_write(self) -> None:
         class FakeClient:
-            def get_authenticated_user_id(self) -> int:
-                raise AssertionError("must not resolve user before request id")
-
             def create_pull_request_comment(
                 self, request_id: int, content: str, *, user_id: int
             ) -> int:  # pragma: no cover - must not be called
@@ -448,7 +433,8 @@ class OneDevAdapterTests(unittest.TestCase):
         )
         with self.assertRaises(DefinitePublishError):
             publisher.publish(
-                make_report(mode="live", actual_model="synthetic-live-model")
+                make_report(mode="live", actual_model="synthetic-live-model"),
+                user_id=9,
             )
 
     def test_client_timeout_is_ambiguous(self) -> None:
@@ -459,9 +445,6 @@ class OneDevAdapterTests(unittest.TestCase):
         FakeTimeout.__name__ = "OneDevTimeoutError"
 
         class FakeClient:
-            def get_authenticated_user_id(self) -> int:
-                return 9
-
             def create_pull_request_comment(
                 self, request_id: int, content: str, *, user_id: int
             ) -> int:
@@ -473,7 +456,8 @@ class OneDevAdapterTests(unittest.TestCase):
         )
         with self.assertRaises(AmbiguousPublishError):
             publisher.publish(
-                make_report(mode="live", actual_model="synthetic-live-model")
+                make_report(mode="live", actual_model="synthetic-live-model"),
+                user_id=9,
             )
 
 
@@ -666,9 +650,6 @@ class ReviewFixTests(unittest.TestCase):
     def test_onedev_adapter_does_not_stringify_receipt(self) -> None:
         for bad in (True, 0, object()):
             class FakeClient:
-                def get_authenticated_user_id(self) -> int:
-                    return 9
-
                 def create_pull_request_comment(
                     self, rid: int, content: str, *, user_id: int
                 ):
@@ -682,7 +663,8 @@ class ReviewFixTests(unittest.TestCase):
                 publisher.publish(
                     make_report(
                         mode="live", actual_model="synthetic-live-model"
-                    )
+                    ),
+                    user_id=9,
                 )
 
     def test_unknown_http_status_ambiguous(self) -> None:

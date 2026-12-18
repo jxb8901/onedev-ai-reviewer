@@ -204,6 +204,18 @@ def _assert_pr_identity(
         )
 
 
+class OneDevPublishIdentity(object):
+    """Resolve authenticated userId via GET /users/me for explicit publish."""
+
+    def __init__(self, client):
+        # type: (Any) -> None
+        self._client = client
+
+    def resolve_authenticated_user_id(self):
+        # type: () -> int
+        return self._client.get_authenticated_user_id()
+
+
 class LsRemoteShaProvider(object):
     """Re-read PR metadata + authoritative tips immediately before publish."""
 
@@ -892,6 +904,9 @@ def run_live_review(
         knowledge=provider,
         publisher=publisher if publish else None,
         sha_provider=sha_provider if publish else None,
+        identity_resolver=(
+            OneDevPublishIdentity(onedev) if publish else None
+        ),
         context_limit_tokens=selected.model.context_limit_tokens,
         max_context_length=selected.model.max_context_length,
         server_context_limit=selected.model.server_context_limit,

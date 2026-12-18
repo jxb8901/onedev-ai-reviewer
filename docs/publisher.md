@@ -96,14 +96,16 @@ classification by HTTP status / timeout type.
 - `MockTransport`: offline, records calls, optional injected error.
   All tests use this; there is no live evidence in this change.
 - `OneDevCommentTransport`: adapts the OAR-02 client write path.
-  On each publish write it resolves the authenticated account via
-  `GET /users/me`, then calls
+  The review engine resolves authenticated `userId` via `GET /users/me`
+  **before** the final PR metadata / `ls-remote` freshness check, then
+  the transport issues a single
   `create_pull_request_comment(request_id, content, user_id=...)`
   (`POST /pull-request-comments` with `requestId`/`userId`/`content`,
-  per [onedev-api.md](onedev-api.md)). Dry-run never calls `/users/me`
-  or POST. No manual `userId` config, persistent cache, or blind
-  retry. OneDev's internal request id differs from the PR number, so
-  the caller injects `resolve_request_id(project, pr_number)`.
+  per [onedev-api.md](onedev-api.md)) with no intervening identity
+  reads. Dry-run never calls `/users/me` or POST. No manual `userId`
+  config, persistent cache, or blind retry. OneDev's internal request
+  id differs from the PR number, so the caller injects
+  `resolve_request_id(project, pr_number)`.
 
 ## Limitations
 
@@ -119,6 +121,6 @@ classification by HTTP status / timeout type.
 - Escaping is conservative (e.g. `-`, `.`, `:` are escaped and render
   literally); OneDev's exact Markdown flavour is unverified, so
   rendering should be eyeballed on the internal instance.
-- The stale-SHA recheck remains the engine's job immediately before
-  `publish()`; the publisher itself refuses non-completed reports but
-  cannot re-read current SHAs.
+- Publish ordering on the live path: authenticated identity → final
+  stale/freshness check → single POST. The publisher itself refuses
+  non-completed reports but does not perform identity or SHA reads.

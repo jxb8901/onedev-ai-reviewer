@@ -166,7 +166,12 @@ class CommentTransport(Protocol):
     """
 
     def post_comment(
-        self, *, project: str, pr_number: int, body: str
+        self,
+        *,
+        project: str,
+        pr_number: int,
+        body: str,
+        user_id: Optional[int] = None,
     ) -> Union[str, int]:
         ...
 
@@ -180,10 +185,20 @@ class MockTransport:
     calls: List[Dict[str, Any]] = field(default_factory=list)
 
     def post_comment(
-        self, *, project: str, pr_number: int, body: str
+        self,
+        *,
+        project: str,
+        pr_number: int,
+        body: str,
+        user_id: Optional[int] = None,
     ) -> object:
         self.calls.append(
-            {"project": project, "pr_number": pr_number, "body": body}
+            {
+                "project": project,
+                "pr_number": pr_number,
+                "body": body,
+                "user_id": user_id,
+            }
         )
         if self.error is not None:
             raise self.error
@@ -198,15 +213,16 @@ class OneDevCommentTransport:
     """Adapt the OneDev client comment create shape (16.5.8 write path).
 
     ``client`` is duck-typed: anything with
-    ``get_authenticated_user_id() -> int`` and
     ``create_pull_request_comment(request_id, content, user_id=...) -> int``.
     OneDev's internal request id differs from the PR number, so the
     caller must inject ``resolve_request_id(project, pr_number)``.
 
-    On each write this transport resolves the authenticated ``userId``
-    via ``GET /users/me`` (fail closed), then issues exactly one POST
-    with ``requestId`` / ``userId`` / ``content``. No manual userId
-    config, persistent cache, dry-run identity lookup, or blind retry.
+    Authenticated ``userId`` must already be resolved by the review
+    engine (via ``GET /users/me``) **before** the final freshness
+    check; this transport only POSTs ``requestId`` / ``userId`` /
+    ``content`` with no further identity network reads. No manual
+    userId config, persistent cache, dry-run identity lookup, or blind
+    retry.
     """
 
     def __init__(
@@ -218,7 +234,12 @@ class OneDevCommentTransport:
         self._resolve = resolve_request_id
 
     def post_comment(
-        self, *, project: str, pr_number: int, body: str
+        self,
+        *,
+        project: str,
+        pr_number: int,
+        body: str,
+        user_id: Optional[int] = None,
     ) -> object:
         # Resolution failures happen before any write: definite.
         try:
@@ -236,21 +257,16 @@ class OneDevCommentTransport:
             raise TransportError(
                 "resolved OneDev request id is malformed", ambiguous=False
             )
-        try:
-            user_id = self._client.get_authenticated_user_id()
-        except Exception as exc:
-            raise TransportError(
-                "could not resolve authenticated OneDev user id "
-                f"({type(exc).__name__})",
-                ambiguous=False,
-            ) from exc
         if (
             isinstance(user_id, bool)
             or not isinstance(user_id, int)
             or user_id <= 0
         ):
             raise TransportError(
-                "authenticated OneDev user id is malformed", ambiguous=False
+                "authenticated OneDev user id is required and must be "
+                "a positive integer (resolve via GET /users/me before "
+                "the final freshness check)",
+                ambiguous=False,
             )
         # Client errors propagate; CommentPublisher classifies them by
         # http_status / timeout type (OneDevError carries http_status,
@@ -784,13 +800,19 @@ class CommentPublisher:
         self.last_preview = body
         return body
 
-    def publish(self, report: ReviewReport) -> PublishReceipt:
+    def publish(
+        self, report: ReviewReport, user_id: Optional[int] = None
+    ) -> PublishReceipt:
         """Publish once, or raise a classified :class:`PublishError`.
 
         Refusals happen before any write. Transport failures are
         classified definite vs ambiguous; there is no silent retry in
         either case. Ambiguous failures carry the idempotency marker
         so the caller can check for an existing comment first.
+
+        For OneDev writes, ``user_id`` must already be resolved before
+        the final freshness check (engine ordering); dry-run ignores it
+        and never performs identity lookup.
         """
         _check_publishable(report)
         marker = idempotency_marker(report)
@@ -819,6 +841,7 @@ class CommentPublisher:
                 project=report.project,
                 pr_number=report.pr_number,
                 body=body,
+                user_id=user_id,
             )
         except PublishError:
             raise
