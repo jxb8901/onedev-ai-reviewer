@@ -2,6 +2,7 @@
 
 
 import hashlib
+import importlib.util
 import os
 import subprocess
 import sys
@@ -12,6 +13,19 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 BUILDER = REPO_ROOT / "packaging" / "build_offline_tarball.py"
+
+
+def _load_offline_builder():
+    spec = importlib.util.spec_from_file_location(
+        "oar_build_offline_tarball", str(BUILDER)
+    )
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+    return module
+
+
+offline_builder = _load_offline_builder()
 
 
 class OfflineTarballTests(unittest.TestCase):
@@ -568,6 +582,178 @@ class OfflineTarballTests(unittest.TestCase):
             self.assertTrue(foreign_file.is_file())
             self.assertTrue(data2.exists())
             self.assertTrue(log2.exists())
+
+
+class AcceptancePackageIdentityTests(unittest.TestCase):
+    """#40 designated acceptance package identity enforcement."""
+
+    def test_designated_acceptance_version_detection(self) -> None:
+        self.assertTrue(
+            offline_builder.is_designated_acceptance_version("0.1.0.dev1")
+        )
+        self.assertTrue(
+            offline_builder.is_designated_acceptance_version("0.1.0-rc1")
+        )
+        self.assertTrue(offline_builder.is_designated_acceptance_version("0.1.0"))
+        self.assertFalse(
+            offline_builder.is_designated_acceptance_version("0.1.0-ci")
+        )
+        self.assertFalse(
+            offline_builder.is_designated_acceptance_version("0.1.0-test")
+        )
+        self.assertFalse(
+            offline_builder.is_designated_acceptance_version("0.1.0.dev1-test")
+        )
+
+    def test_tree_versions_align_with_acceptance_document(self) -> None:
+        file_version = (REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip()
+        runtime = offline_builder._read_runtime_version()
+        self.assertEqual(file_version, runtime)
+        self.assertTrue(
+            offline_builder.is_designated_acceptance_version(file_version),
+            "VERSION must be a designated acceptance package for this handoff",
+        )
+        doc = REPO_ROOT / offline_builder.acceptance_document_relpath(
+            file_version
+        )
+        self.assertTrue(doc.is_file(), "missing {0}".format(doc))
+        head = "\n".join(doc.read_text(encoding="utf-8").splitlines()[:80])
+        self.assertIn(file_version, head)
+
+    def test_acceptance_build_requires_source_commit(self) -> None:
+        version = (REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip()
+        env = dict(os.environ)
+        env.pop("SOURCE_COMMIT", None)
+        env.pop("OAR_PACKAGE_ALLOW_DIRTY", None)
+        with tempfile.TemporaryDirectory() as tmp:
+            completed = subprocess.run(
+                [
+                    sys.executable,
+                    str(BUILDER),
+                    "--version",
+                    version,
+                    "--dist-dir",
+                    str(Path(tmp) / "dist"),
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                universal_newlines=True,
+                cwd=str(REPO_ROOT),
+                env=env,
+                timeout=60,
+                check=False,
+            )
+        self.assertNotEqual(completed.returncode, 0)
+        self.assertIn("SOURCE_COMMIT", completed.stderr)
+
+    def test_acceptance_build_refuses_version_override_mismatch(self) -> None:
+        env = dict(os.environ)
+        env["SOURCE_COMMIT"] = "0" * 40
+        with tempfile.TemporaryDirectory() as tmp:
+            completed = subprocess.run(
+                [
+                    sys.executable,
+                    str(BUILDER),
+                    "--version",
+                    "0.1.0.dev999",
+                    "--dist-dir",
+                    str(Path(tmp) / "dist"),
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                universal_newlines=True,
+                cwd=str(REPO_ROOT),
+                env=env,
+                timeout=60,
+                check=False,
+            )
+        self.assertNotEqual(completed.returncode, 0)
+        combined = completed.stdout + "\n" + completed.stderr
+        self.assertTrue(
+            "must match VERSION" in combined or "does not match HEAD" in combined,
+            combined,
+        )
+
+    def test_acceptance_package_contains_document_and_matching_meta(
+        self,
+    ) -> None:
+        version = (REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip()
+        head = subprocess.run(
+            ["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True,
+            check=True,
+            timeout=30,
+        ).stdout.strip()
+        env = dict(os.environ)
+        env["SOURCE_COMMIT"] = head
+        env.pop("OAR_PACKAGE_ALLOW_DIRTY", None)
+        with tempfile.TemporaryDirectory() as tmp:
+            dist = Path(tmp) / "dist"
+            completed = subprocess.run(
+                [
+                    sys.executable,
+                    str(BUILDER),
+                    "--dist-dir",
+                    str(dist),
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                universal_newlines=True,
+                cwd=str(REPO_ROOT),
+                env=env,
+                timeout=120,
+                check=False,
+            )
+            self.assertEqual(
+                completed.returncode,
+                0,
+                completed.stdout + "\n" + completed.stderr,
+            )
+            archive = dist / "oar-{0}-linux.tar.gz".format(version)
+            self.assertTrue(archive.is_file())
+            digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+            listed = (
+                dist / "oar-{0}-linux.tar.gz.sha256".format(version)
+            ).read_text(encoding="utf-8").split()[0]
+            self.assertEqual(digest, listed)
+            doc_member = "oar-{0}-linux/docs/acceptance/{0}.md".format(version)
+            with tarfile.open(archive, "r:gz") as tar:
+                names = set(tar.getnames())
+                self.assertIn(doc_member, names)
+                self.assertNotIn(
+                    "oar-{0}-linux/VERSION_NOTE.txt".format(version), names
+                )
+            meta = (
+                dist / "oar-{0}-linux".format(version) / "PACKAGE_META.txt"
+            ).read_text(encoding="utf-8")
+            self.assertIn("package_version={0}".format(version), meta)
+            self.assertIn("runtime_version={0}".format(version), meta)
+            self.assertIn("source_commit={0}".format(head), meta)
+            self.assertIn("package_kind=operator_acceptance", meta)
+            self.assertIn(
+                "acceptance_document=docs/acceptance/{0}.md".format(version),
+                meta,
+            )
+            # Installed wrapper version identity via staged tree.
+            stage = dist / "oar-{0}-linux".format(version)
+            smoke = subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    "import sys; sys.path.insert(0, 'src'); "
+                    "import oar; print('oar ' + oar.__version__)",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                universal_newlines=True,
+                cwd=str(stage),
+                timeout=30,
+                check=False,
+            )
+            self.assertEqual(smoke.returncode, 0, smoke.stderr)
+            self.assertEqual(smoke.stdout.strip(), "oar {0}".format(version))
 
 
 if __name__ == "__main__":

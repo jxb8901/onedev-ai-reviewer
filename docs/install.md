@@ -36,16 +36,20 @@ From a clean checkout (no network required by the builder):
 ```sh
 SOURCE_COMMIT="$(git rev-parse HEAD)" \
   python3 packaging/build_offline_tarball.py
-# optional RC stamp once #2–#11 are merged:
-# SOURCE_COMMIT=... python3 packaging/build_offline_tarball.py --version 0.1.0-rc1
 ```
+
+Designated acceptance versions (`0.1.0.devN`, `-rcN`, or final `X.Y.Z`)
+require `SOURCE_COMMIT`, matching `VERSION` / `src/oar/__init__.__version__`,
+and `docs/acceptance/<version>.md` inside the archive. Do not use
+`OAR_PACKAGE_ALLOW_DIRTY` for acceptance builds. Non-acceptance developer
+stamps (for example `--version 0.1.0-ci`) remain CI evidence only.
 
 Outputs under `dist/`:
 
 - `oar-<version>-linux.tar.gz`
 - `oar-<version>-linux.tar.gz.sha256`
 
-CI also uploads the same pair as a downloadable Actions artifact named
+CI also uploads a `0.1.0-ci` pair as a downloadable Actions artifact named
 `oar-offline-linux-<commit>` (retention 3 days) after the Python 3.10
 job. Treat CI artifacts as synthetic review evidence only — not the
 formal GitHub prerelease asset.

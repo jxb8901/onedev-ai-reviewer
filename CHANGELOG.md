@@ -4,9 +4,43 @@ All notable changes to OneDev AI Reviewer (OAR) are documented here.
 Public entries describe synthetic/mock capabilities only; live OneDev and
 gateway contracts remain unverified until internal probes succeed.
 
-## [0.1.0.dev0] — unreleased
+## [0.1.0.dev1] — first integrated operator acceptance package
+
+Uniquely versioned offline handoff from clean approved `main` after #35
+and #39 (#40). Supersedes unreleased `0.1.0.dev0` tree identity and
+ambiguous per-PR `0.1.0-ci` artifacts for operator acceptance.
+
+### Added
+
+- Designated operator acceptance packaging: matching `VERSION` /
+  `__version__` / archive / `PACKAGE_META` / `docs/acceptance/<version>.md`
+  identity; `SOURCE_COMMIT` required; refuse dirty override and
+  archive/runtime mismatch for acceptance versions.
+- Version-specific manual acceptance document
+  [`docs/acceptance/0.1.0.dev1.md`](docs/acceptance/0.1.0.dev1.md)
+  (shipped inside the offline archive).
+- Packaging/CI tests enforcing acceptance identity rules.
+
+### Included from prior merges (same tree)
+
+- Fixed Traditional Chinese + English bilingual review text (#36/#39).
+- OneDev version endpoints, doctor/LLM diagnostics, direct PR query,
+  timeout/validation visibility, fixed vs adaptive bounds, secret
+  redaction (#32/#35).
+- Live CLI review wiring (#33), offline package, adaptive budget,
+  runtime/HTTPS baseline (OAR-29), and synthetic acceptance suites.
+
+### Notes
+
+- Human acceptance remains #13. This development package does not
+  authorize merge, tag, formal RC, or `v0.1.0` release.
+- Live bilingual advisory publication is a mandatory operator checklist
+  case; do not mark PASS from synthetic evidence alone.
+
+## [0.1.0.dev0] — unreleased foundation (superseded by 0.1.0.dev1)
 
 Foundation work toward v0.1.0-rc1 (issues #12 / OAR-11, #29 runtime baseline).
+Not delivered as a uniquely versioned operator acceptance package.
 
 ### Added
 
@@ -69,7 +103,7 @@ Foundation work toward v0.1.0-rc1 (issues #12 / OAR-11, #29 runtime baseline).
 ### Notes
 
 - Formal GitHub prerelease `v0.1.0-rc1` waits until blocking fixes
-  (including #32) land and a maintainer publishes the asset. Mock /
+  land and a maintainer publishes the asset. Mock /
   synthetic evidence alone is not a production release.
 - Live gateway protocol and OneDev REST contracts are **unverified**.
   Operator live acceptance remains #13.

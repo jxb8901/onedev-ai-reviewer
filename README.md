@@ -53,10 +53,17 @@ Preferred offline path for operators: build/install the Linux tar.gz
 
 ```sh
 SOURCE_COMMIT="$(git rev-parse HEAD)" python3 packaging/build_offline_tarball.py
+# Operator acceptance versions (e.g. 0.1.0.dev1) require SOURCE_COMMIT,
+# matching VERSION/__version__, and docs/acceptance/<version>.md.
 # extract dist/oar-*-linux.tar.gz, then:
 ./install.sh
 oar doctor
+oar --version
 ```
+
+See [docs/acceptance/0.1.0.dev1.md](docs/acceptance/0.1.0.dev1.md) for the
+current operator acceptance checklist (#40). CI `0.1.0-ci` artifacts are
+developer evidence only.
 
 From a checkout you can also install the `oar` console script. That path
 requires pre-provisioned build tooling (pip, setuptools>=61 and a

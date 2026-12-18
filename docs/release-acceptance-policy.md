@@ -25,6 +25,10 @@ Record the tested version and case in the issue. Fix via focused reviewed PR and
 
 After approved #35 and #39 merges, deliver one version from main (proposed next unused 0.1.0.dev1). Include OneDev version/query, diagnostic redaction/debug, fixed/adaptive budget, timeout and validation failure checks, DeepSeek dry-run, Qwen baseline, auto-clone/reuse, stale/fail-closed, fixed bilingual review without language configuration/CLI options and one real bilingual advisory publication (#36/#13). Avoid duplicate publication and unnecessary LLM calls; real model language compliance remains human-verified. Complete #13's remaining mandatory representative PR cases. No need to deploy separate PR packages.
 
+**Allocated:** `0.1.0.dev1` — see [docs/acceptance/0.1.0.dev1.md](acceptance/0.1.0.dev1.md).
+Prior tree identity `0.1.0.dev0` was never delivered as an operator
+acceptance package.
+
 ## Delivery gate
 
 Enforce version/document/package consistency through existing packaging/CI tests (#40), without adding runtime dependencies or services. The handoff message contains version, full source SHA, CI evidence, exact download/checksum and acceptance document links, known limitations and previous version superseded. Do not hand off a build without the required document.

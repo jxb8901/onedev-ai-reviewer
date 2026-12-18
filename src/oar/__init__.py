@@ -7,10 +7,12 @@ compatible adapter (OAR-03 / OAR-29), local Git merge-base diff access
 diagnostics (OAR-06), review engine (OAR-07), structured review result
 validation (OAR-08), PR summary publisher (OAR-09), basic knowledge
 loader/context budget (OAR-10), offline packaging plus expanded host
-doctor / automated acceptance (OAR-11), and live CLI PR review wiring
-(#33) with dry-run default and explicit publish.
+doctor / automated acceptance (OAR-11), live CLI PR review wiring
+(#33) with dry-run default and explicit publish, diagnostics/version
+fixes (#32/#35), fixed Traditional Chinese + English review (#36/#39),
+and uniquely versioned operator acceptance packages (#40).
 """
 
-__version__ = "0.1.0.dev0"
+__version__ = "0.1.0.dev1"
 
 __all__ = ["__version__"]

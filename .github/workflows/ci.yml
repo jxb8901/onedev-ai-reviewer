@@ -74,7 +74,12 @@ jobs:
           test -s docs/knowledge.md
           test -s docs/install.md
           test -s docs/acceptance.md
+          test -s docs/release-acceptance-policy.md
+          test -s docs/acceptance/0.1.0.dev1.md
           test -s docs/troubleshooting.md
+          # Designated acceptance identity (#40): VERSION == runtime.
+          test "$(tr -d '[:space:]' < VERSION)" = "0.1.0.dev1"
+          python3 -c "import pathlib; t=pathlib.Path('src/oar/__init__.py').read_text(); assert '__version__ = \"0.1.0.dev1\"' in t"
           test -s samples/knowledge/always.md
           test -s samples/acceptance/synthetic.patch
           test -s packaging/build_offline_tarball.py

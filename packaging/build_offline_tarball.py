@@ -18,6 +18,7 @@ from typing import FrozenSet, List, Optional, Set, Tuple
 import argparse
 import hashlib
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -56,28 +57,106 @@ EXCLUDE_NAME_FRAGMENTS: FrozenSet[str]= frozenset(
 )
 
 
+# Operator acceptance versions (#40): .devN, -rcN, or final X.Y.Z.
+# CI (`*-ci`) and packaging tests (`*test*`) are not acceptance packages.
+_ACCEPTANCE_VERSION_RE = re.compile(
+    r"^(?:"
+    r"\d+\.\d+\.\d+\.dev\d+"
+    r"|\d+\.\d+\.\d+-rc\d+"
+    r"|\d+\.\d+\.\d+"
+    r")$"
+)
+
+
+def is_designated_acceptance_version(version: str) -> bool:
+    """Return True when *version* is an operator acceptance package id."""
+    token = (version or "").strip()
+    if not token or any(ch.isspace() for ch in token):
+        return False
+    lowered = token.lower()
+    if "test" in lowered or lowered.endswith("-ci") or "-ci-" in lowered:
+        return False
+    return _ACCEPTANCE_VERSION_RE.match(token) is not None
+
+
+def acceptance_document_relpath(version: str) -> str:
+    """Relative path of the mandatory per-version acceptance document."""
+    return "docs/acceptance/{0}.md".format(version)
+
+
+def _read_file_version() -> str:
+    version_path = REPO_ROOT / "VERSION"
+    text = version_path.read_text(encoding="utf-8").strip()
+    if not text:
+        raise SystemExit("{0} is empty".format(version_path))
+    if any(ch.isspace() for ch in text):
+        raise SystemExit("VERSION must be a single token without spaces")
+    return text
+
+
 def _read_version(override: Optional[str]) -> str:
     if override:
         value = override.strip()
         if not value or any(ch.isspace() for ch in value):
             raise SystemExit("version must be a non-empty token without spaces")
         return value
-    version_path = REPO_ROOT / "VERSION"
-    text = version_path.read_text(encoding="utf-8").strip()
-    if not text:
-        raise SystemExit(f"{version_path} is empty")
-    return text
+    return _read_file_version()
 
 
 def _read_runtime_version() -> str:
     init = REPO_ROOT / "src" / "oar" / "__init__.py"
     for line in init.read_text(encoding="utf-8").splitlines():
         if line.startswith("__version__"):
-            # __version__ = "0.1.0.dev0"
+            # __version__ = "0.1.0.dev1"
             raw = line.split("=", 1)[1].strip().strip("\"'")
             if raw:
                 return raw
     raise SystemExit("could not read __version__ from src/oar/__init__.py")
+
+
+def _assert_acceptance_version_identity(version: str) -> None:
+    """Enforce matching runtime / package / document identity (#40)."""
+    if not is_designated_acceptance_version(version):
+        return
+    file_version = _read_file_version()
+    runtime_version = _read_runtime_version()
+    if version != file_version:
+        raise SystemExit(
+            "acceptance package version {0!r} must match VERSION file "
+            "{1!r}; refuse archive/runtime mismatch".format(
+                version, file_version
+            )
+        )
+    if version != runtime_version:
+        raise SystemExit(
+            "acceptance package version {0!r} must match "
+            "src/oar/__init__.__version__ {1!r}".format(
+                version, runtime_version
+            )
+        )
+    if not os.environ.get("SOURCE_COMMIT", "").strip():
+        raise SystemExit(
+            "acceptance package {0} requires SOURCE_COMMIT set to the "
+            "clean approved commit SHA".format(version)
+        )
+    doc_rel = acceptance_document_relpath(version)
+    doc_path = REPO_ROOT / doc_rel
+    if not doc_path.is_file():
+        raise SystemExit(
+            "acceptance package {0} requires tracked document {1}".format(
+                version, doc_rel
+            )
+        )
+    # Document must name its own version (identity check; no SHA embed).
+    doc_text = doc_path.read_text(encoding="utf-8")
+    if version not in doc_text.splitlines()[0:40]:
+        # Allow YAML/title within the opening section.
+        head = "\n".join(doc_text.splitlines()[:80])
+        if version not in head:
+            raise SystemExit(
+                "acceptance document {0} must declare version {1} near "
+                "the top".format(doc_rel, version)
+            )
 
 
 def _git_tracked_files() -> List[str]:
@@ -221,7 +300,7 @@ def _assert_regular_file(path: Path, rel: str) -> None:
         raise SystemExit(f"refusing non-regular file mode for {rel}")
 
 
-def _selected_tracked_files() -> List[str]:
+def _selected_tracked_files(version: Optional[str] = None) -> List[str]:
     selected: List[str]= []
     for rel in _git_tracked_files():
         if not _is_allowlisted(rel):
@@ -231,7 +310,7 @@ def _selected_tracked_files() -> List[str]:
         path = REPO_ROOT / rel
         _assert_regular_file(path, rel)
         selected.append(rel)
-    required = (
+    required = [
         "src/oar/__init__.py",
         "src/oar/cli.py",
         "src/oar/http.py",
@@ -242,7 +321,10 @@ def _selected_tracked_files() -> List[str]:
         "LICENSE",
         "docs/install.md",
         "docs/acceptance.md",
-    )
+        "docs/release-acceptance-policy.md",
+    ]
+    if version is not None and is_designated_acceptance_version(version):
+        required.append(acceptance_document_relpath(version))
     missing = [r for r in required if r not in selected]
     if missing:
         raise SystemExit(
@@ -270,7 +352,8 @@ def _stage_package(
     stage_root.mkdir(parents=True)
 
     runtime_version = _read_runtime_version()
-    for rel in _selected_tracked_files():
+    acceptance = is_designated_acceptance_version(version)
+    for rel in _selected_tracked_files(version):
         source = REPO_ROOT / rel
         destination = _stage_destination(stage_root, rel)
         destination.parent.mkdir(parents=True, exist_ok=True)
@@ -291,22 +374,47 @@ def _stage_package(
     else:
         evidence = "git_tracked_allowlist"
         dirty_line = "dirty_override=0\n"
+    if acceptance:
+        package_kind = "operator_acceptance"
+    elif "test" in version.lower():
+        package_kind = "packaging_test"
+    else:
+        package_kind = "developer_ci"
     provenance = (
-        f"package_version={version}\n"
-        f"runtime_version={runtime_version}\n"
-        f"source_commit={source_commit}\n"
-        f"{dirty_line}"
-        f"evidence={evidence}\n"
+        "package_version={0}\n"
+        "runtime_version={1}\n"
+        "source_commit={2}\n"
+        "{3}"
+        "evidence={4}\n"
+        "package_kind={5}\n"
         "note=live OneDev/gateway contracts unverified\n"
+    ).format(
+        version,
+        runtime_version,
+        source_commit,
+        dirty_line,
+        evidence,
+        package_kind,
     )
+    if acceptance:
+        provenance += "acceptance_document={0}\n".format(
+            acceptance_document_relpath(version)
+        )
     (stage_root / "PACKAGE_META.txt").write_text(provenance, encoding="utf-8")
 
     if version != runtime_version:
-        # RC stamp may differ from __version__; record the mismatch clearly.
+        if acceptance:
+            raise SystemExit(
+                "acceptance package refuses VERSION_NOTE mismatch: "
+                "archive={0!r} runtime={1!r}".format(version, runtime_version)
+            )
+        # Non-acceptance stamps (CI/test) may differ from __version__.
         (stage_root / "VERSION_NOTE.txt").write_text(
-            f"archive_version={version}\n"
-            f"runtime_oar.__version__={runtime_version}\n"
-            "note=archive version override; runtime reports __version__\n",
+            "archive_version={0}\n"
+            "runtime_oar.__version__={1}\n"
+            "note=archive version override; runtime reports __version__\n".format(
+                version, runtime_version
+            ),
             encoding="utf-8",
         )
 
@@ -342,10 +450,15 @@ def _tar_filter(tarinfo: tarfile.TarInfo) -> Optional[tarfile.TarInfo]:
 
 def build(version: str, dist_dir: Path) -> Path:
     dist_dir.mkdir(parents=True, exist_ok=True)
-    archive_stem = f"oar-{version}-linux"
+    archive_stem = "oar-{0}-linux".format(version)
     stage_root = dist_dir / archive_stem
-    archive_path = dist_dir / f"{archive_stem}.tar.gz"
+    archive_path = dist_dir / "{0}.tar.gz".format(archive_stem)
+    _assert_acceptance_version_identity(version)
     source_commit, dirty_override = _assert_verified_tracked_commit(version)
+    if dirty_override and is_designated_acceptance_version(version):
+        raise SystemExit(
+            "acceptance package {0} refuses dirty override".format(version)
+        )
 
     _stage_package(
         stage_root,

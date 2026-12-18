@@ -142,3 +142,8 @@ No formal v0.1.0 until explicit human approval after #13.
 
 ## Mandatory version-specific acceptance (#40)
 This guide is the reusable baseline, not a substitute for `docs/acceptance/<version>.md` shipped with every operator package. See [release acceptance policy](release-acceptance-policy.md). Each delivered fix or improvement receives a fresh immutable version and updated steps/checklist, actual results and human confirmation. Prior evidence requires explicit impact assessment.
+
+Current designated operator package: **[0.1.0.dev1](acceptance/0.1.0.dev1.md)**
+(first integrated handoff after #35 and #39). Build only from a clean
+approved commit with `SOURCE_COMMIT`; ordinary `0.1.0-ci` CI artifacts
+are not acceptance packages.
