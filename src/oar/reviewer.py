@@ -328,12 +328,101 @@ def _valid_finding_path(path: object) -> bool:
     )
 
 
+def _json_type_name(value):
+    # type: (object) -> str
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "bool"
+    if isinstance(value, int):
+        return "int"
+    if isinstance(value, float):
+        return "float"
+    if isinstance(value, str):
+        return "str"
+    if isinstance(value, list):
+        return "array"
+    if isinstance(value, dict):
+        return "object"
+    return type(value).__name__
+
+
+def _safe_actual_shape(value):
+    # type: (object) -> str
+    """Counts/shape only — never bodies, paths, or free-form model text."""
+    if isinstance(value, dict):
+        return "key_count={0}".format(len(value))
+    if isinstance(value, list):
+        return "len={0}".format(len(value))
+    if isinstance(value, str):
+        return "len={0}".format(len(value))
+    if value is None:
+        return "null"
+    return ""
+
+
 class BasicStructuralValidator:
-    """Minimal structural validation until OAR-08 defines the schema."""
+    """Minimal structural validation until OAR-08 defines the schema.
+
+    Failures attach allowlisted ``diag_extra`` so operators can see
+    validation_kind (schema / coverage / finding_evidence), rule code,
+    field path, expected constraint, and safe actual type/count — never
+    raw model bodies or enterprise diffs. Fail-closed; no repair/retry.
+    """
 
     def validate(self, content: str, review: ReviewInput) -> ValidatedResult:
-        def fail(msg: str) -> ReviewError:
-            return ReviewError(msg, stage="validate")
+        _ABSENT = object()
+
+        def fail(
+            msg,  # type: str
+            *,
+            rule,  # type: str
+            validation_kind="schema",  # type: str
+            field_path="",  # type: str
+            expected="",  # type: str
+            actual=_ABSENT,  # type: object
+            actual_type="",  # type: str
+            actual_count=None,  # type: Optional[int]
+            actual_shape="",  # type: str
+            extra_key_count=None,  # type: Optional[int]
+            missing_key_count=None,  # type: Optional[int]
+            status=ExecutionStatus.FAILED,  # type: ExecutionStatus
+            cause=None,  # type: Optional[BaseException]
+        ):
+            # type: (...) -> ReviewError
+            diag = {
+                "validation_kind": validation_kind,
+                "rule": rule,
+            }  # type: Dict[str, Any]
+            if field_path:
+                diag["field_path"] = field_path
+            if expected:
+                diag["expected"] = expected
+            if actual is not _ABSENT:
+                diag["actual_type"] = actual_type or _json_type_name(actual)
+                shape = actual_shape or _safe_actual_shape(actual)
+                if shape:
+                    diag["actual_shape"] = shape
+                if actual_count is None and isinstance(
+                    actual, (str, list, dict)
+                ):
+                    actual_count = len(actual)
+            elif actual_type:
+                diag["actual_type"] = actual_type
+            if actual_shape and "actual_shape" not in diag:
+                diag["actual_shape"] = actual_shape
+            if actual_count is not None:
+                diag["actual_count"] = actual_count
+            if extra_key_count is not None:
+                diag["extra_key_count"] = extra_key_count
+            if missing_key_count is not None:
+                diag["missing_key_count"] = missing_key_count
+            err = ReviewError(
+                msg, stage="validate", status=status, diag_extra=diag
+            )
+            if cause is not None:
+                err.__cause__ = cause
+            return err
 
         try:
             raw = json.loads(
@@ -342,43 +431,182 @@ class BasicStructuralValidator:
                 parse_constant=_reject_constant,
             )
         except (ValueError, RecursionError) as exc:
-            raise fail("model output is not valid JSON") from exc
-        if not isinstance(raw, dict) or set(raw) != _RESULT_KEYS:
-            raise fail("model output must be an object with version/summary/coverage/findings")
-        if raw["version"] != 1 or isinstance(raw["version"], bool) or not isinstance(raw["version"], int):
-            raise fail("model output version must be integer 1")
+            raise fail(
+                "schema: model output is not valid JSON",
+                rule="json_parse",
+                validation_kind="schema",
+                expected="json_object",
+                actual_type="invalid_json",
+                cause=exc,
+            ) from exc
+        if not isinstance(raw, dict):
+            raise fail(
+                "schema: model output must be a JSON object",
+                rule="root_type",
+                validation_kind="schema",
+                expected="object",
+                actual=raw,
+            )
+        actual_keys = set(raw)
+        if actual_keys != _RESULT_KEYS:
+            missing = sorted(_RESULT_KEYS - actual_keys)
+            extra = sorted(actual_keys - _RESULT_KEYS)
+            raise fail(
+                "schema: model output must be an object with "
+                "version/summary/coverage/findings",
+                rule="root_object_keys",
+                validation_kind="schema",
+                field_path="",
+                expected="coverage,findings,summary,version",
+                actual=raw,
+                extra_key_count=len(extra),
+                missing_key_count=len(missing),
+            )
+        version = raw["version"]
+        if (
+            version != 1
+            or isinstance(version, bool)
+            or not isinstance(version, int)
+        ):
+            raise fail(
+                "schema: model output version must be integer 1",
+                rule="version_integer_1",
+                validation_kind="schema",
+                field_path="version",
+                expected="int:1",
+                actual=version,
+            )
         summary = raw["summary"]
-        if not isinstance(summary, str) or not summary.strip() or len(summary) > MAX_SUMMARY_CHARS:
-            raise fail("model output summary must be non-empty bounded text")
-        if raw["coverage"] != "complete":
-            raise ReviewError(
-                "model reported incomplete coverage",
-                stage="validate",
+        if (
+            not isinstance(summary, str)
+            or not summary.strip()
+            or len(summary) > MAX_SUMMARY_CHARS
+        ):
+            raise fail(
+                "schema: model output summary must be non-empty bounded text",
+                rule="summary_nonempty_bounded",
+                validation_kind="schema",
+                field_path="summary",
+                expected="str:len=1..{0}".format(MAX_SUMMARY_CHARS),
+                actual_type=_json_type_name(summary),
+                actual_count=(
+                    len(summary) if isinstance(summary, str) else None
+                ),
+            )
+        coverage_val = raw["coverage"]
+        if coverage_val != "complete":
+            raise fail(
+                "coverage: model reported incomplete coverage",
+                rule="coverage_complete",
+                validation_kind="coverage",
+                field_path="coverage",
+                expected="complete",
+                actual_type=_json_type_name(coverage_val),
+                # Enum-like field: type only — do not treat value length
+                # as a meaningful count.
                 status=ExecutionStatus.INCOMPLETE,
             )
         findings_raw = raw["findings"]
         if not isinstance(findings_raw, list) or len(findings_raw) > MAX_FINDINGS:
-            raise fail("model output findings must be a bounded list")
-        findings: List[Finding] = []
-        for item in findings_raw:
+            raise fail(
+                "schema: model output findings must be a bounded list",
+                rule="findings_bounded_list",
+                validation_kind="schema",
+                field_path="findings",
+                expected="array:len<=0..{0}".format(MAX_FINDINGS),
+                actual=findings_raw,
+            )
+        findings = []  # type: List[Finding]
+        for index, item in enumerate(findings_raw):
+            prefix = "findings[{0}]".format(index)
             if not isinstance(item, dict) or set(item) != _FINDING_KEYS:
-                raise fail("each finding needs severity/path/line/message/evidence")
+                extra_n = None  # type: Optional[int]
+                missing_n = None  # type: Optional[int]
+                if isinstance(item, dict):
+                    extra_n = len(set(item) - _FINDING_KEYS)
+                    missing_n = len(_FINDING_KEYS - set(item))
+                raise fail(
+                    "schema: each finding needs "
+                    "severity/path/line/message/evidence",
+                    rule="finding_object_keys",
+                    validation_kind="schema",
+                    field_path=prefix,
+                    expected="evidence,line,message,path,severity",
+                    actual=item,
+                    extra_key_count=extra_n,
+                    missing_key_count=missing_n,
+                )
             severity, path, line = item["severity"], item["path"], item["line"]
             message, evidence = item["message"], item["evidence"]
             if severity not in _SEVERITIES:
-                raise fail("finding severity is invalid")
+                raise fail(
+                    "schema: finding severity is invalid",
+                    rule="finding_severity",
+                    validation_kind="schema",
+                    field_path="{0}.severity".format(prefix),
+                    expected="critical|major|minor|info",
+                    actual_type=_json_type_name(severity),
+                )
             if not _valid_finding_path(path):
-                raise fail("finding path is invalid")
+                raise fail(
+                    "finding_evidence: finding path is invalid",
+                    rule="finding_path_format",
+                    validation_kind="finding_evidence",
+                    field_path="{0}.path".format(prefix),
+                    expected="repo_relative_path",
+                    actual=path if isinstance(path, str) else path,
+                    actual_count=(len(path) if isinstance(path, str) else None),
+                )
             # Unconditional: empty changed_paths disables nothing.
             if path not in review.changed_paths:
-                raise fail("finding path is not in the changed paths")
+                raise fail(
+                    "finding_evidence: finding path is not in the changed paths",
+                    rule="finding_path_in_changed_paths",
+                    validation_kind="finding_evidence",
+                    field_path="{0}.path".format(prefix),
+                    expected="path_in_changed_paths",
+                    actual_type=_json_type_name(path),
+                    actual_count=(
+                        len(path) if isinstance(path, str) else None
+                    ),
+                    actual_shape="changed_path_count={0}".format(
+                        len(review.changed_paths)
+                    ),
+                )
             if line is not None and (
                 isinstance(line, bool) or not isinstance(line, int) or line <= 0
             ):
-                raise fail("finding line must be a positive integer or null")
-            for text in (message, evidence):
-                if not isinstance(text, str) or not text.strip() or len(text) > MAX_FINDING_TEXT_CHARS:
-                    raise fail("finding message/evidence must be non-empty bounded text")
+                raise fail(
+                    "schema: finding line must be a positive integer or null",
+                    rule="finding_line",
+                    validation_kind="schema",
+                    field_path="{0}.line".format(prefix),
+                    expected="int>=1|null",
+                    actual=line,
+                )
+            for field_name, text in (("message", message), ("evidence", evidence)):
+                if (
+                    not isinstance(text, str)
+                    or not text.strip()
+                    or len(text) > MAX_FINDING_TEXT_CHARS
+                ):
+                    raise fail(
+                        "schema: finding {0} must be non-empty bounded text".format(
+                            field_name
+                        ),
+                        rule="finding_{0}_bounded".format(field_name),
+                        validation_kind=(
+                            "finding_evidence"
+                            if field_name == "evidence"
+                            else "schema"
+                        ),
+                        field_path="{0}.{1}".format(prefix, field_name),
+                        expected="str:len<=1..{0}".format(MAX_FINDING_TEXT_CHARS),
+                        actual=text if isinstance(text, str) else text,
+                        actual_count=(
+                            len(text) if isinstance(text, str) else None
+                        ),
+                    )
             findings.append(Finding(severity, path, line, message, evidence))
         return ValidatedResult(summary=summary, findings=tuple(findings))
 
@@ -1149,6 +1377,31 @@ class ReviewEngine:
         except ReviewError:
             raise
         except Exception as exc:
+            # OAR-08 ValidationError: preserve field path / trusted detail
+            # without importing oar.result (keep engine free of cycles).
+            if type(exc).__name__ == "ValidationError":
+                path = getattr(exc, "path", "") or ""
+                detail = getattr(exc, "trusted_detail", "") or ""
+                kind = "schema"
+                lowered = (str(exc) + " " + detail).lower()
+                if "coverage" in path or "coverage" in lowered:
+                    kind = "coverage"
+                elif "path" in path or "evidence" in path or "finding" in path:
+                    kind = "finding_evidence"
+                diag = {
+                    "validation_kind": kind,
+                    "rule": "result_validation_error",
+                    "field_path": path,
+                    "expected": "oar08_schema",
+                }  # type: Dict[str, Any]
+                if detail:
+                    # trusted_detail is already shape/type oriented.
+                    diag["actual_shape"] = detail[:120]
+                raise ReviewError(
+                    "schema: {0}".format(exc),
+                    stage="validate",
+                    diag_extra=diag,
+                ) from exc
             raise self._normalize(exc, stage="validate") from exc
         # Engine-enforced coverage, independent of the injected
         # validator: incomplete/invalid can never complete or publish.
@@ -1160,9 +1413,17 @@ class ReviewEngine:
             raise self._normalize(exc, stage="validate") from exc
         if coverage != "complete":
             raise ReviewError(
-                "validated result coverage is not complete",
+                "coverage: validated result coverage is not complete",
                 stage="validate",
                 status=ExecutionStatus.INCOMPLETE,
+                diag_extra={
+                    "validation_kind": "coverage",
+                    "rule": "engine_coverage_complete",
+                    "field_path": "coverage",
+                    "expected": "complete",
+                    "actual_type": _json_type_name(coverage),
+                    "actual_shape": _safe_actual_shape(coverage),
+                },
             )
         if (
             not isinstance(result, ValidatedResult)
@@ -1172,22 +1433,93 @@ class ReviewEngine:
             or not isinstance(findings, tuple)
             or len(findings) > MAX_FINDINGS
         ):
-            raise ReviewError("validated result is malformed", stage="validate")
-        for finding in findings:
-            if (
-                not isinstance(finding, Finding)
-                or finding.severity not in _SEVERITIES
-                or not _valid_finding_path(finding.path)
-                or finding.path not in review.changed_paths
-                or (
-                    finding.line is not None
-                    and (
-                        isinstance(finding.line, bool)
-                        or not isinstance(finding.line, int)
-                        or finding.line <= 0
-                    )
+            raise ReviewError(
+                "schema: validated result is malformed",
+                stage="validate",
+                diag_extra={
+                    "validation_kind": "schema",
+                    "rule": "engine_result_shape",
+                    "expected": "ValidatedResult",
+                    "actual_type": type(result).__name__,
+                },
+            )
+        for index, finding in enumerate(findings):
+            prefix = "findings[{0}]".format(index)
+            if not isinstance(finding, Finding):
+                raise ReviewError(
+                    "schema: validated finding is malformed",
+                    stage="validate",
+                    diag_extra={
+                        "validation_kind": "schema",
+                        "rule": "engine_finding_type",
+                        "field_path": prefix,
+                        "expected": "Finding",
+                        "actual_type": type(finding).__name__,
+                    },
                 )
-                or not isinstance(finding.message, str)
+            if finding.severity not in _SEVERITIES:
+                raise ReviewError(
+                    "schema: validated finding severity is invalid",
+                    stage="validate",
+                    diag_extra={
+                        "validation_kind": "schema",
+                        "rule": "engine_finding_severity",
+                        "field_path": "{0}.severity".format(prefix),
+                        "expected": "critical|major|minor|info",
+                        "actual_type": _json_type_name(finding.severity),
+                    },
+                )
+            if not _valid_finding_path(finding.path):
+                raise ReviewError(
+                    "finding_evidence: validated finding path is invalid",
+                    stage="validate",
+                    diag_extra={
+                        "validation_kind": "finding_evidence",
+                        "rule": "engine_finding_path_format",
+                        "field_path": "{0}.path".format(prefix),
+                        "expected": "repo_relative_path",
+                        "actual_type": _json_type_name(finding.path),
+                        "actual_count": (
+                            len(finding.path)
+                            if isinstance(finding.path, str)
+                            else None
+                        ),
+                    },
+                )
+            if finding.path not in review.changed_paths:
+                raise ReviewError(
+                    "finding_evidence: validated finding path is outside "
+                    "changed paths",
+                    stage="validate",
+                    diag_extra={
+                        "validation_kind": "finding_evidence",
+                        "rule": "engine_finding_path_in_changed_paths",
+                        "field_path": "{0}.path".format(prefix),
+                        "expected": "path_in_changed_paths",
+                        "actual_type": "str",
+                        "actual_shape": "changed_path_count={0}".format(
+                            len(review.changed_paths)
+                        ),
+                    },
+                )
+            if finding.line is not None and (
+                isinstance(finding.line, bool)
+                or not isinstance(finding.line, int)
+                or finding.line <= 0
+            ):
+                raise ReviewError(
+                    "schema: validated finding line is invalid",
+                    stage="validate",
+                    diag_extra={
+                        "validation_kind": "schema",
+                        "rule": "engine_finding_line",
+                        "field_path": "{0}.line".format(prefix),
+                        "expected": "int>=1|null",
+                        "actual_type": _json_type_name(finding.line),
+                    },
+                )
+            if (
+                not isinstance(finding.message, str)
                 or not finding.message.strip()
                 or len(finding.message) > MAX_FINDING_TEXT_CHARS
                 or not isinstance(finding.evidence, str)
@@ -1195,8 +1527,15 @@ class ReviewEngine:
                 or len(finding.evidence) > MAX_FINDING_TEXT_CHARS
             ):
                 raise ReviewError(
-                    "validated finding is malformed or outside changed paths",
+                    "schema: validated finding message/evidence is malformed",
                     stage="validate",
+                    diag_extra={
+                        "validation_kind": "schema",
+                        "rule": "engine_finding_text",
+                        "field_path": prefix,
+                        "expected": "nonempty_bounded_text",
+                        "actual_type": "Finding",
+                    },
                 )
         return result
 

@@ -79,6 +79,11 @@ surface them on the public console summary as `reason=` plus
 `actual_*`/`limit_*` only; adaptive overflow also reports estimated
 prompt/mandatory token bounds, base/effective/max/server limits,
 output reserve, and safety margin — never prompt or diff bodies.
+Validate-stage failures similarly expose `validation_kind=`
+(`schema` / `coverage` / `finding_evidence`), `rule=`, `field_path=`,
+`expected=`, and safe `actual_type` / `actual_count` / `actual_shape`
+(never raw model JSON or enterprise diffs); validation stays
+fail-closed with no automatic repair or retry.
 Status is separate from verdict.
 Every failure yields verdict `UNDETERMINED`; an error is never
 reported as no findings. Result output (escaped summary/findings,

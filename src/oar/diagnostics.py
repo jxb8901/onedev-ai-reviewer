@@ -139,6 +139,16 @@ EXTRA_PUBLIC_KEYS = frozenset(
         "elapsed_ms",
         "timeout_kind",
         "retries",
+        # Validate-stage diagnostics (no raw model bodies / diffs).
+        "validation_kind",
+        "rule",
+        "field_path",
+        "expected",
+        "actual_type",
+        "actual_count",
+        "actual_shape",
+        "extra_key_count",
+        "missing_key_count",
     }
 )
 EXTRA_TRUSTED_KEYS = EXTRA_PUBLIC_KEYS | frozenset(
@@ -857,6 +867,14 @@ class DiagnosticReport:
                 "elapsed_ms",
                 "timeout_kind",
                 "retries",
+                "validation_kind",
+                "rule",
+                "field_path",
+                "expected",
+                "actual_type",
+                "actual_shape",
+                "extra_key_count",
+                "missing_key_count",
             ):
                 if key in extra and extra[key] is not None:
                     parts.append("{0}={1}".format(key, extra[key]))

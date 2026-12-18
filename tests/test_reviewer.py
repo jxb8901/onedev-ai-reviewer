@@ -555,8 +555,75 @@ class ReviewP1RegressionTests(unittest.TestCase):
         self.assertNotIn("fits=", text)
         self.assertNotIn("effective_context=", text)
 
+    def test_validate_diagnostics_schema_coverage_finding_evidence(self) -> None:
+        """Jeff: expose rule/kind/path/expected/safe actual on validate."""
 
+        # Coverage incomplete → INCOMPLETE with validation_kind=coverage.
+        report = ReviewEngine(
+            MockLLMClient(
+                content=result_json(coverage="incomplete")
+            )
+        ).run(make_input(), model="qwen")
+        self.assertIs(report.status, ExecutionStatus.INCOMPLETE)
+        text = report.render_diagnostics()
+        self.assertIn("stage=validate", text)
+        self.assertIn("validation_kind=coverage", text)
+        self.assertIn("rule=coverage_complete", text)
+        self.assertIn("field_path=coverage", text)
+        self.assertIn("expected=complete", text)
+        self.assertIn("actual_type=str", text)
+        self.assertNotIn('"coverage"', text)
+        self.assertNotIn(DIFF, text)
 
+        # Schema: unknown root key.
+        with self.assertRaises(Exception) as ctx:
+            BasicStructuralValidator().validate(
+                result_json(extra="nope"), make_input()
+            )
+        err = ctx.exception
+        self.assertEqual(err.stage, "validate")
+        self.assertEqual(err.diag_extra.get("validation_kind"), "schema")
+        self.assertEqual(err.diag_extra.get("rule"), "root_object_keys")
+        self.assertEqual(err.diag_extra.get("extra_key_count"), 1)
+        self.assertNotIn("nope", json.dumps(err.diag_extra))
+
+        # Finding evidence: path outside changed_paths.
+        with self.assertRaises(Exception) as ctx2:
+            BasicStructuralValidator().validate(
+                result_json(
+                    [
+                        dict(
+                            FINDING,
+                            path="other.py",
+                            message="Synthetic defect.",
+                            evidence="Synthetic evidence text.",
+                        )
+                    ]
+                ),
+                make_input(),
+            )
+        err2 = ctx2.exception
+        self.assertEqual(
+            err2.diag_extra.get("validation_kind"), "finding_evidence"
+        )
+        self.assertEqual(
+            err2.diag_extra.get("rule"), "finding_path_in_changed_paths"
+        )
+        self.assertEqual(err2.diag_extra.get("field_path"), "findings[0].path")
+        self.assertIn("changed_path_count=", err2.diag_extra.get("actual_shape", ""))
+        self.assertNotIn("other.py", json.dumps(err2.diag_extra))
+
+        # Engine path: schema failure surfaces on stderr diagnostics.
+        report2 = ReviewEngine(
+            MockLLMClient(content="{not-json")
+        ).run(make_input(), model="qwen")
+        self.assertIs(report2.status, ExecutionStatus.FAILED)
+        text2 = report2.render_diagnostics()
+        self.assertIn("stage=validate", text2)
+        self.assertIn("validation_kind=schema", text2)
+        self.assertIn("rule=json_parse", text2)
+        self.assertIn("expected=json_object", text2)
+        self.assertNotIn("{not-json", text2)
 
 class ReviewP25RegressionTests(unittest.TestCase):
     """PR #25 review 6395564000: response contract, redaction, P2s."""
