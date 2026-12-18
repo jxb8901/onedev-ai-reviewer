@@ -194,6 +194,50 @@ class ReviewEngineTests(unittest.TestCase):
         self.assertEqual(stage.extra.get("timeout_seconds"), 60.0)
         self.assertEqual(stage.extra.get("retries"), 0)
 
+    def test_engine_trusted_failure_includes_llm_endpoint_tls(self) -> None:
+        from types import SimpleNamespace
+
+        secret = "engine-trusted-secret-value"
+        err = LLMTimeoutError(
+            "gateway request timed out",
+            run_id="r",
+            model="qwen",
+            timeout_seconds=30.0,
+            elapsed_ms=30001,
+            timeout_kind="read",
+            retries=0,
+        )
+        err.__cause__ = OSError(
+            "Authorization: Bearer {0}".format(secret)
+        )
+
+        class Client(object):
+            def __init__(self):
+                self._config = SimpleNamespace(
+                    api_key=secret,
+                    endpoint="https://llm.example.invalid/v1/chat",
+                    verify_tls=True,
+                    ca_file="",
+                    tls_security_level=None,
+                    timeout_seconds=30.0,
+                )
+
+            def complete(self, request):
+                raise err
+
+        report = ReviewEngine(
+            Client(), known_secrets=(secret,), debug=True
+        ).run(make_input(), model="qwen")
+        self.assertIs(report.status, ExecutionStatus.FAILED)
+        trusted = report.render_trusted_failure()
+        self.assertIn("llm_error:", trusted)
+        self.assertIn("endpoint:", trusted)
+        self.assertIn("method: POST", trusted)
+        self.assertIn("tls: verify=True", trusted)
+        self.assertIn("timeout_seconds: 30.0", trusted)
+        self.assertNotIn(secret, trusted)
+        self.assertNotIn("Bearer {0}".format(secret), trusted)
+
     def test_llm_error_never_no_findings_and_cause_preserved(self) -> None:
         llm = MockLLMClient(
             error=LLMTimeoutError("timed out", run_id="r", model="qwen")
@@ -295,6 +339,92 @@ class ReviewCliTests(unittest.TestCase):
             diff_file = Path(tmp) / "diff.patch"
             diff_file.write_text(DIFF)
             self.assertEqual(main(self._args(diff_file, "--model", "nope")), 2)
+
+    def test_cli_validation_failure_exposes_rule_diagnostics(self) -> None:
+        import contextlib
+        import io
+
+        with tempfile.TemporaryDirectory() as tmp:
+            diff_file = Path(tmp) / "diff.patch"
+            diff_file.write_text(DIFF)
+            bad = Path(tmp) / "bad.json"
+            bad.write_text('{"version":1,"summary":"s","coverage":"incomplete","findings":[]}')
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = main(
+                    self._args(diff_file, "--mock-response-file", str(bad))
+                )
+            self.assertEqual(code, exit_code_for(ExecutionStatus.INCOMPLETE))
+            text = err.getvalue()
+            self.assertIn("stage=validate", text)
+            self.assertIn("validation_kind=coverage", text)
+            self.assertIn("rule=coverage_complete", text)
+            self.assertIn("field_path=coverage", text)
+            self.assertNotIn('"findings"', text)
+
+    def test_cli_transport_failure_trusted_diagnostic_and_debug(self) -> None:
+        import contextlib
+        import io
+        from types import SimpleNamespace
+
+        secret = "cli-transport-secret-value"
+        err = LLMTimeoutError(
+            "gateway request timed out",
+            run_id="r",
+            model="qwen",
+            timeout_seconds=5.0,
+            elapsed_ms=5001,
+            timeout_kind="read",
+            retries=0,
+        )
+        err.__cause__ = OSError("Authorization: Bearer {0}".format(secret))
+
+        class BoomClient(object):
+            def __init__(self):
+                self._config = SimpleNamespace(
+                    api_key=secret,
+                    endpoint="https://llm.example.invalid/v1/chat",
+                    verify_tls=True,
+                    ca_file="",
+                    tls_security_level=None,
+                    timeout_seconds=5.0,
+                )
+
+            def complete(self, request):
+                raise err
+
+        with tempfile.TemporaryDirectory() as tmp:
+            diff_file = Path(tmp) / "diff.patch"
+            diff_file.write_text(DIFF)
+            # Drive engine path via ReviewEngine directly through a thin
+            # synthetic CLI substitute: exercise emit + trusted failure.
+            from oar.config import load_config, resolve_model
+            from oar.cli import _emit_review_side_channel
+
+            config = load_config(environ={})
+            selected = resolve_model(config, explicit=None)
+            report = ReviewEngine(
+                BoomClient(),
+                known_secrets=(secret,),
+                debug=True,
+            ).run(make_input(), model=selected.alias)
+            out, err_buf = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err_buf):
+                _emit_review_side_channel(
+                    config,
+                    selected,
+                    report,
+                    publish=False,
+                    mode_label="synthetic",
+                    diff_evidence="caller-supplied synthetic CLI evidence",
+                    debug=True,
+                )
+            text = err_buf.getvalue()
+            self.assertIn("timeout_seconds=5.0", text)
+            self.assertIn("llm_error:", text)
+            self.assertIn("endpoint:", text)
+            self.assertIn("tls: verify=True", text)
+            self.assertNotIn(secret, text)
 
 
 class ReviewP1RegressionTests(unittest.TestCase):

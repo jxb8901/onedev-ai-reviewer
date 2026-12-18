@@ -31,7 +31,7 @@ from oar.clients.onedev import (
 )
 from oar.clients.onedev_probe import ENV_BASE_URL, ENV_TOKEN, ENV_USER
 from oar.config import Config, ConfigError, load_config, resolve_model
-from oar.diagnostics import display_identifier
+from oar.diagnostics import expand_credential_secrets
 from oar.llm import MockLLMClient, build_openai_client, doctor_probe
 
 # Approved baseline: RHEL 8.10 / CPython 3.6.8 (OAR-29 / ADR-018).
@@ -199,28 +199,37 @@ def check_config(
     return CheckResult("config", True, detail), config, selected.alias
 
 
-def _llm_check_detail(report):
-    # type: (Any) -> str
+def _llm_check_detail(report, secrets_list=None):
+    # type: (Any, Optional[Sequence[str]]) -> str
     """Format doctor probe fields for the llm check line.
 
-    Identifiers are display-escaped like DoctorReport.render / format_llm_diagnostic.
+    Known secrets are redacted before display escaping/truncation.
     Prompt and completion usage are exposed when present; live probes without
     usage metadata report unavailable rather than omitting the fields.
     """
+    from oar.diagnostics import public_identifier, redact_known, safe_message
+
+    secrets = tuple(s for s in (secrets_list or ()) if isinstance(s, str) and s)
     bits = [
         "mode={0}".format(report.mode),
-        report.detail,
+        safe_message(report.detail, secrets_list=secrets, limit=240),
         "request_max_tokens={0}".format(report.request_max_tokens),
     ]
-    actual_model = display_identifier(report.actual_model)
+    actual_model = public_identifier(
+        report.actual_model, secrets_list=secrets
+    )
     if actual_model:
         bits.append("actual_model={0}".format(actual_model))
-    request_id = display_identifier(report.request_id)
+    request_id = public_identifier(
+        report.request_id, secrets_list=secrets
+    )
     if request_id:
         bits.append("request_id={0}".format(request_id))
     if report.http_status is not None:
         bits.append("http_status={0}".format(report.http_status))
-    finish_reason = display_identifier(report.finish_reason)
+    finish_reason = public_identifier(
+        report.finish_reason, secrets_list=secrets
+    )
     if finish_reason:
         bits.append("finish_reason={0}".format(finish_reason))
     if report.latency_ms is not None:
@@ -247,7 +256,12 @@ def _llm_check_detail(report):
         )
     )
     if report.trusted_diagnostic and not report.ok:
-        bits.append(report.trusted_diagnostic.replace("\n", " | "))
+        bits.append(
+            redact_known(
+                report.trusted_diagnostic.replace("\n", " | "),
+                secrets_list=secrets,
+            )
+        )
     return " ".join(bits)
 
 
@@ -304,6 +318,11 @@ def check_llm(
                 model_alias
             ),
         )
+    env = environ if environ is not None else os.environ
+    api_key = ""
+    if model.api_key_env:
+        api_key = (env.get(model.api_key_env) or "").strip()
+    llm_secrets = expand_credential_secrets(api_key=api_key)
     try:
         client = build_openai_client(
             model, config.tls, environ=environ, opener=opener
@@ -320,7 +339,11 @@ def check_llm(
         max_output_tokens=max_out,
         debug=debug,
     )
-    return CheckResult("llm", report.ok, _llm_check_detail(report))
+    return CheckResult(
+        "llm",
+        report.ok,
+        _llm_check_detail(report, secrets_list=llm_secrets),
+    )
 
 
 def check_onedev(
@@ -345,7 +368,7 @@ def check_onedev(
     user = (env.get(ENV_USER) or "").strip()
     token = (env.get(ENV_TOKEN) or "").strip()
     service_tls = tls if tls is not None else ServiceTlsConfig()
-    secrets = tuple(s for s in (token, user) if s)
+    secrets = expand_credential_secrets(username=user, token=token)
     missing = [
         name
         for name, value in (

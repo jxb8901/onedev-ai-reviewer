@@ -684,6 +684,10 @@ class ReviewReport:
     )
     # Chained cause for trusted local diagnostics.
     error: Optional[ReviewError] = field(default=None, repr=False, compare=False)
+    # Redacted trusted failure detail (endpoint/TLS/cause); never raw bodies.
+    trusted_failure_diagnostic: str = field(
+        default="", repr=False, compare=False
+    )
 
     @property
     def exit_code(self) -> int:
@@ -723,6 +727,15 @@ class ReviewReport:
             f"run_id={display_identifier(self.run_id)} "
             f"status={self.status.value} exit_code={self.exit_code}\n"
         )
+
+    def render_trusted_failure(self) -> str:
+        """Trusted local failure detail when present (already redacted)."""
+        text = self.trusted_failure_diagnostic
+        if not isinstance(text, str) or not text.strip():
+            return ""
+        if not text.endswith("\n"):
+            text = text + "\n"
+        return text
 
     def render(self) -> str:
         """Result + attribution; diagnostics stay separate."""
@@ -869,6 +882,7 @@ class ReviewEngine:
         safety_margin_tokens=CONTEXT_SAFETY_MARGIN_TOKENS,  # type: int
         safety_margin_ratio=None,  # type: Optional[float]
         known_secrets=(),  # type: Any
+        debug=False,  # type: bool
     ):
         # type: (...) -> None
         if context_limit_tokens is not None and (
@@ -911,10 +925,15 @@ class ReviewEngine:
         self._safety_margin_ratio = safety_margin_ratio
         self._last_budget = None  # type: Optional[Any]
         self._last_mandatory_estimate = None  # type: Optional[int]
+        self._debug = bool(debug)
         # Credential values the caller knows (e.g. read via api_key_env)
         # so diagnostics can redact them; never rendered anywhere.
-        self._known_secrets = tuple(
-            s for s in (known_secrets or ()) if isinstance(s, str) and s
+        from oar.diagnostics import expand_credential_secrets
+
+        self._known_secrets = expand_credential_secrets(
+            secrets_list=tuple(
+                s for s in (known_secrets or ()) if isinstance(s, str) and s
+            )
         )
 
     def _context_kwargs(self):
@@ -1025,7 +1044,12 @@ class ReviewEngine:
             self._record_failure(
                 session, exc, attribution, budget_extra=budget_extra
             )
-            return finish(exc.status, Verdict.UNDETERMINED, error=exc)
+            return finish(
+                exc.status,
+                Verdict.UNDETERMINED,
+                error=exc,
+                trusted_failure_diagnostic=self._trusted_failure_text(exc),
+            )
 
         try:
             self._check_bounds(review)
@@ -1171,6 +1195,57 @@ class ReviewEngine:
         if self._last_mandatory_estimate is not None:
             extra["estimated_mandatory_tokens"] = self._last_mandatory_estimate
         return extra
+
+    def _trusted_failure_text(self, exc):
+        # type: (ReviewError) -> str
+        """Build redacted trusted failure detail for CLI stderr.
+
+        Reuses format_llm_diagnostic / format_onedev_diagnostic with the
+        configured client so operators see endpoint/method/TLS and the
+        redacted cause chain from real engine failures — not doctor-only.
+        """
+        from oar.clients.onedev import OneDevError, format_onedev_diagnostic
+        from oar.diagnostics import format_cause_chain, redact_known
+        from oar.llm import LLMError, format_llm_diagnostic
+
+        secrets = self._known_secrets
+        debug = self._debug
+        lines = []  # type: List[str]
+        seen = set()  # type: set
+        current = exc  # type: Optional[BaseException]
+        depth = 0
+        while current is not None and depth < 8:
+            marker = id(current)
+            if marker in seen:
+                break
+            seen.add(marker)
+            if isinstance(current, LLMError):
+                text = format_llm_diagnostic(
+                    current,
+                    client=self._llm,
+                    secrets_list=secrets,
+                    debug=debug,
+                )
+                if text.strip():
+                    lines.append(text.strip())
+                break
+            if isinstance(current, OneDevError):
+                text = format_onedev_diagnostic(
+                    current, secrets_list=secrets, debug=debug
+                )
+                if text.strip():
+                    lines.append(text.strip())
+                break
+            current = getattr(current, "__cause__", None)
+            depth += 1
+        if not lines and debug:
+            chain = format_cause_chain(exc, secrets_list=secrets)
+            if chain:
+                lines.append(chain)
+        if not lines:
+            return ""
+        joined = "\n".join(lines)
+        return redact_known(joined, secrets_list=secrets)
 
     @staticmethod
     def _record_failure(

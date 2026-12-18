@@ -1152,6 +1152,46 @@ class LiveReviewCauseFormatTests(unittest.TestCase):
         self.assertNotIn(secret, llm_text)
         self.assertNotIn("Bearer {0}".format(secret), llm_text)
 
+    def test_format_cause_redacts_basic_auth_encoded_credential(self):
+        import base64
+
+        from oar.diagnostics import expand_credential_secrets
+        from oar.live_review import LiveReviewError
+
+        user = "synth-bot"
+        token = "synth-basic-token-value"
+        secrets = expand_credential_secrets(username=user, token=token)
+        encoded = base64.b64encode(
+            "{0}:{1}".format(user, token).encode("utf-8")
+        ).decode("ascii")
+        onedev_exc = OneDevError(
+            "transport failed",
+            stage="onedev_version",
+            method="GET",
+            path="/version/server",
+            request_url="https://onedev.example.invalid/~api/version/server",
+            tls_verify=False,
+            cause=OSError(
+                "Authorization: Basic {0}".format(encoded)
+            ),
+        )
+        wrapped = LiveReviewError(
+            "probe failed", stage="onedev", cause=onedev_exc
+        )
+        text = _format_cause(
+            wrapped, secrets_list=secrets, debug=True
+        )
+        self.assertIn("onedev_error:", text)
+        self.assertIn("tls: verify=False", text)
+        self.assertNotIn(encoded, text)
+        self.assertNotIn(token, text)
+        self.assertNotIn(user, text)
+        debug_text = _format_cause(
+            onedev_exc, secrets_list=secrets, debug=True
+        )
+        self.assertIn("traceback:", debug_text)
+        self.assertNotIn(encoded, debug_text)
+
 
 if __name__ == "__main__":
     unittest.main()

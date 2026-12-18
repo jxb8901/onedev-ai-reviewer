@@ -41,6 +41,8 @@ error or live-LLM unverified. Live probe success ≠ contract acceptance.
 | Publish fails resolving `/users/me` | Token lacks identity or endpoint unavailable | Fix OneDev credentials/permissions; dry-run does not call `/users/me` |
 | Comment create HTTP 500 without `userId` | 16.5.8 requires authenticated `userId` | Use a build that resolves `/users/me` on `--publish` only |
 | Secret appears in logs | Bug | Stop; file issue; never commit the log |
+| Need endpoint/TLS/cause on real review failure | Public stderr is `console_summary` only | Pass `review --debug` for redacted traceback chains; trusted failure lines (endpoint/method/TLS/cause) emit on engine failures without dumping prompts/responses. Doctor uses `--debug` the same way |
+| `Authorization: Basic …` in cause text | Encoded credential must be redacted | Known secrets include `base64(user:token)`; heuristics redact full Basic/Bearer values |
 
 ## Installation
 

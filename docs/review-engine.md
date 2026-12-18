@@ -84,6 +84,10 @@ Validate-stage failures similarly expose `validation_kind=`
 `expected=`, and safe `actual_type` / `actual_count` / `actual_shape`
 (never raw model JSON or enterprise diffs); validation stays
 fail-closed with no automatic repair or retry.
+Engine LLM/OneDev failures also emit a redacted trusted failure block
+(endpoint/method/TLS/cause via the existing formatters); `review
+--debug` adds the redacted traceback chain. Known secrets include
+HTTP Basic `base64(username:token)` encodings.
 Status is separate from verdict.
 Every failure yields verdict `UNDETERMINED`; an error is never
 reported as no findings. Result output (escaped summary/findings,

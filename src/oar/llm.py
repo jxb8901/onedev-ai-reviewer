@@ -969,19 +969,23 @@ def format_llm_diagnostic(
     # type: (...) -> str
     """Trusted local LLM transport/parse diagnostic (redacted)."""
     from oar.diagnostics import (
+        expand_credential_secrets,
         format_cause_chain,
         format_cause_summary,
+        public_identifier,
         redact_known,
         trusted_text,
     )
 
-    secrets = list(secrets_list or ())
+    api_key = ""
     cfg = getattr(client, "_config", None) if client is not None else None
     if cfg is not None:
-        api_key = getattr(cfg, "api_key", None)
-        if isinstance(api_key, str) and api_key:
-            secrets.append(api_key)
-    secrets_t = tuple(secrets)
+        key = getattr(cfg, "api_key", None)
+        if isinstance(key, str) and key:
+            api_key = key
+    secrets_t = expand_credential_secrets(
+        secrets_list=secrets_list, api_key=api_key
+    )
     lines = []  # type: List[str]
     if isinstance(exc, LLMError):
         lines.append(
@@ -991,24 +995,36 @@ def format_llm_diagnostic(
         )
         # LLMError messages are caller-supplied; public/trusted doctor
         # output uses diagnostic() fields only — never raw str(exc).
-        lines.append("diagnostic: {0}".format(exc.diagnostic()))
+        lines.append(
+            "diagnostic: {0}".format(
+                redact_known(exc.diagnostic(), secrets_list=secrets_t)
+            )
+        )
         if exc.http_status is not None:
             lines.append("http_status: {0}".format(exc.http_status))
         if exc.finish_reason:
             lines.append(
                 "finish_reason: {0}".format(
-                    _display_identifier(exc.finish_reason)
+                    public_identifier(
+                        exc.finish_reason, secrets_list=secrets_t
+                    )
                 )
             )
         if exc.actual_model:
             lines.append(
                 "actual_model: {0}".format(
-                    _display_identifier(exc.actual_model)
+                    public_identifier(
+                        exc.actual_model, secrets_list=secrets_t
+                    )
                 )
             )
         if exc.request_id:
             lines.append(
-                "request_id: {0}".format(_display_identifier(exc.request_id))
+                "request_id: {0}".format(
+                    public_identifier(
+                        exc.request_id, secrets_list=secrets_t
+                    )
+                )
             )
         if getattr(exc, "timeout_seconds", None) is not None:
             lines.append(

@@ -531,7 +531,12 @@ class OneDevClient:
         self._opener = opener or _default_opener(
             verify_tls=config.verify_tls, tls=config.tls
         )
-        self._secrets = (config.credentials.token, config.credentials.username)
+        from oar.diagnostics import expand_credential_secrets
+
+        self._secrets = expand_credential_secrets(
+            username=config.credentials.username,
+            token=config.credentials.token,
+        )
 
     @property
     def config(self) -> OneDevClientConfig:

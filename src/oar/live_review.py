@@ -84,12 +84,14 @@ class LiveReviewAdapters(object):
 
 
 # Populated for the duration of ``run_live_review`` so nested helpers can
-# redact without threading secrets through every signature.
+# redact without threading secrets through every signature. Prefer explicit
+# secrets_list / debug arguments when available.
 _ACTIVE_CAUSE_SECRETS = ()  # type: Tuple[str, ...]
+_ACTIVE_DEBUG = False
 
 
-def _format_cause(exc, secrets_list=None, debug=False):
-    # type: (BaseException, Optional[Sequence[str]], bool) -> str
+def _format_cause(exc, secrets_list=None, debug=None, client=None):
+    # type: (BaseException, Optional[Sequence[str]], Optional[bool], Any) -> str
     """Trusted local cause text for live CLI errors (redacted; no bodies).
 
     OneDev and LLM failures use the shared #32 formatters so operators see
@@ -105,20 +107,34 @@ def _format_cause(exc, secrets_list=None, debug=False):
             if isinstance(item, str) and item and item not in merged:
                 merged.append(item)
     secrets = tuple(merged)
-    if isinstance(exc, OneDevError):
-        text = format_onedev_diagnostic(
-            exc, secrets_list=secrets, debug=debug
-        )
-        return " | ".join(
-            line.strip() for line in text.splitlines() if line.strip()
-        )
-    if isinstance(exc, LLMError):
-        text = format_llm_diagnostic(
-            exc, secrets_list=secrets, debug=debug
-        )
-        return " | ".join(
-            line.strip() for line in text.splitlines() if line.strip()
-        )
+    use_debug = _ACTIVE_DEBUG if debug is None else bool(debug)
+    current = exc  # type: Optional[BaseException]
+    seen = set()  # type: set
+    depth = 0
+    while current is not None and depth < 8:
+        marker = id(current)
+        if marker in seen:
+            break
+        seen.add(marker)
+        if isinstance(current, OneDevError):
+            text = format_onedev_diagnostic(
+                current, secrets_list=secrets, debug=use_debug
+            )
+            return " | ".join(
+                line.strip() for line in text.splitlines() if line.strip()
+            )
+        if isinstance(current, LLMError):
+            text = format_llm_diagnostic(
+                current,
+                client=client,
+                secrets_list=secrets,
+                debug=use_debug,
+            )
+            return " | ".join(
+                line.strip() for line in text.splitlines() if line.strip()
+            )
+        current = getattr(current, "__cause__", None)
+        depth += 1
     parts = [type(exc).__name__]
     msg = safe_message(str(exc), secrets_list=secrets, limit=240)
     if msg:
@@ -727,6 +743,7 @@ def run_live_review(
     environ=None,  # type: Optional[Mapping[str, str]]
     adapters=None,  # type: Optional[LiveReviewAdapters]
     run_id="",  # type: str
+    debug=False,  # type: bool
 ):
     # type: (...) -> ReviewReport
     """Run one live advisory review. Dry-run unless ``publish`` is True."""
@@ -738,26 +755,29 @@ def run_live_review(
     )
     git_bin = git_executable or repository.git_executable or "git"
 
-    known_secrets = []  # type: list
+    from oar.diagnostics import expand_credential_secrets
+
+    api_key = ""
     if selected.model.api_key_env:
         try:
-            secret = selected.model.secret_from_env(env)
+            api_key = selected.model.secret_from_env(env) or ""
         except ConfigError as exc:
             raise LiveReviewError(
                 str(exc), stage="llm_credentials", cause=exc
             ) from exc
-        if secret:
-            known_secrets.append(secret)
     token = (env.get(ENV_TOKEN) or "").strip()
-    if token:
-        known_secrets.append(token)
     user = (env.get(ENV_USER) or "").strip()
-    if user:
-        known_secrets.append(user)
+    known_secrets = expand_credential_secrets(
+        username=user, token=token, api_key=api_key
+    )
 
-    global _ACTIVE_CAUSE_SECRETS
+    # Prefer explicit secrets_list threading; keep a process-local fallback
+    # only for nested helpers that cannot take an extra argument yet.
+    global _ACTIVE_CAUSE_SECRETS, _ACTIVE_DEBUG
     previous_secrets = _ACTIVE_CAUSE_SECRETS
-    _ACTIVE_CAUSE_SECRETS = tuple(known_secrets)
+    previous_debug = _ACTIVE_DEBUG
+    _ACTIVE_CAUSE_SECRETS = known_secrets
+    _ACTIVE_DEBUG = bool(debug)
     try:
         return _run_live_review_body(
             config=config,
@@ -775,10 +795,12 @@ def run_live_review(
             environ=environ,
             adapters=adapters,
             run_id=run_id,
-            known_secrets=tuple(known_secrets),
+            known_secrets=known_secrets,
+            debug=bool(debug),
         )
     finally:
         _ACTIVE_CAUSE_SECRETS = previous_secrets
+        _ACTIVE_DEBUG = previous_debug
 
 
 def _run_live_review_body(
@@ -799,6 +821,7 @@ def _run_live_review_body(
     adapters=None,  # type: Optional[LiveReviewAdapters]
     run_id="",  # type: str
     known_secrets=(),  # type: Tuple[str, ...]
+    debug=False,  # type: bool
 ):
     # type: (...) -> ReviewReport
     env = os.environ if environ is None else environ
@@ -1003,6 +1026,7 @@ def _run_live_review_body(
         safety_margin_tokens=knowledge.safety_margin_tokens,
         safety_margin_ratio=selected.model.safety_margin_ratio,
         known_secrets=tuple(known_secrets),
+        debug=bool(debug),
     )
     return engine.run(
         review,

@@ -256,6 +256,22 @@ class DoctorCliSuiteTests(unittest.TestCase):
         self.assertIn("usage_completion_tokens=unavailable", detail)
         self.assertIn("reasoning_present=false", detail)
 
+    def test_llm_check_detail_redacts_known_secrets(self) -> None:
+        secret = "doctor-detail-secret-value"
+        report = DoctorReport(
+            mode="live",
+            ok=False,
+            detail="failed Authorization: Bearer {0}".format(secret),
+            actual_model="m-{0}".format(secret),
+            request_id="r-{0}".format(secret),
+            finish_reason="error",
+            usage=Usage(),
+            trusted_diagnostic="cause token={0}".format(secret),
+        )
+        detail = _llm_check_detail(report, secrets_list=(secret,))
+        self.assertNotIn(secret, detail)
+        self.assertIn("***", detail)
+
 
 if __name__ == "__main__":
     unittest.main()

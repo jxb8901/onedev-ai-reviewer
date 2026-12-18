@@ -179,11 +179,56 @@ _IDENTIFIER_UNSAFE = re.compile(r"[^A-Za-z0-9._:/-]")
 _KEY_SAFE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 _SECRET_PATTERNS = (
+    # Scheme-aware: redact the credential after Bearer/Basic, not only the
+    # scheme word. Avoid a generic "Authorization: \S+" pattern — it would
+    # re-match "Basic" after the Basic rule and leave the encoded value.
     re.compile(r"(?i)(authorization\s*:\s*bearer\s+)\S+"),
-    re.compile(r"(?i)(authorization\s*:\s*)\S+"),
+    re.compile(r"(?i)(authorization\s*:\s*basic\s+)\S+"),
+    re.compile(r"(?i)(authorization\s*:\s*)(?!(?:bearer|basic)\b)\S+"),
     re.compile(r"(?i)((?:api[_-]?key|token|password|secret|passwd)\s*[=:]\s*)\S+"),
     re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._\-+/=]{8,}"),
+    re.compile(r"(?i)(basic\s+)[A-Za-z0-9+/]+=*"),
 )
+
+
+def expand_credential_secrets(
+    secrets_list=None,  # type: Optional[Sequence[str]]
+    *,
+    username="",  # type: str
+    token="",  # type: str
+    api_key="",  # type: str
+):
+    # type: (...) -> Tuple[str, ...]
+    """Deduplicate known secrets and add HTTP Basic encodings.
+
+    OneDev uses ``Authorization: Basic base64(username:token)``. Callers
+    that only register the raw username/token must also register the
+    encoded forms so cause/traceback text cannot leak them.
+    """
+    import base64
+
+    out = []  # type: List[str]
+    seen = set()  # type: set
+
+    def add(value):
+        # type: (object) -> None
+        if isinstance(value, str) and value and value not in seen:
+            seen.add(value)
+            out.append(value)
+
+    for item in secrets_list or ():
+        add(item)
+    add(username)
+    add(token)
+    add(api_key)
+    user = username if isinstance(username, str) else ""
+    tok = token if isinstance(token, str) else ""
+    if user and tok:
+        pair = "{0}:{1}".format(user, tok)
+        add(pair)
+        encoded = base64.b64encode(pair.encode("utf-8")).decode("ascii")
+        add(encoded)
+    return tuple(out)
 
 
 def new_run_id() -> str:
