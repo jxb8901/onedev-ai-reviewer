@@ -319,10 +319,48 @@ class SimulatedAdapterTest(unittest.TestCase):
                     raise e
 
                 with self.assertRaises(LLMTimeoutError) as ctx:
-                    simulated(transport).complete(request())
+                    simulated(transport, timeout_seconds=5).complete(request())
                 self.assertNotIn(SECRET, str(ctx.exception))
                 self.assertNotIn(SECRET, ctx.exception.diagnostic())
                 self.assertIs(ctx.exception.__cause__, error)
+                self.assertEqual(ctx.exception.timeout_seconds, 5.0)
+                self.assertIsNotNone(ctx.exception.elapsed_ms)
+                self.assertEqual(ctx.exception.retries, 0)
+                self.assertIn(
+                    ctx.exception.timeout_kind, ("connect", "read", "unknown")
+                )
+                self.assertIn("timeout_seconds=5.0", ctx.exception.diagnostic())
+                self.assertIn("retries=0", ctx.exception.diagnostic())
+                public = ctx.exception.public_dict()
+                self.assertEqual(public.get("timeout_seconds"), 5.0)
+                self.assertEqual(public.get("retries"), 0)
+
+    def test_timeout_kind_connect_vs_read_when_signalled(self):
+        from oar.http import classify_timeout_kind
+
+        self.assertEqual(
+            classify_timeout_kind(TimeoutError("connect timed out")),
+            "connect",
+        )
+        self.assertEqual(
+            classify_timeout_kind(
+                urllib.error.URLError(TimeoutError("The read operation timed out"))
+            ),
+            "read",
+        )
+        self.assertEqual(
+            classify_timeout_kind(TimeoutError("timed out")),
+            "unknown",
+        )
+
+        def transport(body, timeout):
+            raise TimeoutError("Connection timed out to gateway")
+
+        with self.assertRaises(LLMTimeoutError) as ctx:
+            simulated(transport, timeout_seconds=7).complete(request())
+        self.assertEqual(ctx.exception.timeout_kind, "connect")
+        self.assertEqual(ctx.exception.timeout_seconds, 7.0)
+        self.assertEqual(ctx.exception.retries, 0)
 
     def test_http_and_transport_errors_normalized_without_raw_text(self):
         errors = [

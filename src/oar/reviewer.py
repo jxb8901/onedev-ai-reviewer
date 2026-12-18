@@ -976,11 +976,25 @@ class ReviewEngine:
             extra["finish_reason"] = finish_reason
         if budget_extra:
             extra.update(budget_extra)
+        # Prefer the LLM/HTTP request elapsed time when present so operators
+        # can compare against the configured timeout_seconds.
+        duration_ms = None  # type: Optional[int]
+        for source in (cause, exc):
+            elapsed = getattr(source, "elapsed_ms", None)
+            if (
+                elapsed is not None
+                and not isinstance(elapsed, bool)
+                and isinstance(elapsed, int)
+                and elapsed >= 0
+            ):
+                duration_ms = elapsed
+                break
         record = session.record_exception(
             exc.stage,
             cause,
             status=exc.status,
             message=str(exc),
+            duration_ms=duration_ms,
             extra=extra or None,
         )
         if record.http_status is None and exc.http_status is not None:

@@ -133,6 +133,12 @@ EXTRA_PUBLIC_KEYS = frozenset(
         "limit_count",
         "actual_chars",
         "limit_chars",
+        # LLM/HTTP timeout diagnostics (no bodies; retries documents
+        # fail-closed single-attempt policy).
+        "timeout_seconds",
+        "elapsed_ms",
+        "timeout_kind",
+        "retries",
     }
 )
 EXTRA_TRUSTED_KEYS = EXTRA_PUBLIC_KEYS | frozenset(
@@ -847,6 +853,10 @@ class DiagnosticReport:
                 "pruned_optional",
                 "mandatory_overflow",
                 "expanded",
+                "timeout_seconds",
+                "elapsed_ms",
+                "timeout_kind",
+                "retries",
             ):
                 if key in extra and extra[key] is not None:
                     parts.append("{0}={1}".format(key, extra[key]))

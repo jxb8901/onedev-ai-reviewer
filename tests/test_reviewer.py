@@ -169,6 +169,31 @@ class ReviewEngineTests(unittest.TestCase):
         assert report.error is not None
         self.assertIsInstance(report.error.__cause__, RuntimeError)
 
+    def test_llm_timeout_diagnostics_expose_timeout_and_elapsed(self) -> None:
+        err = LLMTimeoutError(
+            "gateway request timed out",
+            run_id="r",
+            model="qwen",
+            timeout_seconds=60.0,
+            elapsed_ms=60117,
+            timeout_kind="unknown",
+            retries=0,
+        )
+        report = ReviewEngine(MockLLMClient(error=err)).run(
+            make_input(), model="qwen"
+        )
+        self.assertIs(report.status, ExecutionStatus.FAILED)
+        text = report.render_diagnostics()
+        self.assertIn("timeout_seconds=60.0", text)
+        self.assertIn("elapsed_ms=60117", text)
+        self.assertIn("timeout_kind=unknown", text)
+        self.assertIn("retries=0", text)
+        self.assertIn("stage=llm.transport", text)
+        stage = report.diagnostics.stages[-1]
+        self.assertEqual(stage.duration_ms, 60117)
+        self.assertEqual(stage.extra.get("timeout_seconds"), 60.0)
+        self.assertEqual(stage.extra.get("retries"), 0)
+
     def test_llm_error_never_no_findings_and_cause_preserved(self) -> None:
         llm = MockLLMClient(
             error=LLMTimeoutError("timed out", run_id="r", model="qwen")

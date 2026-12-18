@@ -168,6 +168,10 @@ class LLMError(Exception):
         request_id: str = "",
         finish_reason: str = "",
         http_status: Optional[int] = None,
+        timeout_seconds: Optional[float] = None,
+        elapsed_ms: Optional[int] = None,
+        timeout_kind: str = "",
+        retries: Optional[int] = None,
     ) -> None:
         super().__init__(message)
         self.run_id = run_id if isinstance(run_id, str) else ""
@@ -176,6 +180,42 @@ class LLMError(Exception):
         self.request_id = request_id if isinstance(request_id, str) else ""
         self.finish_reason = finish_reason if isinstance(finish_reason, str) else ""
         self.http_status = http_status
+        self.timeout_seconds = (
+            float(timeout_seconds)
+            if (
+                timeout_seconds is not None
+                and not isinstance(timeout_seconds, bool)
+                and isinstance(timeout_seconds, (int, float))
+                and math.isfinite(float(timeout_seconds))
+                and float(timeout_seconds) > 0
+            )
+            else None
+        )
+        self.elapsed_ms = (
+            int(elapsed_ms)
+            if (
+                elapsed_ms is not None
+                and not isinstance(elapsed_ms, bool)
+                and isinstance(elapsed_ms, int)
+                and elapsed_ms >= 0
+            )
+            else None
+        )
+        kind = timeout_kind if isinstance(timeout_kind, str) else ""
+        kind = kind.strip().lower()
+        if kind not in ("", "connect", "read", "unknown"):
+            kind = "unknown"
+        self.timeout_kind = kind
+        self.retries = (
+            int(retries)
+            if (
+                retries is not None
+                and not isinstance(retries, bool)
+                and isinstance(retries, int)
+                and retries >= 0
+            )
+            else None
+        )
 
     def diagnostic(self) -> str:
         parts = [f"stage={self.stage}", f"error={type(self).__name__}"]
@@ -185,7 +225,35 @@ class LLMError(Exception):
                 parts.append(f"{name}={value}")
         if self.http_status is not None:
             parts.append(f"http_status={self.http_status}")
+        if self.timeout_seconds is not None:
+            parts.append("timeout_seconds={0}".format(self.timeout_seconds))
+        if self.elapsed_ms is not None:
+            parts.append("elapsed_ms={0}".format(self.elapsed_ms))
+        if self.timeout_kind:
+            parts.append("timeout_kind={0}".format(self.timeout_kind))
+        if self.retries is not None:
+            parts.append("retries={0}".format(self.retries))
         return " ".join(parts)
+
+    def public_dict(self):
+        # type: () -> Dict[str, object]
+        out = {
+            "stage": self.stage,
+            "error": type(self).__name__,
+        }  # type: Dict[str, object]
+        if self.http_status is not None:
+            out["http_status"] = self.http_status
+        if self.finish_reason:
+            out["finish_reason"] = self.finish_reason
+        if self.timeout_seconds is not None:
+            out["timeout_seconds"] = self.timeout_seconds
+        if self.elapsed_ms is not None:
+            out["elapsed_ms"] = self.elapsed_ms
+        if self.timeout_kind:
+            out["timeout_kind"] = self.timeout_kind
+        if self.retries is not None:
+            out["retries"] = self.retries
+        return out
 
 
 class MalformedResponseError(LLMError):
@@ -470,6 +538,7 @@ class SimulatedGatewayClient:
             body_obj["temperature"] = request.temperature
         started = time.monotonic()
         try:
+            # Single attempt only — no automatic retries on timeout/transport.
             result = self._transport(
                 json.dumps(body_obj).encode(), self._timeout
             )
@@ -478,7 +547,16 @@ class SimulatedGatewayClient:
             # text there) but chain the original as __cause__ so trusted
             # local diagnostics keep the cause and stack.
             if _is_timeout(exc):
-                raise LLMTimeoutError("gateway request timed out", **ctx) from exc
+                from oar.http import classify_timeout_kind
+
+                raise LLMTimeoutError(
+                    "gateway request timed out",
+                    timeout_seconds=self._timeout,
+                    elapsed_ms=int((time.monotonic() - started) * 1000),
+                    timeout_kind=classify_timeout_kind(exc),
+                    retries=0,
+                    **ctx,
+                ) from exc
             if isinstance(exc, http.client.HTTPException):
                 raise LLMTransportError(
                     "gateway HTTP transport failed", **ctx
@@ -669,17 +747,45 @@ class OpenAICompatibleClient(object):
             "Authorization": "Bearer {0}".format(self._config.api_key),
         }
         started = time.monotonic()
+        configured_timeout = float(self._config.timeout_seconds)
+
+        def _timeout_kwargs(exc):
+            # type: (BaseException) -> Dict[str, object]
+            from oar.http import classify_timeout_kind
+
+            elapsed_ms = int((time.monotonic() - started) * 1000)
+            kind = getattr(exc, "timeout_kind", None)
+            if not isinstance(kind, str) or not kind:
+                kind = classify_timeout_kind(exc)
+            timeout_s = getattr(exc, "timeout_s", None)
+            if timeout_s is None:
+                timeout_s = configured_timeout
+            elapsed = getattr(exc, "elapsed_ms", None)
+            if (
+                elapsed is None
+                or isinstance(elapsed, bool)
+                or not isinstance(elapsed, int)
+            ):
+                elapsed = elapsed_ms
+            return {
+                "timeout_seconds": float(timeout_s),
+                "elapsed_ms": int(elapsed),
+                "timeout_kind": kind,
+                "retries": 0,
+            }
+
         try:
             # Raw bytes: let parse_chat_response own JSON/malformed handling
             # so a 200 with bad JSON is MalformedResponseError, not HTTP.
             # Preserve the actual HTTP status from the shared transport.
+            # Single attempt only — no automatic retries on timeout/transport.
             result = request_json(
                 "POST",
                 self._config.chat_url,
                 self._opener,
                 headers=headers,
                 body=body_obj,
-                timeout_s=float(self._config.timeout_seconds),
+                timeout_s=configured_timeout,
                 max_response_bytes=MAX_RESPONSE_BYTES,
                 expect_json=False,
                 stage="llm.transport",
@@ -687,7 +793,9 @@ class OpenAICompatibleClient(object):
             status = int(result.status)
             raw = result.body
         except HttpTimeoutError as exc:
-            raise LLMTimeoutError("gateway request timed out", **ctx) from exc
+            raise LLMTimeoutError(
+                "gateway request timed out", **dict(ctx, **_timeout_kwargs(exc))
+            ) from exc
         except HttpRedirectError as exc:
             raise LLMHttpError(
                 "gateway returned a non-success HTTP status",
@@ -705,11 +813,17 @@ class OpenAICompatibleClient(object):
                 getattr(exc, "__cause__", None) is not None
                 and _is_timeout(exc.__cause__)
             ):
-                raise LLMTimeoutError("gateway request timed out", **ctx) from exc
+                raise LLMTimeoutError(
+                    "gateway request timed out",
+                    **dict(ctx, **_timeout_kwargs(exc)),
+                ) from exc
             raise LLMTransportError("gateway transport failed", **ctx) from exc
         except Exception as exc:
             if _is_timeout(exc):
-                raise LLMTimeoutError("gateway request timed out", **ctx) from exc
+                raise LLMTimeoutError(
+                    "gateway request timed out",
+                    **dict(ctx, **_timeout_kwargs(exc)),
+                ) from exc
             if isinstance(exc, http.client.HTTPException):
                 raise LLMTransportError(
                     "gateway HTTP transport failed", **ctx
@@ -896,6 +1010,16 @@ def format_llm_diagnostic(
             lines.append(
                 "request_id: {0}".format(_display_identifier(exc.request_id))
             )
+        if getattr(exc, "timeout_seconds", None) is not None:
+            lines.append(
+                "timeout_seconds: {0}".format(exc.timeout_seconds)
+            )
+        if getattr(exc, "elapsed_ms", None) is not None:
+            lines.append("elapsed_ms: {0}".format(exc.elapsed_ms))
+        if getattr(exc, "timeout_kind", None):
+            lines.append("timeout_kind: {0}".format(exc.timeout_kind))
+        if getattr(exc, "retries", None) is not None:
+            lines.append("retries: {0}".format(exc.retries))
     else:
         lines.append(
             "error: {0}".format(
@@ -914,6 +1038,11 @@ def format_llm_diagnostic(
                 )
             )
         lines.append("method: POST")
+        cfg_timeout = getattr(cfg, "timeout_seconds", None)
+        if cfg_timeout is not None and getattr(
+            exc, "timeout_seconds", None
+        ) is None:
+            lines.append("timeout_seconds: {0}".format(cfg_timeout))
         verify = getattr(cfg, "verify_tls", None)
         ca_file = getattr(cfg, "ca_file", None)
         level = getattr(cfg, "tls_security_level", None)
