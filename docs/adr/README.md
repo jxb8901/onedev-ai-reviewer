@@ -25,7 +25,7 @@ Approved baseline; implementation details and feasibility remain subject to test
 ## ADR-004: Gateway adapter
 **Status:** Accepted
 
-**Decision:** Model-independent interface; mock first; actual protocol verified before live adapter.
+**Decision:** Model-independent interface; mock plus single OpenAI-compatible non-streaming adapter. Operator curl success supports protocol choice; Python live acceptance remains pending. See ADR-019.
 
 **Consequence:** Keep the implementation within the approved baseline; verify relevant failure modes and document limitations before release.
 
@@ -126,3 +126,10 @@ Approved baseline; implementation details and feasibility remain subject to test
 **Decision:** Aliases and explicit precedence; actual model attribution; shared PR memory; optional fallback and second opinion.
 
 **Consequence:** Keep the implementation within the approved baseline; verify relevant failure modes and document limitations before release.
+
+## ADR-019: Legacy runtime and configurable HTTPS transport
+**Status:** Accepted
+
+**Decision:** RHEL 8.10, Python 3.6.8, Git 2.43.7, distribution OpenSSL 1.1.1k; stdlib-only runtime, ordinary-user offline installation, no bundled interpreter. Independent per-service SSL contexts; verification on by default, custom CA supported, explicit approved verify=false and optional security level, warnings in doctor/logs, no automatic downgrade or OS policy change. Never forward credentials across origins. Single OpenAI-compatible adapter with configurable endpoint, per-alias credentials and no model discovery dependency.
+
+**Consequence:** Actual Python 3.6.8 tests and maintained Python tests required; vendor security patch status and live integration must be verified. Initial context/output configuration is not a verified service limit. Track #29; no private deployment data in public repository.
