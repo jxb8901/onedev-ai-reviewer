@@ -9,8 +9,8 @@ accidental secrets) are never included.
 
 Usage (from repository root)::
 
-    python3 packaging/build_offline_tarball.py
-    python3 packaging/build_offline_tarball.py --version 0.1.0-rc1
+    python3 packaging/build_offline_tarball.py --version 0.1.0-ci
+    SOURCE_COMMIT=$(git rev-parse HEAD) python3 packaging/build_offline_tarball.py --acceptance
 """
 
 from typing import FrozenSet, List, Optional, Set, Tuple
@@ -18,6 +18,7 @@ from typing import FrozenSet, List, Optional, Set, Tuple
 import argparse
 import hashlib
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -122,7 +123,9 @@ def _assert_dirty_override_allowed(version: str) -> None:
         )
 
 
-def _assert_verified_tracked_commit(version: str) -> Tuple[str, bool]:
+def _assert_verified_tracked_commit(
+    version: str, *, acceptance: bool = False
+) -> Tuple[str, bool]:
     """Require HEAD and a clean index/worktree for tracked files.
 
     Untracked files are ignored here (they are already excluded by
@@ -145,6 +148,8 @@ def _assert_verified_tracked_commit(version: str) -> Tuple[str, bool]:
         raise SystemExit("git rev-parse HEAD returned empty")
 
     env_commit = os.environ.get("SOURCE_COMMIT", "").strip()
+    if acceptance and not env_commit:
+        raise SystemExit("operator acceptance requires SOURCE_COMMIT")
     if env_commit and env_commit != head:
         raise SystemExit(
             f"SOURCE_COMMIT={env_commit} does not match HEAD={head}; "
@@ -153,6 +158,8 @@ def _assert_verified_tracked_commit(version: str) -> Tuple[str, bool]:
 
     dirty_override = _dirty_override_requested()
     if dirty_override:
+        if acceptance:
+            raise SystemExit("operator acceptance forbids dirty override")
         _assert_dirty_override_allowed(version)
         return head, True
 
@@ -176,6 +183,8 @@ def _assert_verified_tracked_commit(version: str) -> Tuple[str, bool]:
     except (OSError, subprocess.SubprocessError) as exc:
         raise SystemExit(f"git status failed: {exc}") from exc
     dirty = [p for p in porcelain.stdout.decode("utf-8").split("\0") if p]
+    if acceptance and dirty:
+        raise SystemExit("operator acceptance requires a clean tracked checkout")
     # Only fail when a dirty tracked path is allowlisted for the archive.
     offending: List[str]= []
     for entry in dirty:
@@ -264,6 +273,7 @@ def _stage_package(
     source_commit: str,
     *,
     dirty_override: bool = False,
+    acceptance: bool = False,
 ) -> None:
     if stage_root.exists():
         shutil.rmtree(stage_root)
@@ -299,6 +309,11 @@ def _stage_package(
         f"evidence={evidence}\n"
         "note=live OneDev/gateway contracts unverified\n"
     )
+    if acceptance:
+        provenance += (
+            "purpose=operator_acceptance\n"
+            f"acceptance_document=docs/acceptance/{version}.md\n"
+        )
     (stage_root / "PACKAGE_META.txt").write_text(provenance, encoding="utf-8")
 
     if version != runtime_version:
@@ -340,18 +355,52 @@ def _tar_filter(tarinfo: tarfile.TarInfo) -> Optional[tarfile.TarInfo]:
     return tarinfo
 
 
-def build(version: str, dist_dir: Path) -> Path:
+def _check_acceptance_identity(version: str) -> None:
+    """Check a designated handoff before creating any archive."""
+    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:\.dev[0-9]+|[-.]?rc[0-9]+)?", version):
+        raise SystemExit("invalid operator acceptance version")
+    if version != _read_version(None) or version != _read_runtime_version():
+        raise SystemExit("operator acceptance VERSION/runtime/archive mismatch")
+    rel = "docs/acceptance/{}.md".format(version)
+    tracked = set(_selected_tracked_files())
+    if rel not in tracked or "CHANGELOG.md" not in tracked:
+        raise SystemExit("operator acceptance requires tracked guide and changelog")
+    guide = (REPO_ROOT / rel).read_text(encoding="utf-8")
+    if (
+        not guide.startswith("# OAR {} Manual Acceptance\n".format(version))
+        or "## Acceptance checklist" not in guide
+        or "## Sign-off" not in guide
+        or "| ID |" not in guide
+        or "| PENDING |" not in guide
+    ):
+        raise SystemExit("operator acceptance guide identity/checklist missing")
+    changelog = (REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    if "## [{}]".format(version) not in changelog:
+        raise SystemExit("operator acceptance requires matching changelog version")
+
+
+def build(version: str, dist_dir: Path, *, acceptance: bool = False) -> Path:
     dist_dir.mkdir(parents=True, exist_ok=True)
     archive_stem = f"oar-{version}-linux"
     stage_root = dist_dir / archive_stem
     archive_path = dist_dir / f"{archive_stem}.tar.gz"
-    source_commit, dirty_override = _assert_verified_tracked_commit(version)
+    sums_path = dist_dir / f"{archive_stem}.tar.gz.sha256"
+    if acceptance:
+        _check_acceptance_identity(version)
+        if any(p.exists() or p.is_symlink() for p in (stage_root, archive_path, sums_path)):
+            raise SystemExit("operator acceptance refuses to overwrite existing output")
+    elif (REPO_ROOT / "docs" / "acceptance" / (version + ".md")).is_file():
+        raise SystemExit("versioned operator package requires --acceptance")
+    source_commit, dirty_override = _assert_verified_tracked_commit(
+        version, acceptance=acceptance
+    )
 
     _stage_package(
         stage_root,
         version,
         source_commit,
         dirty_override=dirty_override,
+        acceptance=acceptance,
     )
 
     if archive_path.exists():
@@ -360,7 +409,6 @@ def build(version: str, dist_dir: Path) -> Path:
         _add_to_tar(tar, stage_root, archive_stem)
 
     checksum = _sha256_file(archive_path)
-    sums_path = dist_dir / f"{archive_stem}.tar.gz.sha256"
     sums_path.write_text(
         f"{checksum}  {archive_path.name}\n", encoding="utf-8"
     )
@@ -382,12 +430,16 @@ def main(argv: Optional[List[str]]= None) -> int:
         default=REPO_ROOT / "dist",
         help="output directory (default: ./dist)",
     )
+    parser.add_argument(
+        "--acceptance", action="store_true",
+        help="strict versioned operator package; requires SOURCE_COMMIT and guide",
+    )
     args = parser.parse_args(argv)
     version = _read_version(args.version)
     if "/" in version or "\\" in version or version in (".", ".."):
         print("error: invalid version token", file=sys.stderr)
         return 2
-    archive = build(version, args.dist_dir.resolve())
+    archive = build(version, args.dist_dir.resolve(), acceptance=args.acceptance)
     sums = archive.with_name(archive.name + ".sha256")
     print(f"wrote {archive}")
     print(f"wrote {sums}")
