@@ -200,7 +200,8 @@ jobs:
           cmp "docs/acceptance/$VERSION_ID.md" "$pkg/docs/acceptance/$VERSION_ID.md"
           bash "$pkg/install.sh" --prefix "$installed/runtime" --config-dir "$installed/config" --data-dir "$installed/data" --log-dir "$installed/log" --bin-dir "$installed/bin"
           test "$("$installed/bin/oar" --version)" = "oar $VERSION_ID"
-          "$installed/bin/oar" doctor --check prereq --check config --check llm --llm mock --config "$installed/config/config.json"
+          # Fresh installer intentionally ships config.example.json, not config.json.
+          "$installed/bin/oar" doctor --check prereq --check config --check llm --llm mock --config "$installed/config/config.example.json"
           cmp "docs/acceptance/$VERSION_ID.md" "$installed/runtime/docs/acceptance/$VERSION_ID.md"
           # The artifact contains only the archive, checksum, matching guide.
           mkdir -p "$RUNNER_TEMP/oar-acceptance-delivery"
