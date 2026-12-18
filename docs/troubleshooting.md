@@ -24,7 +24,9 @@ error or live-LLM unverified.
 | `INCOMPLETE` before LLM | Truncated/empty/unlabelled diff, oversized input, knowledge budget | Supply complete evidence; reduce knowledge; see [review-engine.md](review-engine.md) |
 | `FAILED` + `UNDETERMINED` | Invalid model JSON, timeout, publisher error | Do not treat as no findings; check diagnostics |
 | `STALE` on publish | Source/target SHA moved | Re-run against current SHAs |
-| `--publish` fails closed | No OAR-09 publisher wired in CLI | Dry-run only until publisher lands (#10) |
+| Synthetic `--publish` refused | Mock path must not write to OneDev (#33) | Use live `review --repo … --publish` |
+| Live review missing credentials | `OAR_ONEDEV_*` or model `api_key_env` unset | Set trusted env vars; never put secrets in JSON |
+| Ambiguous publish failure | Timeout/5xx after comment may exist | Search PR for idempotency marker; do not blind-retry |
 | Secret appears in logs | Bug | Stop; file issue; never commit the log |
 
 ## Installation

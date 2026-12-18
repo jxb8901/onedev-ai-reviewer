@@ -25,11 +25,16 @@ Foundation work toward v0.1.0-rc1 (issues #12 / OAR-11, #29 runtime baseline).
   Decimal-exact ceiling/margin, unified `max_output_tokens` + reasoning
   reserve (cross-validated with knowledge), optional usage, and doctor
   wiring of trusted per-service TLS (OAR-29 review follow-up).
+- Live PR review CLI integration (#33): project + PR + trusted `--repo`,
+  OneDev/Git identity and verified merge-base diff, OpenAI client,
+  adaptive budget, CommentPublisher + SHA recheck, dry-run default and
+  explicit `--publish`; synthetic mock path stays separate and never
+  publishes to OneDev; synthetic HTTP/Git CLI E2E acceptance.
 
 ### Notes
 
-- Formal GitHub prerelease `v0.1.0-rc1` waits until packaging lands and a
-  maintainer publishes the asset (OAR-09 publisher is on main). Mock
-  evidence alone is not a production release.
+- Formal GitHub prerelease `v0.1.0-rc1` waits until blocking fixes
+  (including #32) land and a maintainer publishes the asset. Mock /
+  synthetic evidence alone is not a production release.
 - Live gateway protocol and OneDev REST contracts are **unverified**.
-  Live Python completion / PR comment write remain #13 manual acceptance.
+  Operator live acceptance remains #13.

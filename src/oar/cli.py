@@ -4,13 +4,11 @@ Subcommands are added only by the issues that implement them: OAR-02
 adds ``onedev-probe``, OAR-03 adds ``doctor`` for the LLM gateway probe,
 OAR-04 adds ``git-diff``, OAR-05 adds trusted configuration/model-alias
 selection to ``doctor``, OAR-06 adds ``diagnostics-demo``, OAR-07 adds
-``review`` (minimal dry-run-by-default engine; mock LLM until the gateway
-protocol is verified; ``--publish`` fails closed in the CLI until a
-publisher/SHA provider is wired — OAR-09 ``CommentPublisher`` exists as
-a library), OAR-08 adds ``validate-result``, OAR-09 adds the publisher
-library, OAR-10 adds ``knowledge-load``, and OAR-11 expands ``doctor``
-with prerequisites, config and optional OneDev checks plus offline
-packaging.
+``review`` (synthetic mock path), OAR-08 adds ``validate-result``,
+OAR-09 adds the publisher library, OAR-10 adds ``knowledge-load``,
+OAR-11 expands ``doctor`` with prerequisites, config and optional OneDev
+checks plus offline packaging, and #33 wires live ``review`` (project +
+PR number, trusted config/model, dry-run default, explicit ``--publish``).
 """
 
 
@@ -65,6 +63,7 @@ from oar.knowledge import (
 )
 from oar.reviewer import MAX_DIFF_BYTES, ReviewEngine, ReviewInput
 from oar.doctor import CHECK_NAMES, run_doctor_suite
+from oar.live_review import LiveReviewAdapters, LiveReviewError, run_live_review
 from oar.llm import MockLLMClient
 from oar.result import (
     FIXTURE_NAMES,
@@ -430,39 +429,63 @@ def build_parser() -> argparse.ArgumentParser:
 
     review = subparsers.add_parser(
         "review",
-        help="run one advisory review (dry-run, mock LLM; OAR-07)",
+        help=(
+            "run one advisory review: live (project+PR) or synthetic "
+            "mock (explicit SHAs/diff); dry-run default (#33)"
+        ),
         description=(
-            "Orchestrate PR description, immutable diff, knowledge and "
-            "the LLM into one advisory review. Dry-run is the default "
-            "and nothing is published. The LLM is the synthetic mock "
-            "until the gateway protocol is verified. --publish is "
-            "explicit-only and fails closed in the CLI until a publisher "
-            "and SHA provider are wired (OAR-09 CommentPublisher exists "
-            "as a library; see docs/publisher.md)."
+            "Orchestrate PR identity, immutable merge-base diff, "
+            "knowledge and the LLM into one advisory review. Dry-run is "
+            "the default (no OneDev writes). Live mode takes --project, "
+            "--pr-number and --repo; resolves SHAs via OneDev+Git and "
+            "uses the OpenAI-compatible adapter from trusted config. "
+            "Synthetic mode requires explicit --source-sha/--target-sha/"
+            "--merge-base-sha/--diff-file and the mock LLM; it never "
+            "publishes to OneDev. Explicit --publish is live-only and "
+            "creates at most one attributed comment after a SHA recheck."
         ),
     )
     review.add_argument("--project", required=True, help="project path")
     review.add_argument("--pr-number", required=True, type=int, help="PR number")
-    review.add_argument("--title", default="", help="PR title (untrusted data)")
     review.add_argument(
-        "--description", default="", help="PR description (untrusted data)"
+        "--repo",
+        type=Path,
+        default=None,
+        help=(
+            "trusted local Git repository path (required for live mode; "
+            "never checks out reviewed commits)"
+        ),
     )
-    review.add_argument("--source-sha", required=True, help="source/head commit id")
-    review.add_argument("--target-sha", required=True, help="target commit id")
+    review.add_argument("--title", default="", help="PR title (synthetic mode)")
     review.add_argument(
-        "--merge-base-sha", required=True, help="merge-base commit id"
+        "--description", default="", help="PR description (synthetic mode)"
+    )
+    review.add_argument(
+        "--source-sha",
+        default=None,
+        help="source/head commit id (synthetic mode only)",
+    )
+    review.add_argument(
+        "--target-sha",
+        default=None,
+        help="target commit id (synthetic mode only)",
+    )
+    review.add_argument(
+        "--merge-base-sha",
+        default=None,
+        help="merge-base commit id (synthetic mode only)",
     )
     review.add_argument(
         "--diff-file",
         type=Path,
-        required=True,
-        help="file containing the merge-base unified diff (bounded read)",
+        default=None,
+        help="merge-base unified diff file (synthetic mode only)",
     )
     review.add_argument(
         "--changed-path",
         action="append",
         default=[],
-        help="changed path (repeatable)",
+        help="changed path (repeatable; synthetic mode)",
     )
     review.add_argument("--model", default=None, help="explicit model alias")
     review.add_argument("--config", default=None, help="trusted JSON config path")
@@ -490,9 +513,28 @@ def build_parser() -> argparse.ArgumentParser:
         "--publish",
         action="store_true",
         help=(
-            "explicitly request publication (fails closed in CLI: "
-            "publisher/SHA provider not wired yet)"
+            "explicitly publish one advisory PR comment (live mode only; "
+            "dry-run is the default and performs no writes)"
         ),
+    )
+    review.add_argument(
+        "--allow-http",
+        action="store_true",
+        help=(
+            "allow http:// OneDev base URL for live mode (lab only; "
+            "no silent TLS downgrade)"
+        ),
+    )
+    review.add_argument(
+        "--git",
+        default="git",
+        help="trusted git executable for live mode (default: git)",
+    )
+    review.add_argument(
+        "--timeout",
+        type=float,
+        default=30.0,
+        help="OneDev HTTP timeout in seconds for live mode (default: 30)",
     )
     review.add_argument(
         "--knowledge-root",
@@ -825,7 +867,118 @@ def _run_knowledge_load(args: argparse.Namespace) -> int:
     return 0
 
 
-def _run_review(args: argparse.Namespace) -> int:
+# Test-only injection for synthetic HTTP/Git CLI E2E (#33). Production
+# CLI leaves this None; never set from untrusted PR content.
+_LIVE_ADAPTERS_FOR_TESTS = None  # type: Optional[LiveReviewAdapters]
+
+
+def _synthetic_review_requested(args: argparse.Namespace) -> bool:
+    return any(
+        getattr(args, name) is not None
+        for name in (
+            "source_sha",
+            "target_sha",
+            "merge_base_sha",
+            "diff_file",
+        )
+    )
+
+
+def _emit_review_side_channel(
+    config,  # type: Config
+    selected,  # type: Any
+    report,  # type: Any
+    *,
+    publish,  # type: bool
+    mode_label,  # type: str
+    diff_evidence,  # type: str
+    provider=None,  # type: Any
+):
+    # type: (...) -> None
+    sys.stderr.write(
+        "config_source: {0}\n".format(
+            display_identifier(config.source, limit=200)
+        )
+    )
+    sys.stderr.write(
+        "model_alias: {0} (selection: {1})\n".format(
+            display_identifier(selected.alias),
+            display_identifier(selected.source),
+        )
+    )
+    sys.stderr.write(
+        "review_mode: {0}\n".format(display_identifier(mode_label))
+    )
+    sys.stderr.write(
+        "dry_run: {0}\n".format("false" if publish else "true")
+    )
+    # Diff evidence labels are operator-facing provenance strings from
+    # trusted CLI/engine code (not free-form PR text). Keep spaces/punct
+    # readable; still bound length for log safety.
+    evidence = diff_evidence if isinstance(diff_evidence, str) else ""
+    if len(evidence) > 200:
+        evidence = evidence[:200]
+    sys.stderr.write("diff_evidence: {0}\n".format(evidence))
+    if provider is not None and getattr(provider, "last_manifest", None) is not None:
+        manifest = provider.last_manifest
+        sys.stderr.write(
+            "knowledge_selected={0} knowledge_skipped={1} "
+            "knowledge_digest={2}\n".format(
+                len(manifest.selected),
+                len(manifest.skipped),
+                manifest.content_digest,
+            )
+        )
+        for skip in manifest.skipped:
+            est = (
+                str(skip.estimated_bytes)
+                if skip.estimated_bytes is not None
+                else "-"
+            )
+            sys.stderr.write(
+                "knowledge_skip path={0} reason={1} estimated_bytes={2}\n".format(
+                    skip.path, skip.reason, est
+                )
+            )
+    elif report.knowledge_skipped:
+        sys.stderr.write(
+            "knowledge_skipped={0}\n".format(",".join(report.knowledge_skipped))
+        )
+    else:
+        sys.stderr.write("knowledge: none configured\n")
+    sys.stderr.write(report.render_diagnostics())
+    sys.stdout.write(report.render_result())
+
+
+def _run_synthetic_review(args: argparse.Namespace) -> int:
+    required = {
+        "source_sha": args.source_sha,
+        "target_sha": args.target_sha,
+        "merge_base_sha": args.merge_base_sha,
+        "diff_file": args.diff_file,
+    }
+    missing = [name for name, value in required.items() if value is None]
+    if missing:
+        print(
+            "error: synthetic review requires --{0}".format(
+                ", --".join(name.replace("_", "-") for name in missing)
+            ),
+            file=sys.stderr,
+        )
+        return 2
+    if args.publish:
+        print(
+            "error: refusing to publish synthetic/mock review results to "
+            "OneDev; use live mode (project+PR+--repo) with --publish",
+            file=sys.stderr,
+        )
+        return 2
+    if args.repo is not None:
+        print(
+            "error: --repo is live-mode only; omit it for synthetic review",
+            file=sys.stderr,
+        )
+        return 2
     try:
         config = load_config(args.config)
         selected = resolve_model(config, explicit=args.model)
@@ -864,8 +1017,6 @@ def _run_review(args: argparse.Namespace) -> int:
         from oar.config import unified_reserve_for
 
         reserve = unified_reserve_for(selected.model, knowledge_cfg)
-        # Provider measures serialized prompt against the same reserves
-        # as ReviewEngine when load(review) runs; already_used unused.
         provider = _build_knowledge_provider(
             knowledge_cfg,
             context_limit_tokens=selected.model.context_limit_tokens,
@@ -876,12 +1027,9 @@ def _run_review(args: argparse.Namespace) -> int:
             safety_margin_ratio=selected.model.safety_margin_ratio,
         )
     except (ConfigError, KnowledgeError, ValueError, OSError, UnicodeDecodeError) as exc:
-        print(f"error: {exc}", file=sys.stderr)
+        print("error: {0}".format(exc), file=sys.stderr)
         return 2
-    # Known credential value (if configured and present) is passed
-    # only so diagnostics can redact it; the mock review needs no
-    # secret and a missing variable is not an error here.
-    known_secrets: Tuple[str, ...] = ()
+    known_secrets = ()  # type: Tuple[str, ...]
     if selected.model.api_key_env:
         value = os.environ.get(selected.model.api_key_env, "")
         if value:
@@ -897,46 +1045,91 @@ def _run_review(args: argparse.Namespace) -> int:
         safety_margin_ratio=selected.model.safety_margin_ratio,
         known_secrets=known_secrets,
     )
-    report = engine.run(review, model=selected.alias, publish=args.publish)
-    # Result output on stdout; diagnostics/config on stderr (OAR-06).
-    sys.stderr.write(
-        f"config_source: {display_identifier(config.source, limit=200)}\n"
+    report = engine.run(review, model=selected.alias, publish=False)
+    _emit_review_side_channel(
+        config,
+        selected,
+        report,
+        publish=False,
+        mode_label="synthetic",
+        diff_evidence=(
+            "caller-supplied synthetic CLI evidence "
+            "(unverified; not OAR-04 git-diff)"
+        ),
+        provider=provider,
     )
-    sys.stderr.write(
-        f"model_alias: {display_identifier(selected.alias)} "
-        f"(selection: {display_identifier(selected.source)})\n"
-    )
-    sys.stderr.write("dry_run: " + ("false" if args.publish else "true") + "\n")
-    sys.stderr.write(
-        "diff_evidence: caller-supplied synthetic CLI evidence "
-        "(unverified; not OAR-04 git-diff)\n"
-    )
-    if provider is not None and provider.last_manifest is not None:
-        manifest = provider.last_manifest
-        sys.stderr.write(
-            f"knowledge_selected={len(manifest.selected)} "
-            f"knowledge_skipped={len(manifest.skipped)} "
-            f"knowledge_digest={manifest.content_digest}\n"
-        )
-        for skip in manifest.skipped:
-            est = (
-                str(skip.estimated_bytes)
-                if skip.estimated_bytes is not None
-                else "-"
-            )
-            sys.stderr.write(
-                f"knowledge_skip path={skip.path} reason={skip.reason} "
-                f"estimated_bytes={est}\n"
-            )
-    elif report.knowledge_skipped:
-        sys.stderr.write(
-            f"knowledge_skipped={','.join(report.knowledge_skipped)}\n"
-        )
-    else:
-        sys.stderr.write("knowledge: none configured\n")
-    sys.stderr.write(report.render_diagnostics())
-    sys.stdout.write(report.render_result())
     return exit_code_for(report.status)
+
+
+def _run_live_review(args: argparse.Namespace) -> int:
+    if args.repo is None:
+        print(
+            "error: live review requires --repo (trusted local Git path); "
+            "or pass synthetic --source-sha/--target-sha/--merge-base-sha/"
+            "--diff-file for mock mode",
+            file=sys.stderr,
+        )
+        return 2
+    if args.mock_response_file is not None:
+        print(
+            "error: --mock-response-file is synthetic-mode only",
+            file=sys.stderr,
+        )
+        return 2
+    if args.diff_complete or args.diff_truncated or args.changed_path:
+        print(
+            "error: --diff-complete/--diff-truncated/--changed-path are "
+            "synthetic-mode only; live mode derives evidence from Git",
+            file=sys.stderr,
+        )
+        return 2
+    try:
+        config = load_config(args.config)
+        selected = resolve_model(config, explicit=args.model)
+        knowledge_cfg = _merge_knowledge_config(
+            config,
+            root=args.knowledge_root,
+            mandatory=args.knowledge_mandatory,
+            optional=args.knowledge_optional,
+        )
+        report = run_live_review(
+            project=args.project,
+            pr_number=args.pr_number,
+            repo_path=args.repo,
+            config=config,
+            selected=selected,
+            knowledge=knowledge_cfg,
+            publish=bool(args.publish),
+            allow_http=bool(args.allow_http),
+            git_executable=args.git,
+            timeout_s=float(args.timeout),
+            adapters=_LIVE_ADAPTERS_FOR_TESTS,
+        )
+    except LiveReviewError as exc:
+        stage = getattr(exc, "stage", "live_review")
+        print(
+            "error: live review failed stage={0}: {1}".format(stage, exc),
+            file=sys.stderr,
+        )
+        return 2
+    except (ConfigError, KnowledgeError, ValueError, OSError) as exc:
+        print("error: {0}".format(exc), file=sys.stderr)
+        return 2
+    _emit_review_side_channel(
+        config,
+        selected,
+        report,
+        publish=bool(args.publish),
+        mode_label="live",
+        diff_evidence=report.diff_evidence_source or "oar-04-git-diff",
+    )
+    return exit_code_for(report.status)
+
+
+def _run_review(args: argparse.Namespace) -> int:
+    if _synthetic_review_requested(args):
+        return _run_synthetic_review(args)
+    return _run_live_review(args)
 
 
 def _run_validate_result(args: argparse.Namespace) -> int:

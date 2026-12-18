@@ -107,11 +107,11 @@ classification by HTTP status / timeout type.
 
 ## Limitations
 
-- No CLI wiring yet: the `review` CLI still fails closed on
-  `--publish`. Wiring needs trusted config for the OneDev connection,
-  request-id resolution, and credentials, which belongs with the
-  live-transport verification work; a preview-only CLI flag was
-  skipped to avoid `cli.py` churn against parallel issues.
+- Live CLI (#33) wires `OneDevCommentTransport` + `CommentPublisher`
+  for explicit `--publish`. Mock/simulated mode reports are refused
+  when the transport is `OneDevCommentTransport` (synthetic CLI never
+  publishes to OneDev). Enterprise comment create remains unverified
+  until #13.
 - No duplicate suppression beyond the marker: the publisher does not
   list existing comments (that read path is also unverified), so
   duplicate detection after an ambiguous failure is a manual,

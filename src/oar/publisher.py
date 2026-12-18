@@ -782,6 +782,17 @@ class CommentPublisher:
                 published=False,
             )
         assert self._transport is not None
+        # Never publish mock/simulated results through the OneDev adapter
+        # (issue #33). MockTransport remains available for offline tests.
+        mode = getattr(report, "mode", "")
+        if mode in ("mock", "simulated") and isinstance(
+            self._transport, OneDevCommentTransport
+        ):
+            raise PublishRefusedError(
+                "refusing to publish mock/simulated results to OneDev; "
+                "synthetic reviews cannot write to a real pull request",
+                marker=marker,
+            )
         try:
             receipt = self._transport.post_comment(
                 project=report.project,

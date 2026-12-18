@@ -101,6 +101,20 @@ export OAR_CONFIG=/etc/oar/config.json   # after you create it
 oar doctor --config "$OAR_CONFIG"
 ```
 
+Live advisory review (after OneDev/gateway credentials and a trusted
+clone are configured; dry-run default; contracts unverified until #13):
+
+```sh
+export OAR_ONEDEV_URL=… OAR_ONEDEV_USER=… OAR_ONEDEV_TOKEN=…
+# plus the selected model's api_key_env from config.json
+oar review --project group/name --pr-number 128 \
+  --repo /data/oar/cache/group-name --config "$OAR_CONFIG" --model deepseek
+# explicit publish:
+oar review --project group/name --pr-number 128 \
+  --repo /data/oar/cache/group-name --config "$OAR_CONFIG" \
+  --model deepseek --publish
+```
+
 ## Uninstall
 
 ```sh

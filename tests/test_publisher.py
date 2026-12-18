@@ -354,7 +354,10 @@ class OneDevAdapterTests(unittest.TestCase):
             FakeClient(), lambda project, pr: 100 + pr
         )
         publisher = CommentPublisher(transport, dry_run=False)
-        receipt = publisher.publish(make_report())
+        # OneDev transport refuses mock/simulated modes (#33).
+        receipt = publisher.publish(
+            make_report(mode="live", actual_model="synthetic-live-model")
+        )
         self.assertEqual(receipt.receipt_id, "42")
         self.assertEqual(seen[0][0], 107)  # internal id, not PR number
         self.assertIn("oar-review:v1", seen[0][1])
@@ -374,7 +377,9 @@ class OneDevAdapterTests(unittest.TestCase):
             dry_run=False,
         )
         with self.assertRaises(DefinitePublishError):
-            publisher.publish(make_report())
+            publisher.publish(
+                make_report(mode="live", actual_model="synthetic-live-model")
+            )
 
     def test_client_timeout_is_ambiguous(self) -> None:
         class FakeTimeout(Exception):
@@ -394,7 +399,9 @@ class OneDevAdapterTests(unittest.TestCase):
             dry_run=False,
         )
         with self.assertRaises(AmbiguousPublishError):
-            publisher.publish(make_report())
+            publisher.publish(
+                make_report(mode="live", actual_model="synthetic-live-model")
+            )
 
 
 class EngineSeamTests(unittest.TestCase):
@@ -594,7 +601,11 @@ class ReviewFixTests(unittest.TestCase):
                 dry_run=False,
             )
             with self.assertRaises(AmbiguousPublishError, msg=repr(bad)):
-                publisher.publish(make_report())
+                publisher.publish(
+                    make_report(
+                        mode="live", actual_model="synthetic-live-model"
+                    )
+                )
 
     def test_unknown_http_status_ambiguous(self) -> None:
         for status in (200, 301, 409, 418, 425, 500, 999, 99, "403", True):

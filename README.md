@@ -1,7 +1,7 @@
 # OneDev AI Reviewer (OAR)
 Lightweight, memory-aware and knowledge-aware AI code reviewer for self-hosted OneDev.
 
-**Status:** V0.1.0 development. CLI bootstrap, OneDev REST client/probe (`onedev-probe`), local Git merge-base diff (`git-diff`), host `doctor` (prerequisites, config, LLM mock, optional OneDev), trusted configuration/model aliases, structured diagnostics (`diagnostics-demo`), structured review result validation (`validate-result`), basic knowledge loader/context budget (`knowledge-load`), a minimal dry-run review engine (`review`, mock LLM), an advisory PR summary publisher with model attribution (library; mock transport only, not yet wired into the CLI), and offline Linux packaging (`packaging/`); not yet a working live reviewer. Live gateway protocol is unverified. Formal `v0.1.0-rc1` waits on maintainer publication after packaging merge.
+**Status:** V0.1.0 development. CLI bootstrap through offline packaging, plus live CLI review wiring (#33): `oar review --project … --pr-number … --repo …` resolves identity via OneDev+Git, uses the OpenAI-compatible adapter and adaptive budget, and publishes one advisory comment only with explicit `--publish` (dry-run default). Synthetic mock review (explicit SHAs/diff) remains separate and never publishes to OneDev. Enterprise OneDev/gateway contracts are unverified until #13. Formal `v0.1.0-rc1` waits on maintainer publication after blocking fixes (including #32) and RC packaging.
 
 Python CLI for native Linux, initially targeting OneDev 16.5.8 Community and configurable enterprise LLM gateways. No Docker, database or agent framework. Advisory review only; humans merge.
 
@@ -17,8 +17,8 @@ V1 goals: external knowledge, shared PR memory, bounded read-only source expansi
 - [Structured diagnostics](docs/diagnostics.md)
 - [Review result validation](docs/review-result.md)
 - [Knowledge loader & context budget](docs/knowledge.md) (samples: `samples/knowledge/`)
-- [Review engine](docs/review-engine.md) (dry-run default; mock evidence only)
-- [PR summary publisher](docs/publisher.md) (advisory Markdown, dry-run default; mock transport only)
+- [Review engine](docs/review-engine.md) (live project+PR or synthetic mock; dry-run default)
+- [PR summary publisher](docs/publisher.md) (advisory Markdown; live CLI `--publish` wired)
 - [Offline installation](docs/install.md)
 - [Acceptance (mock vs real)](docs/acceptance.md)
 - [Troubleshooting](docs/troubleshooting.md)
@@ -102,4 +102,20 @@ PYTHONPATH=src python3 -m oar review --project group/name --pr-number 7 \
 ```
 
 (`--diff-complete` is caller-supplied synthetic evidence, explicitly
-unverified; without it the review is INCOMPLETE.)
+unverified; without it the review is INCOMPLETE. Synthetic `--publish`
+is refused.)
+
+Live review shape (trusted clone + OneDev/gateway credentials; dry-run
+default; enterprise contracts unverified until #13):
+
+```sh
+PYTHONPATH=src python3 -m oar review \
+  --project group/name --pr-number 128 \
+  --repo /path/to/trusted/clone \
+  --config /etc/oar/config.json --model deepseek
+# Explicit OneDev comment (after SHA recheck):
+PYTHONPATH=src python3 -m oar review \
+  --project group/name --pr-number 128 \
+  --repo /path/to/trusted/clone \
+  --config /etc/oar/config.json --model deepseek --publish
+```

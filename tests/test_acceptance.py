@@ -187,12 +187,13 @@ class AcceptanceCliTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("published: false", out.getvalue())
         self.assertIn("dry_run: true", err.getvalue())
+        self.assertIn("review_mode: synthetic", err.getvalue())
 
         out, err = io.StringIO(), io.StringIO()
         with redirect_stdout(out), redirect_stderr(err):
             code = main([*args, "--publish"])
         self.assertEqual(code, 2)
-        self.assertIn("published: false", out.getvalue())
+        self.assertIn("refusing to publish synthetic", err.getvalue().lower())
 
     def test_doctor_both_aliases_via_cli(self) -> None:
         for alias in ("qwen", "deepseek"):

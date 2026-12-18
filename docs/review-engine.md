@@ -1,9 +1,10 @@
 # Minimal full review engine (OAR-07)
 
-Status: orchestration implemented with mock/simulated LLM evidence
-only. The live gateway protocol, OneDev contracts, model IDs and
-limits remain **unverified**; no live transport exists. All examples
-are synthetic.
+Status: orchestration implemented. Synthetic CLI uses the mock LLM;
+live CLI (#33) wires the OpenAI-compatible adapter, OneDev identity,
+Git merge-base diff, CommentPublisher and SHA recheck. Enterprise
+OneDev/gateway contracts, model IDs and limits remain **unverified**
+until #13. Public examples stay synthetic.
 
 ## Flow
 
@@ -34,14 +35,15 @@ are synthetic.
    endpoints, model selection, tools, or publication. Knowledge is
    reference material and cannot override the system rules or output
    schema. There are no tools, no memory, and no agent loop.
-4. Call the injected `LLMClient` once. The engine validates the
+4.    Call the injected `LLMClient` once. The engine validates the
    response contract itself (an injected client returning a response
    object directly cannot bypass OAR-03 policy): `finish_reason`
    must be exactly `stop` (`length`/truncation is `INCOMPLETE` with
    the finish reason preserved, other finish reasons fail), usage
-   must be complete non-negative integers, content non-empty, and
-   requested/actual model, mode (`mock`/`simulated` only), and
-   request ID recorded; missing attribution is a failure.
+   fields that are present must be non-negative integers, content
+   non-empty, and requested/actual model, mode
+   (`mock`/`simulated`/`live`), and request ID recorded; missing
+   attribution is a failure.
 5. Validate model output through the `ResultValidator` seam
    (OAR-08, #9; default `BasicStructuralValidator` accepts only
    version-1 JSON with summary, `coverage: "complete"`, and bounded
@@ -79,17 +81,41 @@ OAR-06 helpers.
 
 Dry-run is the default and never calls the publisher. Publication
 requires all of: explicit `publish=True`, an injected `Publisher`
-(OAR-09, #10; none is configured in this build), and an injected
-`ShaProvider`. Immediately before publishing, current source and
-target SHAs are re-read; any movement makes the result `STALE`,
-verdict `UNDETERMINED`, and nothing is published. A publisher
-receipt with an empty ID is malformed and fails; a publisher
-exception is `FAILED` with publication state unknown (retry
-ambiguity is OAR-09's to document/resolve); the engine never claims
-published or clean after such a failure. Advisory only: no formal
-approval, no merge, no code modification.
+(OAR-09 / live CLI wires `CommentPublisher`), and an injected
+`ShaProvider` (live CLI: `OneDevShaProvider`). Immediately before
+publishing, current source and target SHAs are re-read; any movement
+makes the result `STALE`, verdict `UNDETERMINED`, and nothing is
+published. A publisher receipt with an empty ID is malformed and
+fails; a publisher exception is `FAILED` with publication state
+unknown (retry ambiguity is OAR-09's to document/resolve); the engine
+never claims published or clean after such a failure. Advisory only:
+no formal approval, no merge, no code modification. Mock/simulated
+results are refused by `CommentPublisher` when the transport is
+`OneDevCommentTransport`.
 
 ## CLI
+
+Live mode (project + PR; no manual SHAs/diff) — dry-run default:
+
+```sh
+PYTHONPATH=src python3 -m oar review \
+  --project group/name --pr-number 128 \
+  --repo /path/to/trusted/clone \
+  --config /etc/oar/config.json --model deepseek
+# Explicit publish (one attributed comment after SHA recheck):
+PYTHONPATH=src python3 -m oar review \
+  --project group/name --pr-number 128 \
+  --repo /path/to/trusted/clone \
+  --config /etc/oar/config.json --model deepseek --publish
+```
+
+Requires `OAR_ONEDEV_URL` / `OAR_ONEDEV_USER` / `OAR_ONEDEV_TOKEN` and
+the selected model's `api_key_env`. Resolves identity via OneDev,
+verifies commits and merge-base via Git (`oar-04-git-diff` evidence),
+calls the OpenAI-compatible adapter once, and refuses stale /
+incomplete / failed / undetermined results before any write.
+
+Synthetic mode (explicit SHAs + diff; mock LLM; never publishes):
 
 ```sh
 PYTHONPATH=src python3 -m oar review \
@@ -99,14 +125,7 @@ PYTHONPATH=src python3 -m oar review \
   --diff-file synthetic.patch --changed-path app.py --diff-complete
 ```
 
-The synthetic CLI's diff evidence is caller-supplied and explicitly
-labelled unverified (not OAR-04 git-diff evidence); without
-`--diff-complete` the review is `INCOMPLETE` and the LLM is not
-called. Result goes to stdout, diagnostics/config to stderr.
-
-Uses trusted config/model-alias selection (OAR-05) and the synthetic
-mock LLM (optionally `--mock-response-file` with a synthetic JSON
-response). `--publish` is explicit-only and currently fails closed
-because no publisher is configured. Exit codes follow OAR-06
-`exit_code_for`: 0 completed, 1 incomplete, 2 failed (and
-usage/config/input errors), 3 stale.
+Synthetic diff evidence is caller-supplied and explicitly labelled
+unverified. `--publish` on the synthetic path is refused. Exit codes
+follow OAR-06 `exit_code_for`: 0 completed, 1 incomplete, 2 failed
+(and usage/config/input errors), 3 stale.
