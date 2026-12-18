@@ -1410,7 +1410,13 @@ class ReviewEngine:
         session: DiagnosticSession,
         system_prompt: Optional[str] = None,
     ) -> Any:
-        system = system_prompt if system_prompt is not None else _SYSTEM_PROMPT
+        # Default matches measure_prompt_bytes / session redaction: fixed
+        # bilingual system prompt (#36), never the bare English base alone.
+        system = (
+            system_prompt
+            if system_prompt is not None
+            else _system_prompt_for_review()
+        )
         try:
             response = self._llm.complete(
                 ChatRequest(

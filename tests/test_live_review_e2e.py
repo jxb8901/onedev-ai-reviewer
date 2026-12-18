@@ -484,17 +484,33 @@ class LiveReviewCliE2ETests(unittest.TestCase):
 
         router.add("GET", "/users/me", me_handler)
         router.add("POST", "/pull-request-comments", comment_handler)
-        adapters, _, _ = self._adapters(router, lambda request: _llm_payload())
+        adapters, llm_calls, _ = self._adapters(
+            router, lambda request: _llm_payload()
+        )
         code, out, err = self._run_cli(
             self._base_args() + ["--publish"], adapters
         )
         self.assertEqual(code, 0, err)
         self.assertIn("published: true", out)
         self.assertIn("dry_run: false", err)
+        self.assertIn(
+            "review_text: zh-TW+en bilingual (expect higher output tokens)",
+            err,
+        )
         self.assertEqual(len(me_calls), 1)
         self.assertEqual(len(comment_bodies), 1)
+        self.assertEqual(len(llm_calls), 1)
         self.assertEqual(comment_bodies[0]["requestId"], 77)
         self.assertEqual(comment_bodies[0]["userId"], 9)
+        # Fixed bilingual system prompt measured and sent (#36).
+        from oar.locale import BILINGUAL_LOCALE_INSTRUCTION
+        from oar.reviewer import _SYSTEM_PROMPT, _system_prompt_for_review
+
+        llm_body = json.loads(llm_calls[0].data.decode("utf-8"))
+        system_msg = llm_body["messages"][0]["content"]
+        self.assertEqual(system_msg, _system_prompt_for_review())
+        self.assertTrue(system_msg.startswith(_SYSTEM_PROMPT))
+        self.assertIn(BILINGUAL_LOCALE_INSTRUCTION, system_msg)
         # Ordering: /users/me before final PR re-read before POST.
         paths = []
         for req in router.calls:
@@ -522,6 +538,10 @@ class LiveReviewCliE2ETests(unittest.TestCase):
         self.assertIn(self.fixture.source, content)
         self.assertIn("oar-review:v1", content)
         self.assertIn("not a formal approval", content.lower())
+        # Bilingual Markdown chrome (#36); one comment only.
+        self.assertIn("AI 諮詢評審 / Advisory AI review", content)
+        self.assertIn("僅供參考", content)
+        self.assertIn("諮詢結論", content)
 
     def test_users_me_before_stale_check_advances_source_zero_post(self):
         # Identity lookup must precede final freshness; advancing the
