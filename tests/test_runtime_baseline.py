@@ -440,6 +440,7 @@ class AdaptiveBudgetTests(unittest.TestCase):
                         "safety_margin_ratio": 0.1,
                     }
                 },
+                "knowledge": {"reasoning_reserve_tokens": 0},
             },
             source="test",
         )
@@ -457,6 +458,102 @@ class AdaptiveBudgetTests(unittest.TestCase):
         self.assertFalse(plan.expanded)
         self.assertEqual(plan.effective_context, 8192)
 
+    def test_decimal_exact_boundary_and_minimal_c(self):
+        from decimal import Decimal
+
+        from oar.budget import (
+            ceil_div_exact,
+            choose_effective_context,
+            margin_tokens,
+            plan_adaptive_budget,
+        )
+
+        # ceil((P+O)/(1-r)) via Decimal, not float.
+        self.assertEqual(
+            ceil_div_exact(800, Decimal("0.8")), 1000
+        )
+        self.assertEqual(margin_tokens(1000, Decimal("0.2")), 200)
+        # Exact boundary at base: P=700, O=100, r=0.2 → P+O=800 = C*(1-r).
+        c, expanded, fits, margin = choose_effective_context(
+            700, 100, Decimal("0.2"), 1000, 2000
+        )
+        self.assertEqual(c, 1000)
+        self.assertFalse(expanded)
+        self.assertTrue(fits)
+        self.assertEqual(margin, 200)
+        self.assertEqual(700 + 100 + margin, c)
+        # Minimal C above base: need ceil(1600/0.8)=2000.
+        c2, expanded2, fits2, margin2 = choose_effective_context(
+            1500, 100, Decimal("0.2"), 1000, 5000
+        )
+        self.assertEqual(c2, 2000)
+        self.assertTrue(expanded2)
+        self.assertTrue(fits2)
+        self.assertEqual(1500 + 100 + margin2, c2)
+        # Ratio that used to stress float: 0.15.
+        plan = plan_adaptive_budget(
+            100000,
+            131072,
+            max_context_length=196608,
+            safety_margin_ratio=0.15,
+            output_reserve_tokens=18048,
+        )
+        self.assertTrue(plan.fits)
+        self.assertEqual(
+            plan.estimated_input_tokens
+            + plan.output_reserve_tokens
+            + plan.margin_tokens,
+            plan.effective_context
+            if plan.estimated_input_tokens
+            + plan.output_reserve_tokens
+            + plan.margin_tokens
+            <= plan.effective_context
+            else plan.effective_context,
+        )
+        self.assertLessEqual(
+            plan.estimated_input_tokens
+            + plan.output_reserve_tokens
+            + plan.margin_tokens,
+            plan.effective_context,
+        )
+
+    def test_standalone_capacity_uses_cap_not_premature_base(self):
+        from oar.budget import capacity_at_cap, plan_adaptive_budget
+        from oar.knowledge import ContextBudget
+
+        # Cap is 2x base; already_used alone must not collapse to base room.
+        at_cap = capacity_at_cap(
+            1000,
+            max_context_length=2000,
+            safety_margin_ratio=0.2,
+            output_reserve_tokens=100,
+            already_used=0,
+        )
+        # Room at cap: 2000 - 100 - ceil(2000*0.2)=400 → 1500.
+        self.assertEqual(at_cap, 1500)
+        premature = plan_adaptive_budget(
+            0,
+            1000,
+            max_context_length=2000,
+            safety_margin_ratio=0.2,
+            output_reserve_tokens=100,
+        )
+        # Planning with P=0 stays at base; capacity_at_cap is larger.
+        base_room = (
+            premature.effective_context
+            - premature.output_reserve_tokens
+            - premature.margin_tokens
+        )
+        self.assertEqual(premature.effective_context, 1000)
+        self.assertGreater(at_cap, base_room)
+        budget = ContextBudget(
+            context_limit_tokens=1000,
+            max_context_length=2000,
+            output_reserve_tokens=100,
+            safety_margin_ratio=0.2,
+        )
+        self.assertEqual(budget.available_bytes(), 1500)
+
     def test_expansion_boundary_and_mandatory_overflow(self):
         from oar.budget import plan_adaptive_budget
         from oar.reviewer import (
@@ -466,8 +563,6 @@ class AdaptiveBudgetTests(unittest.TestCase):
             Verdict,
         )
 
-        # Exact boundary: P+O = C*(1-r) at base.
-        # C=1000, r=0.2 → margin=200; room for P+O = 800.
         plan = plan_adaptive_budget(
             700,
             1000,
@@ -487,7 +582,7 @@ class AdaptiveBudgetTests(unittest.TestCase):
         )
         self.assertTrue(expanded.fits)
         self.assertTrue(expanded.expanded)
-        self.assertGreater(expanded.effective_context, 1000)
+        self.assertEqual(expanded.effective_context, 2000)
 
         overflow = plan_adaptive_budget(
             9000,
@@ -530,6 +625,59 @@ class AdaptiveBudgetTests(unittest.TestCase):
         report = engine.run(review, model="qwen")
         self.assertIs(report.status, ExecutionStatus.INCOMPLETE)
         self.assertIs(report.verdict, Verdict.UNDETERMINED)
+        self.assertIsNotNone(engine._last_budget)
+        self.assertFalse(engine._last_budget.fits)
+
+    def test_unified_reserve_cross_validated_with_knowledge(self):
+        # max_output alone would pass; + reasoning reserve must fail floor.
+        with self.assertRaises(ConfigError) as ctx:
+            parse_config(
+                {
+                    "version": 1,
+                    "models": {
+                        "qwen": {
+                            "context_length": 1000,
+                            "max_output_tokens": 700,
+                            "safety_margin_ratio": 0.15,
+                        }
+                    },
+                    "knowledge": {"reasoning_reserve_tokens": 200},
+                },
+                source="test",
+            )
+        self.assertIn("unified", str(ctx.exception).lower())
+        # Null max_output uses default 16000 + reasoning against small context.
+        with self.assertRaises(ConfigError):
+            parse_config(
+                {
+                    "version": 1,
+                    "models": {
+                        "qwen": {
+                            "context_length": 20000,
+                            "max_output_tokens": None,
+                            "safety_margin_ratio": 0.15,
+                        }
+                    },
+                    "knowledge": {"reasoning_reserve_tokens": 2048},
+                },
+                source="test",
+            )
+        # Happy path with unified reserve.
+        ok = parse_config(
+            {
+                "version": 1,
+                "models": {
+                    "qwen": {
+                        "context_length": 131072,
+                        "max_output_tokens": 16000,
+                        "safety_margin_ratio": 0.15,
+                    }
+                },
+                "knowledge": {"reasoning_reserve_tokens": 2048},
+            },
+            source="test",
+        )
+        self.assertEqual(ok.knowledge.reasoning_reserve_tokens, 2048)
 
     def test_invalid_adaptive_config_rejected(self):
         with self.assertRaises(ConfigError):

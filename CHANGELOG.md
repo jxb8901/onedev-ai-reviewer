@@ -22,8 +22,9 @@ Foundation work toward v0.1.0-rc1 (issues #12 / OAR-11, #29 runtime baseline).
   3.6.8 syntax/API floor, and CI synthetic gate on CPython 3.6 (OAR-29).
 - Adaptive per-request context budget (ADR-012): `context_length` /
   `max_context_length` / `server_context_limit` / `safety_margin_ratio`,
-  unified `max_output_tokens` + reasoning reserve, optional usage, and
-  doctor wiring of trusted per-service TLS (OAR-29 review follow-up).
+  Decimal-exact ceiling/margin, unified `max_output_tokens` + reasoning
+  reserve (cross-validated with knowledge), optional usage, and doctor
+  wiring of trusted per-service TLS (OAR-29 review follow-up).
 
 ### Notes
 

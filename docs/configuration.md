@@ -47,9 +47,14 @@ non-empty `models` object. Each model entry may set:
 
 Adaptive budgeting (ADR-012 / OAR-29): before each planned LLM call the
 engine chooses the smallest integer context `C >= context_length` such that
-`P + O + ceil(C*r) <= C`, bounded by `max_context_length`. Optional content
-may be pruned; mandatory overflow is INCOMPLETE and no oversized request is
-sent. Local context limits are never forwarded to the gateway.
+`P + O + ceil(C*r) <= C`, bounded by `max_context_length`. Ceiling and
+margin use Decimal-derived integer arithmetic. `O` is the unified
+`max_output_tokens + knowledge.reasoning_reserve_tokens` reserve (null
+`max_output_tokens` uses the default 16000 for that check). Optional
+content may be pruned; mandatory overflow is INCOMPLETE and no oversized
+request is sent. Local context limits are never forwarded to the gateway.
+Standalone knowledge selection sizes against the operator **cap** capacity;
+effective `C` is computed after selection.
 
 Optional top-level `tls` object with independent `onedev` / `llm`
 objects (OAR-29):

@@ -124,3 +124,16 @@ The LLM check sends one synthetic ping (mock) and reports mode/detail.
 A mock/simulated result proves only the interface; live acceptance
 requires the verified gateway. A blank `--model` is a clean CLI error
 (exit 2). See [install.md](install.md) and [troubleshooting.md](troubleshooting.md).
+
+## CLI review vs live adapter (#13)
+
+`oar review` remains **mock-only** by design for V0.1 synthetic flows: it
+injects `MockLLMClient` so dry-run acceptance never depends on a gateway.
+Trusted config already carries per-alias endpoint, `api_key_env`, TLS, and
+budget fields. `build_openai_client(model, tls, environ=...)` is the
+factory that turns that trusted configuration into
+`OpenAICompatibleClient` (independent LLM SSL context, Bearer from env,
+no `/models`). Wiring that factory into an explicit live review path —
+and claiming enterprise completion / response fields / PR write — remains
+**#13 manual acceptance**; this baseline only provides the adapter and
+factory without asserting live success.

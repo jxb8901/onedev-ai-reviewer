@@ -217,37 +217,29 @@ class ContextBudget:
         }
 
     def available_bytes(self) -> Optional[int]:
-        """Bytes remaining for knowledge when no review framing is used."""
+        """Bytes remaining for knowledge when no review framing is used.
+
+        With an adaptive ratio, room is computed at the operator
+        ``max_context_length`` cap so standalone selection is not
+        prematurely limited to the floor base. Effective context is
+        chosen after selection by the shared adaptive planner.
+        """
         if self.context_limit_tokens is None:
             return None
         if self.safety_margin_ratio is not None:
-            from oar.budget import BudgetConfigError, plan_adaptive_budget
+            from oar.budget import BudgetConfigError, capacity_at_cap
 
             try:
-                plan = plan_adaptive_budget(
-                    self.already_used_bytes,
+                return capacity_at_cap(
                     self.context_limit_tokens,
                     max_context_length=self.max_context_length,
                     server_context_limit=self.server_context_limit,
                     safety_margin_ratio=self.safety_margin_ratio,
                     output_reserve_tokens=max(1, self.output_reserve_tokens),
+                    already_used=self.already_used_bytes,
                 )
             except BudgetConfigError:
                 return 0
-            if not plan.fits:
-                return 0
-            import math
-
-            margin = int(
-                math.ceil(plan.effective_context * self.safety_margin_ratio)
-            )
-            remaining = (
-                plan.effective_context
-                - self.output_reserve_tokens
-                - margin
-                - self.already_used_bytes
-            )
-            return max(0, remaining)
         remaining = (
             self.context_limit_tokens
             - self.output_reserve_tokens

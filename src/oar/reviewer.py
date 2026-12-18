@@ -689,6 +689,9 @@ class ReviewEngine:
     ) -> ReviewReport:
         run_id = run_id or secrets.token_hex(16)
         started = time.monotonic()
+        # Reset per-run adaptive diagnostics (never leak across runs).
+        self._last_budget = None
+        self._pruned_optional = False
         limit = (
             self._context_limit_tokens
             if context_limit_tokens is None
@@ -750,6 +753,27 @@ class ReviewEngine:
             )
 
         def fail(exc: ReviewError) -> ReviewReport:
+            if (
+                self._last_budget is not None
+                and exc.stage in ("context", "knowledge")
+            ):
+                public = self._last_budget.public_dict()
+                session.record_stage(
+                    "context",
+                    exc.status,
+                    message=(
+                        "budget plan effective_context={0} margin={1} "
+                        "fits={2} pruned_optional={3} "
+                        "mandatory_overflow={4} omissions={5}".format(
+                            public.get("effective_context"),
+                            public.get("margin_tokens"),
+                            public.get("fits"),
+                            public.get("pruned_optional"),
+                            public.get("mandatory_overflow"),
+                            len(attribution.get("knowledge_skipped", ()) or ()),
+                        )
+                    ),
+                )
             self._record_failure(session, exc, attribution)
             return finish(exc.status, Verdict.UNDETERMINED, error=exc)
 
@@ -772,6 +796,7 @@ class ReviewEngine:
             knowledge, trimmed_skips = self._fit_optional_knowledge(
                 review, knowledge, limit
             )
+            self._pruned_optional = bool(trimmed_skips)
             skipped, estimates = self._knowledge_skip_attribution(
                 trimmed_skips
             )
@@ -790,10 +815,13 @@ class ReviewEngine:
                 public = self._last_budget.public_dict()
                 budget_note = (
                     " effective_context={0} expanded={1} "
-                    "output_reserve={2}".format(
+                    "margin={2} output_reserve={3} "
+                    "pruned_optional={4}".format(
                         public.get("effective_context"),
                         public.get("expanded"),
+                        public.get("margin_tokens"),
                         public.get("output_reserve_tokens"),
+                        public.get("pruned_optional"),
                     )
                 )
             session.record_stage(
@@ -1362,6 +1390,11 @@ class ReviewEngine:
                     drop_idx = i
                     break
             if drop_idx is None:
+                self._record_budget_plan(
+                    size,
+                    context_limit_tokens,
+                    pruned_optional=bool(trimmed),
+                )
                 raise ReviewError(
                     "aggregate prompt exceeds the configured context "
                     "limit (conservative byte bound); not truncated",
@@ -1372,11 +1405,42 @@ class ReviewEngine:
             trimmed.append("{0}:budget".format(dropped.name))
         return tuple(items), tuple(trimmed)
 
+    def _record_budget_plan(
+        self,
+        prompt_bytes,  # type: int
+        context_limit_tokens,  # type: Optional[int]
+        pruned_optional=False,  # type: bool
+    ):
+        # type: (...) -> None
+        """Store adaptive plan for diagnostics, including overflow cases."""
+        if (
+            context_limit_tokens is None
+            or self._safety_margin_ratio is None
+            or self._output_reserve_tokens <= 0
+        ):
+            return
+        from oar.budget import BudgetConfigError, plan_adaptive_budget
+
+        try:
+            self._last_budget = plan_adaptive_budget(
+                prompt_bytes,
+                context_limit_tokens,
+                max_context_length=self._max_context_length,
+                server_context_limit=self._server_context_limit,
+                safety_margin_ratio=self._safety_margin_ratio,
+                output_reserve_tokens=self._output_reserve_tokens,
+                pruned_optional=pruned_optional,
+            )
+        except BudgetConfigError:
+            self._last_budget = None
+
     def _build_prompt(
         self,
-        review: ReviewInput,
-        knowledge: Tuple[KnowledgeItem, ...],
-        context_limit_tokens: Union[int, None,]) -> str:
+        review,  # type: ReviewInput
+        knowledge,  # type: Tuple[KnowledgeItem, ...]
+        context_limit_tokens,  # type: Optional[int]
+    ):
+        # type: (...) -> str
         try:
             prompt_bytes = measure_prompt_bytes(review, knowledge)
             # Rebuild text once for the LLM call (measure already validated
@@ -1427,8 +1491,14 @@ class ReviewEngine:
                 raise ReviewError(
                     "configured context limit is invalid", stage="config"
                 )
-            # Same reserves as OAR-10 knowledge planning (unified output +
-            # adaptive or fixed safety margin).
+            # Record plan before fit/raise so overflow diagnostics include
+            # effective context, margin and omission flags.
+            pruned = bool(getattr(self, "_pruned_optional", False))
+            self._record_budget_plan(
+                prompt_bytes,
+                context_limit_tokens,
+                pruned_optional=pruned,
+            )
             if not prompt_fits_context(
                 prompt_bytes,
                 context_limit_tokens,
@@ -1439,17 +1509,5 @@ class ReviewEngine:
                     "limit (conservative byte bound); not truncated",
                     stage="context",
                     status=ExecutionStatus.INCOMPLETE,
-                )
-            if self._safety_margin_ratio is not None:
-                from oar.budget import plan_adaptive_budget
-
-                self._last_budget = plan_adaptive_budget(
-                    prompt_bytes,
-                    context_limit_tokens,
-                    max_context_length=self._max_context_length,
-                    server_context_limit=self._server_context_limit,
-                    safety_margin_ratio=self._safety_margin_ratio,
-                    output_reserve_tokens=self._output_reserve_tokens,
-                    pruned_optional=True,
                 )
         return prompt

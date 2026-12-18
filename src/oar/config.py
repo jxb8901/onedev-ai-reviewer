@@ -286,18 +286,19 @@ class SelectedModel:
 
 def builtin_config() -> Config:
     """Mock-oriented defaults: qwen/deepseek enabled, IDs/endpoints unknown."""
-    return Config(
-        models={
-            "qwen": ModelConfig(
-                alias="qwen",
-                max_context_length=_DEFAULT_CONTEXT_LIMIT_TOKENS,
-            ),
-            "deepseek": ModelConfig(
-                alias="deepseek",
-                max_context_length=_DEFAULT_CONTEXT_LIMIT_TOKENS,
-            ),
-        }
-    )
+    models = {
+        "qwen": ModelConfig(
+            alias="qwen",
+            max_context_length=_DEFAULT_CONTEXT_LIMIT_TOKENS,
+        ),
+        "deepseek": ModelConfig(
+            alias="deepseek",
+            max_context_length=_DEFAULT_CONTEXT_LIMIT_TOKENS,
+        ),
+    }
+    knowledge = KnowledgeConfig()
+    _cross_validate_unified_budgets(models, knowledge)
+    return Config(models=models, knowledge=knowledge)
 
 
 def unified_reserve_for(model, knowledge):
@@ -502,21 +503,9 @@ def _parse_model(alias: str, raw: object) -> ModelConfig:
             )
         )
 
-    # Cross-check adaptive budget invariants when limits are complete.
-    if context is not None and max_output is not None:
-        from oar.budget import BudgetConfigError, validate_budget_limits
-
-        try:
-            validate_budget_limits(
-                context,
-                max_context_length=max_context,
-                server_context_limit=server_limit,
-                safety_margin_ratio=float(ratio),
-                output_reserve_tokens=max_output,
-            )
-        except BudgetConfigError as exc:
-            raise ConfigError("{0}: {1}".format(where, exc)) from exc
-
+    # Structural limit checks only here. Floor budget is cross-validated
+    # in parse_config against the unified output+reasoning reserve once
+    # knowledge is known.
     return ModelConfig(
         alias=alias,
         enabled=enabled,
@@ -680,6 +669,7 @@ def parse_config(raw: object, *, source: str) -> Config:
     models = {alias: _parse_model(alias, entry) for alias, entry in raw_models.items()}
     knowledge = _parse_knowledge(raw.get("knowledge"))
     tls = _parse_tls(raw.get("tls"))
+    _cross_validate_unified_budgets(models, knowledge)
     return Config(
         models=models,
         default_model=default_model,
@@ -687,6 +677,39 @@ def parse_config(raw: object, *, source: str) -> Config:
         tls=tls,
         source=source,
     )
+
+
+def _cross_validate_unified_budgets(models, knowledge):
+    # type: (Mapping[str, ModelConfig], KnowledgeConfig) -> None
+    """Validate each model floor against unified max_output+reasoning reserve.
+
+    Null ``max_output_tokens`` uses the default 16000 for the reserve check
+    (same as runtime ``unified_reserve_for``). Null ``context_length`` skips
+    the adaptive floor check for that alias.
+    """
+    from oar.budget import BudgetConfigError, validate_budget_limits
+
+    for alias, model in models.items():
+        context = model.context_limit_tokens
+        if context is None:
+            continue
+        try:
+            # Null max_output uses the same default as unified_reserve_for.
+            reserve = unified_reserve_for(model, knowledge)
+            validate_budget_limits(
+                context,
+                max_context_length=model.max_context_length,
+                server_context_limit=model.server_context_limit,
+                safety_margin_ratio=model.safety_margin_ratio,
+                output_reserve_tokens=reserve,
+            )
+        except BudgetConfigError as exc:
+            raise ConfigError(
+                "models.{0}: unified output+reasoning reserve invalid: {1}".format(
+                    alias, exc
+                )
+            ) from exc
+
 
 
 def load_config(

@@ -772,14 +772,24 @@ def _run_knowledge_load(args: argparse.Namespace) -> int:
         reserve = unified_reserve_for(selected.model, knowledge_cfg)
         if args.output_reserve_tokens is not None:
             reserve = args.output_reserve_tokens
+        # Explicit --safety-margin-tokens keeps the fixed-token standalone
+        # path (knowledge-load budget tests). Otherwise use adaptive ratio.
+        # An explicit --context-limit-tokens is a hard cap for this run.
+        ratio = None
+        max_ctx = selected.model.max_context_length
+        if args.safety_margin_tokens is None:
+            ratio = selected.model.safety_margin_ratio
+        if limit is not None:
+            if max_ctx is None or max_ctx > limit:
+                max_ctx = limit
         provider = _build_knowledge_provider(
             knowledge_cfg,
             context_limit_tokens=limit,
             already_used_bytes=args.already_used_bytes,
             output_reserve_tokens=reserve,
-            max_context_length=selected.model.max_context_length,
+            max_context_length=max_ctx,
             server_context_limit=selected.model.server_context_limit,
-            safety_margin_ratio=selected.model.safety_margin_ratio,
+            safety_margin_ratio=ratio,
         )
         assert provider is not None
         _items, manifest = provider.load_with_manifest()
