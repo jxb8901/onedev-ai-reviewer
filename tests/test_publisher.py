@@ -65,9 +65,6 @@ def make_report(**overrides: object) -> ReviewReport:
         knowledge_names=("synthetic-rules",),
         knowledge_digest="d" * 64,
         diff_evidence_source="synthetic-test-evidence",
-        # Explicit English: OAR-09 publisher chrome tests stay English;
-        # bilingual default coverage lives in tests.test_locale (#36).
-        language="en",
     )
     values.update(overrides)
     return ReviewReport(**values)  # type: ignore[arg-type]
@@ -137,7 +134,11 @@ class RenderTests(unittest.TestCase):
         headings = [ln for ln in text.splitlines() if ln.startswith("#")]
         self.assertEqual(
             headings,
-            ["## Advisory AI review", "### Summary", "### Findings (1)"],
+            [
+                "## AI 諮詢評審 / Advisory AI review",
+                "### 摘要 / Summary",
+                "### 發現項 / Findings (1)",
+            ],
         )
 
     def test_control_chars_and_secrets_redacted(self) -> None:

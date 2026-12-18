@@ -436,7 +436,6 @@ def render_markdown(
     max_chars: int = DEFAULT_MAX_CHARS,
     max_findings: int = DEFAULT_MAX_FINDINGS,
     allow_noncurrent: bool = False,
-    language: Optional[str] = None,
 ) -> str:
     """Render the advisory comment body for ``report``.
 
@@ -446,8 +445,8 @@ def render_markdown(
     verdict at review time only. The result never exceeds
     ``max_chars``; any truncation is explicitly marked with counts.
 
-    Built-in headings, advisory notice, and verdict/severity labels follow
-    ``language`` (or ``report.language``, default ``en``). Canonical
+    Built-in headings, advisory notice, and verdict/severity labels use
+    the fixed Traditional Chinese + English catalog (#36). Canonical
     schema enums, paths, SHAs and the publication marker stay unchanged.
     """
     if (
@@ -463,22 +462,12 @@ def render_markdown(
     ):
         raise ValueError("max_findings must be a non-negative integer")
     from oar.locale import (
-        DEFAULT_LANGUAGE,
-        LanguageError,
         markdown_catalog,
-        normalize_language,
         severity_label,
         verdict_label as localized_verdict,
     )
 
-    chosen_language = language
-    if chosen_language is None:
-        chosen_language = getattr(report, "language", None) or DEFAULT_LANGUAGE
-    try:
-        chosen_language = normalize_language(chosen_language)
-    except LanguageError as exc:
-        raise ValueError(str(exc)) from exc
-    catalog = markdown_catalog(chosen_language)
+    catalog = markdown_catalog()
 
     status = _status_of(report)
     current = status is ExecutionStatus.COMPLETED
@@ -495,7 +484,7 @@ def render_markdown(
     findings = tuple(getattr(report, "findings", ()) or ())
     marker = idempotency_marker(report)
     verdict = getattr(report, "verdict", Verdict.UNDETERMINED)
-    verdict_text = localized_verdict(verdict, chosen_language)
+    verdict_text = localized_verdict(verdict)
     counts = {
         sev: sum(
             1
@@ -506,7 +495,7 @@ def render_markdown(
         for sev in _SEVERITIES
     }
     counts_text = ", ".join(
-        "{0}={1}".format(severity_label(sev, chosen_language), counts[sev])
+        "{0}={1}".format(severity_label(sev), counts[sev])
         for sev in _SEVERITIES
         if counts[sev]
     ) or str(catalog["findings_none"])
@@ -599,9 +588,7 @@ def render_markdown(
     for index, finding in enumerate(findings[:max_findings], start=1):
         sev = _canonical_severity(getattr(finding, "severity", None))
         severity = (
-            severity_label(sev.value, chosen_language)
-            if sev is not None
-            else "unknown"
+            severity_label(sev.value) if sev is not None else "unknown"
         )
         path = esc(getattr(finding, "path", ""), MAX_PATH_CHARS) or "unknown path"
         line_no = getattr(finding, "line", None)

@@ -24,8 +24,7 @@ from unset — it does not fall back to built-in defaults.
 See [`config.example.json`](../config.example.json) (mock/fictional).
 Top level: `version` (must be `1`), optional `default_model`, optional
 `knowledge` (OAR-10; see [knowledge.md](knowledge.md)), optional
-`repository` (#33 live Git mapping), optional `review` (#36 language),
-and a non-empty `models` object.
+`repository` (#33 live Git mapping), and a non-empty `models` object.
 Each model entry may set:
 
 - `enabled` (boolean, default `true`)
@@ -95,27 +94,19 @@ Optional `knowledge` object (when present):
   reserve `max_output_tokens + reasoning_reserve_tokens` instead)
 - `reasoning_reserve_tokens` (non-negative int; default `2048`)
 
-Optional `review` object (#36 language selection):
+### Review text language (#36)
 
-- `language` (string; default `zh-TW-en`). Supported exact tags:
-  `zh-TW-en` (Traditional Chinese + English, default), `zh-CN-en`
-  (Simplified Chinese + English), `en`, `zh-CN`, `zh-TW`. Omitted
-  `review` / `language` defaults to bilingual `zh-TW-en` (intentional).
-  Invalid values are hard errors. CLI `oar review --language` overrides
-  config; otherwise config; otherwise `zh-TW-en`. Locale is trusted
-  operator input (never PR-controlled). Bilingual modes write Chinese
-  first and English immediately after in the same summary/finding
-  string fields (one finding per issue; no duplicate locations or
-  translation call) and use more completion tokens than English-only —
-  disclosed on stderr as `review_language: … (bilingual; expect higher
-  output tokens)`. Built-in Markdown headings, labels and advisory
-  notice are bilingual for `*-en` modes. Explicit `en` keeps English-
-  only model text and byte-identical system prompt (no locale
-  instruction). Canonical JSON schema keys/enums, paths, SHAs,
-  evidence structure, publication marker and CLI machine-readable
-  status stay English/unchanged. No translation call, retry, new
-  dependency or state. External templates / instructions / profiles
-  are deferred to V0.2.0.
+There is **no** `review.language` setting and **no** `--language` flag.
+Every review is fixed Traditional Chinese + English: Chinese first,
+English immediately after, in the same summary/finding string fields,
+via one trusted system instruction and one LLM request. Built-in
+Markdown headings, verdict/severity labels and advisory notice are
+bilingual. Existing configs need no new keys (`review` is rejected as
+unknown). Bilingual output can use more completion tokens (disclosed on
+stderr as `review_text: zh-TW+en bilingual…`); bounds and safety guards
+are unchanged. Canonical JSON enums, paths, SHAs, publication marker and
+CLI machine-readable status stay English. External templates /
+instructions / profiles are deferred to V0.2.0 (#37).
 
 Unknown keys at any level are rejected, as are duplicate JSON keys and
 nonstandard JSON constants (`NaN`, `Infinity`). `version` must be the

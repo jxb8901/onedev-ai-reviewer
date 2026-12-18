@@ -148,9 +148,6 @@ class ReviewInput:
     diff_empty: bool = False
     diff_byte_length: Optional[int] = None
     diff_evidence_source: str = ""
-    # Trusted operator locale (#36); never taken from PR content.
-    # Default bilingual zh-TW-en; explicit en remains available.
-    language: str = "zh-TW-en"
 
     def __post_init__(self) -> None:
         if (
@@ -189,12 +186,6 @@ class ReviewInput:
             len(self.diff_evidence_source) > MAX_KNOWLEDGE_NAME_CHARS
         ):
             raise ValueError("diff_evidence_source must be bounded text")
-        from oar.locale import LanguageError, normalize_language
-
-        try:
-            object.__setattr__(self, "language", normalize_language(self.language))
-        except LanguageError as exc:
-            raise ValueError(str(exc)) from exc
 
     @classmethod
     def from_diff_result(
@@ -206,7 +197,6 @@ class ReviewInput:
         title: str,
         description: str,
         requirements: str = "",
-        language: str = "zh-TW-en",
     ) -> "ReviewInput":
         """Build from an OAR-04 ``DiffResult``, carrying its evidence.
 
@@ -234,7 +224,6 @@ class ReviewInput:
             diff_empty=empty,
             diff_byte_length=int(diff_result.byte_length),
             diff_evidence_source="oar-04-git-diff",
-            language=language,
         )
 
 
@@ -464,8 +453,6 @@ class ReviewReport:
     )
     # Chained cause for trusted local diagnostics.
     error: Optional[ReviewError] = field(default=None, repr=False, compare=False)
-    # Trusted operator locale used for prompt + Markdown (#36).
-    language: str = "zh-TW-en"
 
     @property
     def exit_code(self) -> int:
@@ -540,16 +527,11 @@ _SYSTEM_PROMPT = (
 )
 
 
-def _system_prompt_for_review(review: ReviewInput) -> str:
-    """Exact system prompt for this review language (budget + LLM)."""
+def _system_prompt_for_review() -> str:
+    """Exact fixed bilingual system prompt (budget + LLM)."""
     from oar.locale import system_prompt_for
 
-    from oar.locale import DEFAULT_LANGUAGE
-
-    return system_prompt_for(
-        _SYSTEM_PROMPT,
-        getattr(review, "language", None) or DEFAULT_LANGUAGE,
-    )
+    return system_prompt_for(_SYSTEM_PROMPT)
 
 
 def measure_prompt_bytes(
@@ -558,8 +540,8 @@ def measure_prompt_bytes(
 ) -> int:
     """UTF-8 size of system prompt + serialized user JSON (no tokenizer).
 
-    Includes the trusted locale instruction for non-English languages so
-    adaptive budgeting matches the exact serialized prompt sent to the LLM.
+    Includes the fixed bilingual locale instruction so adaptive budgeting
+    matches the exact serialized prompt sent to the LLM.
     """
     payload = {
         "identity": {
@@ -583,7 +565,7 @@ def measure_prompt_bytes(
         },
     }
     prompt = json.dumps(payload, ensure_ascii=False, sort_keys=True)
-    system = _system_prompt_for_review(review)
+    system = _system_prompt_for_review()
     return len(prompt.encode("utf-8")) + len(system.encode("utf-8"))
 
 
@@ -744,7 +726,7 @@ class ReviewEngine:
             if context_limit_tokens is None
             else context_limit_tokens
         )
-        system_prompt = _system_prompt_for_review(review)
+        system_prompt = _system_prompt_for_review()
         session = DiagnosticSession(
             run_id=run_id,
             identity=CommitIdentity(
@@ -774,7 +756,6 @@ class ReviewEngine:
             merge_base_sha=review.merge_base_sha,
             requested_model=model,
             diff_evidence_source=review.diff_evidence_source,
-            language=getattr(review, "language", None) or "zh-TW-en",  # DEFAULT_LANGUAGE
         )
         attribution: Dict[str, Any] = {}
 

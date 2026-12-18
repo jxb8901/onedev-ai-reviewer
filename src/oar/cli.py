@@ -45,7 +45,6 @@ from oar.config import (
     load_config,
     resolve_model,
 )
-from oar.locale import LanguageError, is_bilingual, resolve_language
 from oar.diagnostics import (
     SCENARIO_NAMES,
     build_scenario,
@@ -508,16 +507,6 @@ def build_parser() -> argparse.ArgumentParser:
         help="changed path (repeatable; synthetic mode)",
     )
     review.add_argument("--model", default=None, help="explicit model alias")
-    review.add_argument(
-        "--language",
-        default=None,
-        help=(
-            "review language for model summary/findings and built-in "
-            "Markdown labels: zh-TW-en (default bilingual), zh-CN-en, "
-            "en, zh-CN, or zh-TW (CLI overrides config review.language; "
-            "bilingual modes use more output tokens)"
-        ),
-    )
     review.add_argument("--config", default=None, help="trusted JSON config path")
     review.add_argument(
         "--mock-response-file",
@@ -927,18 +916,10 @@ def _emit_review_side_channel(
     sys.stderr.write(
         "review_mode: {0}\n".format(display_identifier(mode_label))
     )
-    language = getattr(report, "language", "") or ""
-    if language:
-        bilingual_note = (
-            " (bilingual; expect higher output tokens)"
-            if is_bilingual(language)
-            else ""
-        )
-        sys.stderr.write(
-            "review_language: {0}{1}\n".format(
-                display_identifier(language), bilingual_note
-            )
-        )
+    # Fixed Traditional Chinese + English (#36); more completion tokens.
+    sys.stderr.write(
+        "review_text: zh-TW+en bilingual (expect higher output tokens)\n"
+    )
     sys.stderr.write(
         "dry_run: {0}\n".format("false" if publish else "true")
     )
@@ -1013,10 +994,6 @@ def _run_synthetic_review(args: argparse.Namespace) -> int:
     try:
         config = load_config(args.config)
         selected = resolve_model(config, explicit=args.model)
-        language = resolve_language(
-            config.review.language,
-            explicit=getattr(args, "language", None),
-        )
         diff = _read_bounded(args.diff_file, MAX_DIFF_BYTES)
         mock_content = (
             _read_bounded(args.mock_response_file, 1024 * 1024)
@@ -1042,7 +1019,6 @@ def _run_synthetic_review(args: argparse.Namespace) -> int:
             diff_evidence_source=(
                 "caller-supplied synthetic CLI evidence (unverified)"
             ),
-            language=language,
         )
         knowledge_cfg = _merge_knowledge_config(
             config,
@@ -1065,7 +1041,6 @@ def _run_synthetic_review(args: argparse.Namespace) -> int:
     except (
         ConfigError,
         KnowledgeError,
-        LanguageError,
         ValueError,
         OSError,
         UnicodeDecodeError,
@@ -1132,11 +1107,6 @@ def _run_live_review(args: argparse.Namespace) -> int:
     try:
         config = load_config(args.config)
         selected = resolve_model(config, explicit=args.model)
-        # Reject invalid locale before any OneDev/Git/LLM network call.
-        language = resolve_language(
-            config.review.language,
-            explicit=getattr(args, "language", None),
-        )
         knowledge_cfg = _merge_knowledge_config(
             config,
             root=args.knowledge_root,
@@ -1156,7 +1126,6 @@ def _run_live_review(args: argparse.Namespace) -> int:
             git_executable=args.git,
             timeout_s=float(args.timeout),
             adapters=_LIVE_ADAPTERS_FOR_TESTS,
-            language=language,
         )
     except LiveReviewError as exc:
         stage = getattr(exc, "stage", "live_review")
@@ -1165,7 +1134,7 @@ def _run_live_review(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 2
-    except (ConfigError, KnowledgeError, LanguageError, ValueError, OSError) as exc:
+    except (ConfigError, KnowledgeError, ValueError, OSError) as exc:
         print("error: {0}".format(exc), file=sys.stderr)
         return 2
     _emit_review_side_channel(

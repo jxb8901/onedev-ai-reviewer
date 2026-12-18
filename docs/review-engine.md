@@ -34,16 +34,13 @@ until #13. Public examples stay synthetic.
    data, never instructions; they cannot control credentials,
    endpoints, model selection, tools, language, or publication.
    Knowledge is reference material and cannot override the system
-   rules or output schema.    Trusted `review.language` / `--language` (#36; default
-   `zh-TW-en`, also `zh-CN-en`, `en`, `zh-CN`, `zh-TW`) appends a
-   locale instruction so summary/finding text is written in that
-   language (bilingual modes: Chinese first, English next in the
-   same string fields; one finding per issue) inside the same single
-   request; JSON keys/enums stay English. Explicit `en` keeps the
-   base system prompt byte-identical. `measure_prompt_bytes`
-   includes the instruction. Bilingual modes disclose higher output
-   token use on stderr. There are no tools, no memory, no agent
-   loop, and no translation call.
+   rules or output schema.    A fixed bilingual locale instruction (#36) always appends so
+   summary/finding text is Traditional Chinese first, then English,
+   in the same string fields (one finding per issue) inside the same
+   single request; JSON keys/enums stay English. There is no language
+   config or `--language` flag. `measure_prompt_bytes` includes the
+   instruction. Stderr discloses higher output-token use. There are
+   no tools, no memory, no agent loop, and no translation call.
 4.    Call the injected `LLMClient` once. The engine validates the
    response contract itself (an injected client returning a response
    object directly cannot bypass OAR-03 policy): `finish_reason`
@@ -111,11 +108,6 @@ PYTHONPATH=src python3 -m oar review \
   --project group/name --pr-number 128 \
   --repo /path/to/trusted/clone \
   --config /etc/oar/config.json --model deepseek
-# Optional language override (zh-TW-en default; also zh-CN-en|en|zh-CN|zh-TW):
-PYTHONPATH=src python3 -m oar review \
-  --project group/name --pr-number 128 \
-  --repo /path/to/trusted/clone \
-  --config /etc/oar/config.json --language en
 # Explicit publish (one attributed comment after SHA recheck):
 PYTHONPATH=src python3 -m oar review \
   --project group/name --pr-number 128 \

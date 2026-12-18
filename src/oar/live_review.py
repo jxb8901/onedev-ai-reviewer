@@ -555,7 +555,6 @@ def resolve_verified_review_input(
     pr,  # type: Mapping[str, Any]
     allow_fetch=False,  # type: bool
     network_env=None,  # type: Optional[Mapping[str, str]]
-    language="zh-TW-en",  # type: str
 ):
     # type: (...) -> ReviewInput
     """Verify PR identity once, then resolve authoritative ls-remote tips."""
@@ -639,7 +638,6 @@ def resolve_verified_review_input(
         pr_number=pr_number,
         title=title,
         description=description,
-        language=language,
     )
     if not review.diff_complete or review.diff_truncated or review.diff_empty:
         raise LiveReviewError(
@@ -697,17 +695,9 @@ def run_live_review(
     environ=None,  # type: Optional[Mapping[str, str]]
     adapters=None,  # type: Optional[LiveReviewAdapters]
     run_id="",  # type: str
-    language="zh-TW-en",  # type: str
 ):
     # type: (...) -> ReviewReport
     """Run one live advisory review. Dry-run unless ``publish`` is True."""
-    from oar.locale import LanguageError, normalize_language
-
-    try:
-        language = normalize_language(language)
-    except LanguageError as exc:
-        raise LiveReviewError(str(exc), stage="config", cause=exc) from exc
-
     env = os.environ if environ is None else environ
     adapters = adapters or LiveReviewAdapters()
     repository = config.repository
@@ -858,7 +848,6 @@ def run_live_review(
         pr=pr,
         allow_fetch=fetch_ok,
         network_env=network_env or None,
-        language=language,
     )
 
     if adapters.llm_client is not None:
