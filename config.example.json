@@ -13,6 +13,15 @@
       "security_level": null
     }
   },
+  "repository": {
+    "root": "/data/oar/cache",
+    "allow_fetch": true,
+    "remote": "origin",
+    "git_executable": null,
+    "projects": {
+      "group/name": "group-name"
+    }
+  },
   "knowledge": {
     "root": null,
     "mandatory": [],

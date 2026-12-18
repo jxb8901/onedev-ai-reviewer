@@ -11,11 +11,15 @@ Safety (AGENTS.md / ADR-007 / ADR-010):
 - Does not check out reviewed SHAs into a working tree for review.
 - Disables replace-objects and lazy network fetch for partial clones.
 
-Bare-cache layout is declared for a later phase; this module does not
-fetch, mirror, or populate a cache.
+Trusted repository root/project mapping uses :class:`BareCacheLayout`.
+Controlled :meth:`GitRepository.fetch_refs` and bare clone helpers are
+explicit; authoritative tip freshness uses :func:`ls_remote_ref` (not
+stale local remote-tracking refs alone).
 """
 
 
+import errno
+import fcntl
 import math
 import os
 import re
@@ -82,10 +86,12 @@ class GitRepoConfig:
 
 @dataclass(frozen=True)
 class BareCacheLayout:
-    """Declared local bare-cache directory layout (ADR-016).
+    """Trusted local repository root / project mapping (ADR-016).
 
-    V0.1 prepares the interface only: no clone, fetch, mirror, or eviction.
-    Review still requires an already-available repository path.
+    Maps a OneDev project path to ``root/<sanitized-key>``. Prefer an
+    already-available clone; when missing, callers may ``clone --bare``
+    under lock. No checkout, hooks, working-tree modification, or cache
+    eviction manager.
     """
 
     root: Path
@@ -95,7 +101,7 @@ class BareCacheLayout:
             raise ValueError("bare cache root must be non-empty")
 
     def project_dir(self, project_key: str) -> Path:
-        """Return the intended bare repo path for a project key.
+        """Return the intended repo path for a project key.
 
         ``project_key`` is a trusted configuration identifier (not raw PR
         text). Path segments are sanitized; traversal is rejected.
@@ -105,10 +111,405 @@ class BareCacheLayout:
 
     def is_bare_repo(self, project_key: str) -> bool:
         """True when the declared path exists and looks like a bare Git repo."""
-        path = self.project_dir(project_key)
-        return path.is_dir() and (path / "HEAD").is_file() and (
+        return path_looks_like_git_repo(self.project_dir(project_key), bare_only=True)
+
+    def is_repo(self, project_key: str) -> bool:
+        """True when the mapped path looks like a Git worktree or bare repo."""
+        return path_looks_like_git_repo(self.project_dir(project_key), bare_only=False)
+
+
+def path_looks_like_git_repo(path, bare_only=False):
+    # type: (Path, bool) -> bool
+    path = Path(path)
+    if not path.is_dir():
+        return False
+    if bare_only:
+        return (path / "HEAD").is_file() and (
             (path / "objects").is_dir() or (path / "packed-refs").is_file()
         )
+    if (path / ".git").exists():
+        return True
+    return path_looks_like_git_repo(path, bare_only=True)
+
+
+def normalize_remote_url(url):
+    # type: (str) -> str
+    """Normalize a Git remote URL for trusted identity comparison."""
+    if not isinstance(url, str) or not url.strip():
+        raise GitError("remote URL must be non-empty", stage="remote_url")
+    text = url.strip()
+    if any(ch.isspace() or ch == "\0" for ch in text) or text.startswith("-"):
+        raise GitError("remote URL is invalid", stage="remote_url")
+    # Strip credentials if somehow present (comparison / redaction safety).
+    if "://" in text:
+        scheme, rest = text.split("://", 1)
+        if "@" in rest:
+            host_part = rest.rsplit("@", 1)[-1]
+            text = "{0}://{1}".format(scheme, host_part)
+    while text.endswith("/"):
+        text = text[:-1]
+    if text.endswith(".git"):
+        text = text[:-4]
+    return text.lower()
+
+
+def validate_trusted_remote_url(url, *, expected_normalized=None):
+    # type: (str, Optional[str]) -> str
+    """Validate a clone/fetch URL shape; optionally match an expected remote."""
+    normalized = normalize_remote_url(url)
+    if "://" not in normalized and not normalized.startswith("/"):
+        # Allow bare path / file remotes used in synthetic fixtures.
+        if not normalized.startswith("file:"):
+            raise GitError(
+                "remote URL must be an absolute URL or filesystem path",
+                stage="remote_url",
+            )
+    if expected_normalized is not None:
+        exp = normalize_remote_url(expected_normalized)
+        if normalized != exp:
+            raise GitError(
+                "configured remote URL does not match the trusted "
+                "OneDev project clone identity",
+                stage="remote_identity",
+            )
+    return normalized
+
+
+def build_onedev_clone_url(base_url, project_path):
+    # type: (str, str) -> str
+    """Build a trusted OneDev Git clone URL from base URL + project path.
+
+    Provisional shape: ``{base}/{project_path}`` (no credentials in URL).
+    Enterprise clone path remains subject to #13 confirmation.
+    """
+    if not isinstance(base_url, str) or not base_url.strip():
+        raise GitError("OneDev base URL is required for clone", stage="clone_url")
+    if not isinstance(project_path, str) or not project_path.strip():
+        raise GitError("project path is required for clone URL", stage="clone_url")
+    base = base_url.strip().rstrip("/")
+    project = project_path.strip().strip("/")
+    if (
+        any(ch.isspace() or ch == "\0" for ch in base)
+        or any(ch.isspace() or ch == "\0" for ch in project)
+        or ".." in project.split("/")
+        or project.startswith("/")
+    ):
+        raise GitError("clone URL components are invalid", stage="clone_url")
+    if "://" not in base:
+        raise GitError("OneDev base URL must include a scheme", stage="clone_url")
+    return "{0}/{1}".format(base, project)
+
+
+def ls_remote_ref(
+    url_or_remote,  # type: str
+    ref,  # type: str
+    *,
+    git_executable="git",  # type: str
+    timeout_s=DEFAULT_TIMEOUT_S,  # type: float
+    cwd=None,  # type: Optional[Path]
+    network_env=None,  # type: Optional[Mapping[str, str]]
+):
+    # type: (...) -> str
+    """Resolve the current tip of ``ref`` via ``git ls-remote`` (authoritative).
+
+    Does not trust local remote-tracking refs. Fail closed when the ref is
+    missing, ambiguous, or does not resolve to a full object id.
+    """
+    if (
+        not isinstance(url_or_remote, str)
+        or not url_or_remote.strip()
+        or any(ch.isspace() or ch == "\0" for ch in url_or_remote)
+        or url_or_remote.startswith("-")
+    ):
+        raise GitError("ls-remote URL/remote is invalid", stage="ls_remote")
+    if (
+        not isinstance(ref, str)
+        or not ref.strip()
+        or any(ch.isspace() or ch == "\0" for ch in ref)
+        or ref.startswith("-")
+    ):
+        raise GitError("ls-remote ref is invalid", stage="ls_remote")
+    ref = ref.strip()
+    result = _run_git_process(
+        git_executable,
+        ["ls-remote", "--refs", url_or_remote.strip(), ref],
+        stage="ls_remote",
+        timeout_s=timeout_s,
+        cwd=cwd,
+        network_env=network_env,
+    )
+    lines = [ln for ln in result.stdout.splitlines() if ln.strip()]
+    if not lines:
+        raise GitError(
+            "ls-remote found no matching ref {0!r}".format(ref),
+            stage="ls_remote",
+            repo_path=str(cwd) if cwd is not None else None,
+        )
+    matches = []  # type: List[str]
+    for line in lines:
+        parts = line.split()
+        if len(parts) < 2:
+            raise GitError(
+                "malformed ls-remote output",
+                stage="ls_remote",
+                repo_path=str(cwd) if cwd is not None else None,
+            )
+        sha = parts[0].strip().lower()
+        name = parts[1].strip()
+        if name == ref:
+            matches.append(sha)
+    if not matches:
+        raise GitError(
+            "ls-remote did not return exact ref {0!r}".format(ref),
+            stage="ls_remote",
+            repo_path=str(cwd) if cwd is not None else None,
+        )
+    if len(matches) != 1:
+        raise GitError(
+            "ls-remote returned ambiguous tips for {0!r}".format(ref),
+            stage="ls_remote",
+            repo_path=str(cwd) if cwd is not None else None,
+        )
+    sha = matches[0]
+    if not is_full_sha(sha):
+        raise GitError(
+            "ls-remote did not return a full object id",
+            stage="ls_remote",
+            repo_path=str(cwd) if cwd is not None else None,
+        )
+    return sha
+
+
+def clone_bare(
+    url,  # type: str
+    dest,  # type: Path
+    *,
+    git_executable="git",  # type: str
+    timeout_s=DEFAULT_TIMEOUT_S,  # type: float
+    network_env=None,  # type: Optional[Mapping[str, str]]
+):
+    # type: (...) -> Path
+    """Clone ``url`` as a bare repo into ``dest`` under an exclusive lock.
+
+    Reuses ``dest`` when it already looks like a Git repository. Never
+    checks out a working tree. Concurrent callers serialize on ``dest.lock``.
+    """
+    validate_trusted_remote_url(url)
+    dest = Path(dest)
+    if ".." in Path(dest).parts:
+        raise GitError("clone destination must not contain traversal", stage="clone")
+    parent = dest.parent
+    try:
+        parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise GitError(
+            "could not create bare cache parent directory",
+            stage="clone",
+            cause=exc,
+            repo_path=str(dest),
+        ) from exc
+    lock_path = Path(str(dest) + ".lock")
+    with _exclusive_file_lock(lock_path, timeout_s=timeout_s):
+        if path_looks_like_git_repo(dest, bare_only=False):
+            return dest.resolve()
+        if dest.exists():
+            raise GitError(
+                "clone destination exists but is not a Git repository",
+                stage="clone",
+                repo_path=str(dest),
+            )
+        partial = Path(
+            "{0}.partial.{1}".format(dest, os.getpid())
+        )
+        if partial.exists():
+            _rm_tree(partial)
+        try:
+            _run_git_process(
+                git_executable,
+                ["clone", "--bare", "--", url, str(partial)],
+                stage="clone",
+                timeout_s=timeout_s,
+                cwd=parent,
+                network_env=network_env,
+            )
+            os.rename(str(partial), str(dest))
+        except Exception:
+            if partial.exists():
+                _rm_tree(partial)
+            raise
+        if not path_looks_like_git_repo(dest, bare_only=True):
+            raise GitError(
+                "bare clone did not produce a usable repository",
+                stage="clone",
+                repo_path=str(dest),
+            )
+        return dest.resolve()
+
+
+def _rm_tree(path):
+    # type: (Path) -> None
+    if not path.exists():
+        return
+    for root, dirs, files in os.walk(str(path), topdown=False):
+        for name in files:
+            try:
+                os.unlink(os.path.join(root, name))
+            except OSError:
+                pass
+        for name in dirs:
+            try:
+                os.rmdir(os.path.join(root, name))
+            except OSError:
+                pass
+    try:
+        os.rmdir(str(path))
+    except OSError:
+        pass
+
+
+def _exclusive_file_lock(lock_path, timeout_s):
+    # type: (Path, float) -> Any
+    """Context manager: exclusive flock with timeout (no blind retries)."""
+
+    class _Lock(object):
+        def __enter__(self):
+            self._fh = open(str(lock_path), "a+b")
+            deadline = time.monotonic() + float(timeout_s)
+            while True:
+                try:
+                    fcntl.flock(self._fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    return self
+                except IOError as exc:
+                    if getattr(exc, "errno", None) not in (errno.EACCES, errno.EAGAIN):
+                        self._fh.close()
+                        raise GitError(
+                            "could not lock bare cache path",
+                            stage="clone_lock",
+                            cause=exc,
+                            repo_path=str(lock_path),
+                        ) from exc
+                    if time.monotonic() >= deadline:
+                        self._fh.close()
+                        raise GitError(
+                            "timed out waiting for bare cache lock",
+                            stage="clone_lock",
+                            repo_path=str(lock_path),
+                        )
+                    time.sleep(0.05)
+
+        def __exit__(self, exc_type, exc, tb):
+            try:
+                fcntl.flock(self._fh.fileno(), fcntl.LOCK_UN)
+            finally:
+                self._fh.close()
+
+    return _Lock()
+
+
+def remote_name_for_project(project_path):
+    # type: (str) -> str
+    """Deterministic remote name for a OneDev project path (cross-PR safe)."""
+    key = _sanitize_project_key(project_path).replace("/", "-")
+    return "oar-{0}".format(key)
+
+
+def _run_git_process(
+    git_executable,  # type: str
+    args,  # type: Sequence[str]
+    *,
+    stage,  # type: str
+    timeout_s=DEFAULT_TIMEOUT_S,  # type: float
+    cwd=None,  # type: Optional[Path]
+    network_env=None,  # type: Optional[Mapping[str, str]]
+    check=True,  # type: bool
+    max_stdout_bytes=DEFAULT_MAX_META_BYTES,  # type: int
+    max_stderr_bytes=DEFAULT_MAX_STDERR_BYTES,  # type: int
+):
+    # type: (...) -> "_GitCommandResult"
+    if not git_executable or not str(git_executable).strip():
+        raise GitError("git_executable must be non-empty", stage=stage)
+    argv = [str(git_executable), "-c", "core.hooksPath=/dev/null", *list(args)]
+    env = _scrubbed_git_env()
+    if network_env:
+        for key, value in network_env.items():
+            if value is not None:
+                env[str(key)] = str(value)
+    cwd_s = str(cwd) if cwd is not None else None
+    try:
+        proc = subprocess.Popen(
+            argv,
+            cwd=cwd_s,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            stdin=subprocess.DEVNULL,
+            env=env,
+        )
+    except FileNotFoundError as exc:
+        raise GitError(
+            "git executable not found",
+            stage=stage,
+            cause=exc,
+            argv=argv,
+            repo_path=cwd_s,
+        ) from exc
+    except OSError as exc:
+        raise GitError(
+            "failed to start git process",
+            stage=stage,
+            cause=exc,
+            argv=argv,
+            repo_path=cwd_s,
+        ) from exc
+    try:
+        (
+            stdout_data,
+            stderr_data,
+            returncode,
+            hit_stdout_budget,
+            hit_stderr_budget,
+            terminated_for_budget,
+        ) = _communicate_bounded(
+            proc,
+            timeout_s=float(timeout_s),
+            max_stdout_bytes=max_stdout_bytes,
+            max_stderr_bytes=max_stderr_bytes,
+        )
+    except _ProcessTimeout as exc:
+        raise GitError(
+            "git command timed out",
+            stage=stage,
+            cause=exc,
+            argv=argv,
+            repo_path=cwd_s,
+            stderr=exc.stderr,
+            partial_stdout=exc.stdout,
+        ) from exc
+    if hit_stderr_budget or hit_stdout_budget:
+        raise GitError(
+            "git output exceeded configured byte budget",
+            stage="stdout_budget" if hit_stdout_budget else "stderr_budget",
+            git_exit_code=returncode,
+            argv=argv,
+            repo_path=cwd_s,
+            stderr=stderr_data,
+            partial_stdout=stdout_data,
+            terminated_for_budget=terminated_for_budget,
+        )
+    result = _GitCommandResult(
+        returncode=returncode,
+        stdout_bytes=stdout_data,
+        stderr_bytes=stderr_data,
+    )
+    if check and returncode != 0:
+        raise GitError(
+            _classify_git_failure(stage, returncode, stderr_data),
+            stage=stage,
+            git_exit_code=returncode,
+            argv=argv,
+            repo_path=cwd_s,
+            stderr=stderr_data,
+        )
+    return result
 
 
 @dataclass(frozen=True)
@@ -372,6 +773,247 @@ class GitRepository:
             return True
         except GitError:
             return False
+
+    def resolve_ref(self, ref: str, *, what: str = "ref") -> str:
+        """Resolve a local ref name to a full commit id; fail if missing.
+
+        ``ref`` must be a non-empty Git ref-ish without whitespace or NUL.
+        Used for current branch tips (e.g. ``refs/heads/main`` or
+        ``refs/remotes/origin/main``), never for untrusted PR text as a
+        shell argument beyond argv.
+        """
+        if (
+            not isinstance(ref, str)
+            or not ref.strip()
+            or any(ch.isspace() or ch == "\0" for ch in ref)
+            or ref.startswith("-")
+        ):
+            raise GitError(
+                "{0} is not a valid ref name".format(what),
+                stage="resolve_ref",
+                repo_path=str(self._path),
+            )
+        try:
+            out = self._run(
+                ["rev-parse", "--verify", "--quiet", "{0}^{{commit}}".format(ref)],
+                stage="resolve_ref",
+            )
+        except GitError as exc:
+            raise GitError(
+                "{0} not found: {1}".format(what, ref),
+                stage="resolve_ref",
+                git_exit_code=exc.git_exit_code,
+                cause=exc,
+                argv=exc.argv,
+                repo_path=exc.repo_path,
+                stderr=exc.stderr,
+            ) from exc
+        full = out.stdout.strip().lower()
+        if not is_full_sha(full):
+            raise GitError(
+                "{0} did not resolve to a full object id".format(what),
+                stage="resolve_ref",
+                repo_path=str(self._path),
+            )
+        return full
+
+    def resolve_branch_tip(
+        self,
+        branch: str,
+        *,
+        remote: str = "origin",
+    ):
+        # type: (str, str) -> str
+        """Resolve the current tip of ``branch`` from local heads or remotes.
+
+        Prefers ``refs/remotes/<remote>/<branch>``, then ``refs/heads/<branch>``.
+        Fail closed when neither ref exists — callers must fetch explicitly
+        when policy allows.
+        """
+        if (
+            not isinstance(branch, str)
+            or not branch.strip()
+            or any(ch.isspace() or ch == "\0" for ch in branch)
+            or ".." in branch
+            or branch.startswith("-")
+            or branch.startswith("/")
+        ):
+            raise GitError(
+                "branch name is invalid",
+                stage="resolve_branch_tip",
+                repo_path=str(self._path),
+            )
+        if (
+            not isinstance(remote, str)
+            or not remote.strip()
+            or any(ch.isspace() or ch == "\0" for ch in remote)
+            or remote.startswith("-")
+        ):
+            raise GitError(
+                "remote name is invalid",
+                stage="resolve_branch_tip",
+                repo_path=str(self._path),
+            )
+        candidates = (
+            "refs/remotes/{0}/{1}".format(remote, branch),
+            "refs/heads/{0}".format(branch),
+        )
+        last_exc = None  # type: Optional[GitError]
+        for ref in candidates:
+            try:
+                return self.resolve_ref(ref, what="branch tip")
+            except GitError as exc:
+                last_exc = exc
+                continue
+        raise GitError(
+            "current tip for branch {0!r} not found locally "
+            "(tried remotes/{1} and heads); fetch or provide objects".format(
+                branch, remote
+            ),
+            stage="resolve_branch_tip",
+            cause=last_exc,
+            repo_path=str(self._path),
+        )
+
+    def remote_url(self, remote="origin"):
+        # type: (str) -> str
+        """Return the configured URL for ``remote`` (fail if missing)."""
+        if (
+            not isinstance(remote, str)
+            or not remote.strip()
+            or any(ch.isspace() or ch == "\0" for ch in remote)
+            or remote.startswith("-")
+        ):
+            raise GitError(
+                "remote name is invalid",
+                stage="remote_url",
+                repo_path=str(self._path),
+            )
+        out = self._run(
+            ["remote", "get-url", remote.strip()],
+            stage="remote_url",
+        )
+        url = out.stdout.strip()
+        if not url:
+            raise GitError(
+                "remote {0!r} has an empty URL".format(remote),
+                stage="remote_url",
+                repo_path=str(self._path),
+            )
+        return url
+
+    def ensure_remote_url(
+        self,
+        remote,  # type: str
+        expected_url,  # type: str
+        *,
+        create=True,  # type: bool
+    ):
+        # type: (...) -> str
+        """Ensure ``remote`` exists and matches the trusted clone URL."""
+        expected = validate_trusted_remote_url(expected_url)
+        if (
+            not isinstance(remote, str)
+            or not remote.strip()
+            or any(ch.isspace() or ch == "\0" for ch in remote)
+            or remote.startswith("-")
+        ):
+            raise GitError(
+                "remote name is invalid",
+                stage="remote_identity",
+                repo_path=str(self._path),
+            )
+        remote = remote.strip()
+        listed = self._run(
+            ["remote"],
+            stage="remote_identity",
+            check=False,
+        )
+        names = {
+            line.strip()
+            for line in listed.stdout.splitlines()
+            if line.strip()
+        }
+        if remote not in names:
+            if not create:
+                raise GitError(
+                    "remote {0!r} is not configured".format(remote),
+                    stage="remote_identity",
+                    repo_path=str(self._path),
+                )
+            self._run(
+                ["remote", "add", remote, expected_url],
+                stage="remote_identity",
+            )
+        else:
+            current = self.remote_url(remote)
+            validate_trusted_remote_url(current, expected_normalized=expected)
+        return expected
+
+    def ls_remote(
+        self,
+        ref,  # type: str
+        *,
+        remote="origin",  # type: str
+        url=None,  # type: Optional[str]
+        network_env=None,  # type: Optional[Mapping[str, str]]
+    ):
+        # type: (...) -> str
+        """Authoritative tip for ``ref`` via ls-remote (not local tracking)."""
+        target = url if url is not None else remote
+        return ls_remote_ref(
+            target,
+            ref,
+            git_executable=self._config.git_executable,
+            timeout_s=float(self._config.timeout_s),
+            cwd=self._path,
+            network_env=network_env,
+        )
+
+    def fetch_refs(
+        self,
+        remote="origin",  # type: str
+        refspecs=(),  # type: Sequence[str]
+        network_env=None,  # type: Optional[Mapping[str, str]]
+    ):
+        # type: (...) -> None
+        """Controlled fetch of explicit refspecs. Never checks out.
+
+        ``git fetch --no-tags`` with argv-only remote/refspecs. Disabled
+        hooks; no working-tree updates. Callers must set allow_fetch in
+        trusted config (or CLI) before invoking.
+        """
+        if (
+            not isinstance(remote, str)
+            or not remote.strip()
+            or any(ch.isspace() or ch == "\0" for ch in remote)
+            or remote.startswith("-")
+        ):
+            raise GitError(
+                "remote name is invalid",
+                stage="fetch",
+                repo_path=str(self._path),
+            )
+        specs = list(refspecs) if refspecs else []
+        for spec in specs:
+            if (
+                not isinstance(spec, str)
+                or not spec.strip()
+                or any(ch.isspace() or ch == "\0" for ch in spec)
+                or spec.startswith("-")
+            ):
+                raise GitError(
+                    "fetch refspec is invalid",
+                    stage="fetch",
+                    repo_path=str(self._path),
+                )
+        argv = ["fetch", "--no-tags", remote]
+        if specs:
+            argv.extend(specs)
+        else:
+            # Default: update remote-tracking branches only (no PR checkout).
+            argv.append("+refs/heads/*:refs/remotes/{0}/*".format(remote))
+        self._run(argv, stage="fetch", network_env=network_env)
 
     def merge_base(self, target_sha: str, source_sha: str) -> str:
         """Return the unique merge-base of target and source.
@@ -723,10 +1365,15 @@ class GitRepository:
         stage: str,
         check: bool = True,
         max_stdout_bytes: Optional[int] = None,
+        network_env: Optional[Mapping[str, str]] = None,
     ) -> "_GitCommandResult":
         git = self._config.git_executable
         argv = [git, "-c", "core.hooksPath=/dev/null", *args]
         env = _scrubbed_git_env()
+        if network_env:
+            for key, value in network_env.items():
+                if value is not None:
+                    env[str(key)] = str(value)
         repo_path = str(self._path)
         try:
             proc = subprocess.Popen(
@@ -1016,8 +1663,29 @@ def _communicate_bounded(
 
 
 def _scrubbed_git_env() -> Dict[str, str]:
-    """Minimal env for git: keep PATH/lang, drop hook and external-diff vars."""
-    keep = ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "SYSTEMROOT", "WINDIR")
+    """Minimal env for git: keep PATH/lang and trusted credential/SSH context.
+
+    Preserves ``HOME`` / ``XDG_CONFIG_HOME`` so the operator's
+    ``credential.helper`` (e.g. store) and SSH agent config apply to network
+    Git. Preserves ``SSH_AUTH_SOCK`` / ``SSH_AGENT_PID`` for agent auth.
+    Always strips ``GIT_ASKPASS`` / ``SSH_ASKPASS`` so REST tokens are never
+    injected into unexpected prompts; do not invent a token-based askpass.
+    """
+    keep = (
+        "PATH",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "SYSTEMROOT",
+        "WINDIR",
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "XDG_CONFIG_HOME",
+        "XDG_CACHE_HOME",
+        "SSH_AUTH_SOCK",
+        "SSH_AGENT_PID",
+    )
     env = {k: v for k, v in os.environ.items() if k in keep}
     env["GIT_PAGER"] = "cat"
     env["GIT_TERMINAL_PROMPT"] = "0"

@@ -116,8 +116,8 @@ this adapter:
 
 ```sh
 oar doctor                 # prereq + config + llm mock + onedev skip
-oar doctor --check llm --model deepseek
-oar doctor --llm live      # fails closed: mode=unverified, exit 2
+oar doctor --llm mock --check llm --model deepseek
+oar doctor                  # default --llm live; fails closed: mode=unverified
 ```
 
 The LLM check sends one synthetic ping (mock) and reports mode/detail.
@@ -125,15 +125,14 @@ A mock/simulated result proves only the interface; live acceptance
 requires the verified gateway. A blank `--model` is a clean CLI error
 (exit 2). See [install.md](install.md) and [troubleshooting.md](troubleshooting.md).
 
-## CLI review vs live adapter (#13)
+## CLI review vs live adapter (#33 / #13)
 
-`oar review` remains **mock-only** by design for V0.1 synthetic flows: it
-injects `MockLLMClient` so dry-run acceptance never depends on a gateway.
-Trusted config already carries per-alias endpoint, `api_key_env`, TLS, and
-budget fields. `build_openai_client(model, tls, environ=...)` is the
-factory that turns that trusted configuration into
+Synthetic `oar review` (explicit SHAs + `--diff-file`) stays **mock-only**
+so dry-run acceptance never depends on a gateway. Live `oar review`
+(`--project` + `--pr-number` + `--repo`, no manual SHAs) wires
+`build_openai_client(model, tls, environ=...)` into
 `OpenAICompatibleClient` (independent LLM SSL context, Bearer from env,
-no `/models`). Wiring that factory into an explicit live review path —
-and claiming enterprise completion / response fields / PR write — remains
-**#13 manual acceptance**; this baseline only provides the adapter and
-factory without asserting live success.
+no `/models`) together with OneDev identity, Git diff, and publisher
+(#33). Claiming enterprise completion / response fields / real PR write
+success remains **#13 manual acceptance**; synthetic HTTP/Git E2E proves
+CLI wiring only.

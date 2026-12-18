@@ -197,18 +197,22 @@ class DoctorCliTests(unittest.TestCase):
         return code, out.getvalue(), err.getvalue()
 
     def test_doctor_builtin_default(self):
-        code, out, _ = self.run_cli(["doctor"], {})
+        code, out, _ = self.run_cli(["doctor", "--llm", "mock"], {})
         self.assertEqual(code, 0)
         self.assertIn("alias=qwen", out)
         self.assertIn("selection=built-in-default", out)
         self.assertIn("mode=mock", out)
 
     def test_doctor_env_model_and_unknown_no_fallback(self):
-        code, out, _ = self.run_cli(["doctor"], {"OAR_MODEL": "deepseek"})
+        code, out, _ = self.run_cli(
+            ["doctor", "--llm", "mock"], {"OAR_MODEL": "deepseek"}
+        )
         self.assertEqual(code, 0)
         self.assertIn("alias=deepseek", out)
         self.assertIn("selection=environment", out)
-        code, out, err = self.run_cli(["doctor", "--model", "nope"], {})
+        code, out, err = self.run_cli(
+            ["doctor", "--llm", "mock", "--model", "nope"], {}
+        )
         self.assertEqual(code, 2)
         self.assertIn("no fallback", out + err)
 
@@ -216,22 +220,35 @@ class DoctorCliTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "oar.json"
             path.write_text(json.dumps(SAMPLE))
-            code, out, _ = self.run_cli(["doctor", "--config", str(path)], {})
+            code, out, _ = self.run_cli(
+                ["doctor", "--llm", "mock", "--config", str(path)], {}
+            )
             self.assertEqual(code, 0)
             self.assertIn("alias=deepseek", out)
             self.assertIn("selection=config-default", out)
             code, out, err = self.run_cli(
-                ["doctor", "--config", str(path), "--model", "legacy"], {}
+                [
+                    "doctor",
+                    "--llm",
+                    "mock",
+                    "--config",
+                    str(path),
+                    "--model",
+                    "legacy",
+                ],
+                {},
             )
             self.assertEqual(code, 2)
             self.assertIn("disabled", out + err)
 
     def test_doctor_live_still_unverified_and_secret_not_printed(self):
         code, out, err = self.run_cli(
-            ["doctor", "--llm", "live"], {"OAR_QWEN_API_KEY": "synthetic-value"}
+            ["doctor"], {"OAR_QWEN_API_KEY": "synthetic-value"}
         )
         self.assertEqual(code, 2)
-        self.assertIn("mode=unverified", out)
+        # Built-in defaults have no endpoint; live fails closed (no mock fallback).
+        self.assertIn("mode=live", out)
+        self.assertNotIn("mode=mock", out)
         self.assertNotIn("synthetic-value", out + err)
 
 

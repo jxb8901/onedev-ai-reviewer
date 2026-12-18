@@ -24,7 +24,17 @@ error or live-LLM unverified.
 | `INCOMPLETE` before LLM | Truncated/empty/unlabelled diff, oversized input, knowledge budget | Supply complete evidence; reduce knowledge; see [review-engine.md](review-engine.md) |
 | `FAILED` + `UNDETERMINED` | Invalid model JSON, timeout, publisher error | Do not treat as no findings; check diagnostics |
 | `STALE` on publish | Source/target SHA moved | Re-run against current SHAs |
-| `--publish` fails closed | No OAR-09 publisher wired in CLI | Dry-run only until publisher lands (#10) |
+| Synthetic `--publish` refused | Mock path must not write to OneDev (#33) | Use `--mode live` with `review --repo … --publish` |
+| Doctor `mode=unverified` offline | LLM probe defaults to live | Pass `--llm mock` for offline/CI |
+| Missing target tip / objects | Tips use `git ls-remote` on branch refs | Enable `--fetch` / `repository.allow_fetch`; check remotes |
+| Stale local refs but remote moved | Local tracking is not authoritative | Expected — ls-remote sees remote; publish refuses drift |
+| Auto clone refused | Mapped path missing and fetch disabled | Set `repository.allow_fetch: true` or pass `--fetch` / `--repo` |
+| Git auth prompts / 401 on clone | REST token is not used for Git | Configure `credential.helper` / SSH agent under the operator HOME |
+| Publish fails after PR retarget | Metadata re-read before write | Re-run review against the new target/source identity |
+| Live review missing credentials | `OAR_ONEDEV_*` or model `api_key_env` unset | Set trusted env vars; never put secrets in JSON |
+| Ambiguous publish failure | Timeout/5xx after comment may exist | Search PR for idempotency marker; do not blind-retry |
+| Publish fails resolving `/users/me` | Token lacks identity or endpoint unavailable | Fix OneDev credentials/permissions; dry-run does not call `/users/me` |
+| Comment create HTTP 500 without `userId` | 16.5.8 requires authenticated `userId` | Use a build that resolves `/users/me` on `--publish` only |
 | Secret appears in logs | Bug | Stop; file issue; never commit the log |
 
 ## Installation
@@ -46,7 +56,8 @@ error or live-LLM unverified.
 ## Getting a clean local signal
 
 ```sh
-PYTHONPATH=src python3 -m oar doctor --check prereq
-PYTHONPATH=src python3 -m oar doctor --check config --config config.example.json
+PYTHONPATH=src python3 -m oar doctor --llm mock --check prereq
+PYTHONPATH=src python3 -m oar doctor --llm mock --check config \
+  --config config.example.json
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```

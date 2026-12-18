@@ -42,7 +42,7 @@ jobs:
               test "$status" -eq 0
               python -m oar --help
               python -m oar --version
-              python -m oar doctor --check prereq --check config --check llm
+              python -m oar doctor --llm mock --check prereq --check config --check llm
             '
 
   test:
@@ -94,7 +94,7 @@ jobs:
         run: |
           PYTHONPATH=src python3 -m oar --help
           PYTHONPATH=src python3 -m oar --version
-          PYTHONPATH=src python3 -m oar doctor --check prereq --check config --check llm
+          PYTHONPATH=src python3 -m oar doctor --llm mock --check prereq --check config --check llm
       - name: Installed console script smoke test
         run: |
           # Pre-provision build tooling (newer setup-python images may not
@@ -104,7 +104,7 @@ jobs:
           cd /tmp
           oar --help
           oar --version
-          oar doctor --check prereq --check llm
+          oar doctor --llm mock --check prereq --check llm
       # Build + upload the offline package once per workflow (Python 3.10
       # only). CI artifacts are synthetic/mock evidence for reviewers —
       # not a formal v0.1.0-rc1 GitHub prerelease.

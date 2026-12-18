@@ -64,7 +64,8 @@ Since OneDev 7.8.0 the REST prefix is `/~api` (not `/api`).
 | Issue | GET | `/issues/{issueId}` | |
 | Issue links | GET | `/issues/{issueId}/links` | |
 | Issue pulls | GET | `/issues/{issueId}/pulls` | |
-| Create comment | POST | `/pull-request-comments` | Body provisional: `requestId`, `content`, optional `userId` |
+| Authenticated user | GET | `/users/me` | Positive integer `id` required for comment create |
+| Create comment | POST | `/pull-request-comments` | Body: `requestId`, `userId`, `content` (16.5.8 requires `userId`) |
 | Update comment | POST | `/pull-request-comments/{commentId}` | Body: JSON string content |
 | Get comment | GET | `/pull-request-comments/{commentId}` | |
 

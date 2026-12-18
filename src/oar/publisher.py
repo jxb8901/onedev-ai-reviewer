@@ -166,7 +166,12 @@ class CommentTransport(Protocol):
     """
 
     def post_comment(
-        self, *, project: str, pr_number: int, body: str
+        self,
+        *,
+        project: str,
+        pr_number: int,
+        body: str,
+        user_id: Optional[int] = None,
     ) -> Union[str, int]:
         ...
 
@@ -180,10 +185,20 @@ class MockTransport:
     calls: List[Dict[str, Any]] = field(default_factory=list)
 
     def post_comment(
-        self, *, project: str, pr_number: int, body: str
+        self,
+        *,
+        project: str,
+        pr_number: int,
+        body: str,
+        user_id: Optional[int] = None,
     ) -> object:
         self.calls.append(
-            {"project": project, "pr_number": pr_number, "body": body}
+            {
+                "project": project,
+                "pr_number": pr_number,
+                "body": body,
+                "user_id": user_id,
+            }
         )
         if self.error is not None:
             raise self.error
@@ -195,15 +210,19 @@ class MockTransport:
 
 
 class OneDevCommentTransport:
-    """Adapt the provisional OneDev client comment shape (unverified).
+    """Adapt the OneDev client comment create shape (16.5.8 write path).
 
     ``client`` is duck-typed: anything with
-    ``create_pull_request_comment(request_id, content) -> int`` (the
-    OAR-02 client's provisional ``POST /pull-request-comments`` shape).
+    ``create_pull_request_comment(request_id, content, user_id=...) -> int``.
     OneDev's internal request id differs from the PR number, so the
     caller must inject ``resolve_request_id(project, pr_number)``.
-    No live behaviour is claimed; verify against 16.5.8 via the probe
-    before trusting this in production.
+
+    Authenticated ``userId`` must already be resolved by the review
+    engine (via ``GET /users/me``) **before** the final freshness
+    check; this transport only POSTs ``requestId`` / ``userId`` /
+    ``content`` with no further identity network reads. No manual
+    userId config, persistent cache, dry-run identity lookup, or blind
+    retry.
     """
 
     def __init__(
@@ -215,9 +234,14 @@ class OneDevCommentTransport:
         self._resolve = resolve_request_id
 
     def post_comment(
-        self, *, project: str, pr_number: int, body: str
+        self,
+        *,
+        project: str,
+        pr_number: int,
+        body: str,
+        user_id: Optional[int] = None,
     ) -> object:
-        # Resolution failure happens before any write: definite.
+        # Resolution failures happen before any write: definite.
         try:
             request_id = self._resolve(project, pr_number)
         except Exception as exc:
@@ -233,12 +257,25 @@ class OneDevCommentTransport:
             raise TransportError(
                 "resolved OneDev request id is malformed", ambiguous=False
             )
+        if (
+            isinstance(user_id, bool)
+            or not isinstance(user_id, int)
+            or user_id <= 0
+        ):
+            raise TransportError(
+                "authenticated OneDev user id is required and must be "
+                "a positive integer (resolve via GET /users/me before "
+                "the final freshness check)",
+                ambiguous=False,
+            )
         # Client errors propagate; CommentPublisher classifies them by
         # http_status / timeout type (OneDevError carries http_status,
         # OneDevTimeoutError is a timeout).
         # Return the original value: CommentPublisher validates its
         # type/value (bool/0/object are malformed, never stringified).
-        return self._client.create_pull_request_comment(request_id, body)
+        return self._client.create_pull_request_comment(
+            request_id, body, user_id=user_id
+        )
 
 
 def escape_markdown(
@@ -763,13 +800,19 @@ class CommentPublisher:
         self.last_preview = body
         return body
 
-    def publish(self, report: ReviewReport) -> PublishReceipt:
+    def publish(
+        self, report: ReviewReport, user_id: Optional[int] = None
+    ) -> PublishReceipt:
         """Publish once, or raise a classified :class:`PublishError`.
 
         Refusals happen before any write. Transport failures are
         classified definite vs ambiguous; there is no silent retry in
         either case. Ambiguous failures carry the idempotency marker
         so the caller can check for an existing comment first.
+
+        For OneDev writes, ``user_id`` must already be resolved before
+        the final freshness check (engine ordering); dry-run ignores it
+        and never performs identity lookup.
         """
         _check_publishable(report)
         marker = idempotency_marker(report)
@@ -782,11 +825,23 @@ class CommentPublisher:
                 published=False,
             )
         assert self._transport is not None
+        # Never publish mock/simulated results through the OneDev adapter
+        # (issue #33). MockTransport remains available for offline tests.
+        mode = getattr(report, "mode", "")
+        if mode in ("mock", "simulated") and isinstance(
+            self._transport, OneDevCommentTransport
+        ):
+            raise PublishRefusedError(
+                "refusing to publish mock/simulated results to OneDev; "
+                "synthetic reviews cannot write to a real pull request",
+                marker=marker,
+            )
         try:
             receipt = self._transport.post_comment(
                 project=report.project,
                 pr_number=report.pr_number,
                 body=body,
+                user_id=user_id,
             )
         except PublishError:
             raise

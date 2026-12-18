@@ -1,7 +1,7 @@
 # OneDev AI Reviewer (OAR)
 Lightweight, memory-aware and knowledge-aware AI code reviewer for self-hosted OneDev.
 
-**Status:** V0.1.0 development. CLI bootstrap, OneDev REST client/probe (`onedev-probe`), local Git merge-base diff (`git-diff`), host `doctor` (prerequisites, config, LLM mock, optional OneDev), trusted configuration/model aliases, structured diagnostics (`diagnostics-demo`), structured review result validation (`validate-result`), basic knowledge loader/context budget (`knowledge-load`), a minimal dry-run review engine (`review`, mock LLM), an advisory PR summary publisher with model attribution (library; mock transport only, not yet wired into the CLI), and offline Linux packaging (`packaging/`); not yet a working live reviewer. Live gateway protocol is unverified. Formal `v0.1.0-rc1` waits on maintainer publication after packaging merge.
+**Status:** V0.1.0 development. CLI bootstrap through offline packaging, plus live CLI review wiring (#33): `oar review --project … --pr-number … --repo …` resolves identity via OneDev+Git, uses the OpenAI-compatible adapter and adaptive budget, and publishes one advisory comment only with explicit `--publish` (dry-run default). Synthetic mock review (explicit SHAs/diff) remains separate and never publishes to OneDev. Enterprise OneDev/gateway contracts are unverified until #13. Formal `v0.1.0-rc1` waits on maintainer publication after blocking fixes (including #32) and RC packaging.
 
 Python CLI for native Linux, initially targeting OneDev 16.5.8 Community and configurable enterprise LLM gateways. No Docker, database or agent framework. Advisory review only; humans merge.
 
@@ -17,8 +17,8 @@ V1 goals: external knowledge, shared PR memory, bounded read-only source expansi
 - [Structured diagnostics](docs/diagnostics.md)
 - [Review result validation](docs/review-result.md)
 - [Knowledge loader & context budget](docs/knowledge.md) (samples: `samples/knowledge/`)
-- [Review engine](docs/review-engine.md) (dry-run default; mock evidence only)
-- [PR summary publisher](docs/publisher.md) (advisory Markdown, dry-run default; mock transport only)
+- [Review engine](docs/review-engine.md) (live project+PR or synthetic mock; dry-run default)
+- [PR summary publisher](docs/publisher.md) (advisory Markdown; live CLI `--publish` wired)
 - [Offline installation](docs/install.md)
 - [Acceptance (mock vs real)](docs/acceptance.md)
 - [Troubleshooting](docs/troubleshooting.md)
@@ -80,26 +80,48 @@ Run the offline test suite:
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
 
-Host doctor (prerequisites, config, LLM mock; OneDev skipped without
-credentials; `--llm live` fails closed):
+Host doctor (prerequisites, config, LLM; OneDev skipped without
+credentials). LLM probe defaults to **live** (fails closed /
+`mode=unverified` until #13). Offline/CI must pass `--llm mock`:
 
 ```sh
-PYTHONPATH=src python3 -m oar doctor
-PYTHONPATH=src python3 -m oar doctor --config config.example.json --model qwen
+PYTHONPATH=src python3 -m oar doctor --llm mock
+PYTHONPATH=src python3 -m oar doctor --llm mock \
+  --config config.example.json --model qwen
 PYTHONPATH=src python3 -m oar diagnostics-demo --scenario failed
 PYTHONPATH=src python3 -m oar validate-result --fixture empty-completed
 PYTHONPATH=src python3 -m oar knowledge-load \
   --root samples/knowledge --mandatory always.md --optional style.md
 ```
 
-Run one synthetic mock review (dry-run; nothing is published):
+Run one synthetic mock review (`--mode mock`; dry-run; nothing is published):
 
 ```sh
-PYTHONPATH=src python3 -m oar review --project group/name --pr-number 7 \
+PYTHONPATH=src python3 -m oar review --mode mock \
+  --project group/name --pr-number 7 \
   --source-sha <40-hex> --target-sha <40-hex> --merge-base-sha <40-hex> \
   --diff-file samples/acceptance/synthetic.patch \
   --changed-path app.py --diff-complete
 ```
 
 (`--diff-complete` is caller-supplied synthetic evidence, explicitly
-unverified; without it the review is INCOMPLETE.)
+unverified; without it the review is INCOMPLETE. Synthetic `--publish`
+is refused. Review mode defaults to **live**.)
+
+Live review shape (trusted clone or `repository.root` + OneDev/gateway
+credentials; dry-run default; enterprise contracts unverified until #13).
+Authoritative tips use `git ls-remote` on PR `sourceBranch` /
+`targetBranch`. Optional `--fetch` / `repository.allow_fetch` enables
+automatic bare clone and controlled fetch of required objects:
+
+```sh
+PYTHONPATH=src python3 -m oar review \
+  --project group/name --pr-number 128 \
+  --repo /path/to/trusted/clone \
+  --config /etc/oar/config.json --model deepseek
+# Explicit OneDev comment (after SHA recheck):
+PYTHONPATH=src python3 -m oar review \
+  --project group/name --pr-number 128 \
+  --repo /path/to/trusted/clone \
+  --config /etc/oar/config.json --model deepseek --publish
+```

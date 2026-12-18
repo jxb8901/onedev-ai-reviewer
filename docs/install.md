@@ -11,7 +11,7 @@ Documented; **not** downloaded by the installer:
 | Requirement | Notes |
 |---|---|
 | Linux | Initial target for the offline tar.gz |
-| Python 3.6.8+ | Approved baseline RHEL 8.10 / CPython 3.6.8 (`AGENTS.md`, #29) |
+| Python 3.6.8+ | Approved baseline RHEL 8.10 / CPython 3.6.8 (`AGENTS.md`, #29). Other 3.6.x (e.g. 3.6.15) may run locally; ship/CI gate is still actual 3.6.8. |
 | Git on `PATH` | Used for merge-base diffs (OAR-04); never checks out reviewed commits |
 | TLS trust store | HTTPS to OneDev/gateway when those are configured |
 
@@ -98,7 +98,22 @@ Point trusted config explicitly (no implicit discovery):
 
 ```sh
 export OAR_CONFIG=/etc/oar/config.json   # after you create it
-oar doctor --config "$OAR_CONFIG"
+oar doctor --llm mock --config "$OAR_CONFIG"
+```
+
+Live advisory review (default `--mode live`; after OneDev/gateway
+credentials and a trusted clone or `repository.root` mapping; dry-run
+default; contracts unverified until #13):
+
+```sh
+export OAR_ONEDEV_URL=… OAR_ONEDEV_USER=… OAR_ONEDEV_TOKEN=…
+# plus the selected model's api_key_env from config.json
+oar review --project group/name --pr-number 128 \
+  --repo /data/oar/cache/group-name --config "$OAR_CONFIG" --model deepseek
+# explicit publish:
+oar review --project group/name --pr-number 128 \
+  --repo /data/oar/cache/group-name --config "$OAR_CONFIG" \
+  --model deepseek --publish
 ```
 
 ## Uninstall
