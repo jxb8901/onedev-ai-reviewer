@@ -4,7 +4,17 @@ All notable changes to OneDev AI Reviewer (OAR) are documented here.
 Public entries describe synthetic/mock capabilities only; live OneDev and
 gateway contracts remain unverified until internal probes succeed.
 
-## [0.1.0.dev0] — unreleased
+## [0.1.0.dev1] — development acceptance candidate
+
+Integrated #35 and #39 after #33 live CLI integration. Fixed Traditional
+Chinese + English review, OneDev 16.5.8 version/query compatibility,
+bounded doctor probes and trusted diagnostic redaction. This handoff
+implements #40 version consistency and manual acceptance requirements:
+exact runtime/package version, source commit, checksum, retained main CI
+artifact, and [version-specific acceptance](docs/acceptance/0.1.0.dev1.md).
+No formal release or live acceptance is claimed; #13 remains human-owned.
+
+## [0.1.0.dev0] — foundation development baseline
 
 Foundation work toward v0.1.0-rc1 (issues #12 / OAR-11, #29 runtime baseline).
 

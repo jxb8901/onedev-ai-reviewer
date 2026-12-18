@@ -49,7 +49,7 @@ PYTHONPATH=src python3 -m oar review --mode mock ... --diff-complete --publish
 # oar review ... --model deepseek --publish
 
 # Offline package build + exclusion checks (see tests/test_packaging.py)
-python3 packaging/build_offline_tarball.py --dist-dir /tmp/oar-dist-test
+python3 packaging/build_offline_tarball.py --version 0.1.0-ci --dist-dir /tmp/oar-dist-test
 ```
 
 Covered by `tests/test_acceptance.py`, `tests/test_live_review_e2e.py`,
@@ -142,3 +142,5 @@ No formal v0.1.0 until explicit human approval after #13.
 
 ## Mandatory version-specific acceptance (#40)
 This guide is the reusable baseline, not a substitute for `docs/acceptance/<version>.md` shipped with every operator package. See [release acceptance policy](release-acceptance-policy.md). Each delivered fix or improvement receives a fresh immutable version and updated steps/checklist, actual results and human confirmation. Prior evidence requires explicit impact assessment.
+
+For 0.1.0.dev1 see [the version-specific checklist](acceptance/0.1.0.dev1.md). The strict builder option is `--acceptance` with SOURCE_COMMIT and matching tracked VERSION/runtime/changelog/checklist. The main CI version-change job verifies the install and uploads the retained package/checksum/guide after all regression jobs pass. Do not substitute an ordinary PR artifact for this handoff.
