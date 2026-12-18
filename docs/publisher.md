@@ -126,4 +126,4 @@ classification by HTTP status / timeout type.
   non-completed reports but does not perform identity or SHA reads.
 
 ## Planned localization and custom templates
-#36 localizes built-in headings, severity/verdict labels and advisory notice. #37 adds trusted external Markdown templates using finite placeholders. Canonical results, mandatory attribution, marker, escaping, bounds and publication guards remain unchanged. See [review presentation design](review-presentation.md). These options are planned, not implemented by this documentation change.
+#36 uses one fixed Traditional Chinese + English Markdown format, paired per finding without duplicating findings or locations. No language selection or other languages. #37 adds trusted external Markdown templates using finite placeholders. Canonical results, mandatory attribution, marker, escaping, bounds and publication guards remain unchanged. See [review presentation design](review-presentation.md). These options are planned, not implemented by this documentation change.

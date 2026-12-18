@@ -132,3 +132,6 @@ PYTHONPATH=src python3 -m pip install --no-build-isolation --no-deps --no-index 
 
 See also [configuration.md](configuration.md), [acceptance.md](acceptance.md)
 and [troubleshooting.md](troubleshooting.md).
+
+## Operator acceptance packages (#40)
+Use the uniquely versioned acceptance archive, not an ambiguous per-PR CI package. Verify SHA256 and installed `oar --version` against `PACKAGE_META.txt`, archive version and the supplied `docs/acceptance/<version>.md`. Follow its upgrade/rollback steps and preserve external config/data/logs. See [release acceptance policy](release-acceptance-policy.md).

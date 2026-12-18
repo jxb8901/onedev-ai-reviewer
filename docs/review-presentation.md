@@ -4,13 +4,9 @@ Status: approved, planned; #36 V0.1.0 and #37 V0.2.0. Not a claim of implemented
 
 ## V0.1.0 (#36)
 
-Optional configuration:
-```json
-{"review":{"language":"zh-TW"}}
-```
-Supported locales: `en` (default), `zh-CN`, `zh-TW`. CLI `--language` overrides config. Invalid locale fails before network calls. Generate localized summary and findings in the existing single LLM request using trusted locale instructions; include these in exact prompt measurement. Localize built-in Markdown headings, verdict/severity display labels and advisory notice. Keep canonical JSON keys/enums, machine-readable CLI status, paths, SHAs, code identifiers and publication marker unchanged. No translation request, retry or new dependency. Preserve English defaults.
+All reviews use Traditional Chinese + English, with Chinese first and English immediately following for each summary and finding. No language configuration, CLI language option, locale selection, monolingual mode or additional languages. Existing configuration is unchanged. Use one fixed system prompt and one built-in bilingual Markdown format. Preserve existing JSON string fields, keys/enums, severity, finding counts, paths, SHAs, code identifiers, machine-readable status and publication marker. Headings, verdict/severity display labels, advisory notices and coverage/omission disclosures are bilingual. Measure the exact prompt and maintain output bounds, escaping, redaction and publication guards. No translation request, retry or new dependency; bilingual output may consume more completion tokens.
 
-Synthetic example: `oar review --project group/example --pr-number 7 --language zh-TW --publish`.
+Synthetic example: `oar review --project group/example --pr-number 7 --publish`.
 
 ## V0.2.0 (#37)
 
@@ -18,4 +14,4 @@ Optional `review.instructions_file` and `publication.template_file` default to n
 
 ## Acceptance
 
-Python 3.6.8 standard library only. Test default compatibility, all locales, CLI override, invalid inputs, UTF-8, prompt measurement, unchanged schema/verdict, injection escaping, redaction, bounds, no extra LLM calls and no weakened stale/coverage checks. #13 includes one real Chinese advisory publication with human verification. #37 is not a V0.1.0 gate. Use synthetic examples only.
+Python 3.6.8 standard library only. Test existing configuration compatibility, absence of language settings/flags, fixed bilingual output, single finding per issue, UTF-8, prompt measurement, unchanged schema/verdict, injection escaping, redaction, bounds, no extra LLM calls and no weakened stale/coverage checks. #13 includes one real bilingual advisory publication with human verification. #37 is not a V0.1.0 gate. Use synthetic examples only.
