@@ -9,9 +9,14 @@ gateway contracts.
 Synthetic only. Commands and expected shape:
 
 ```sh
-# Full offline unit + integration suite
+# Full offline unit + integration suite (maintained Python)
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 # Expect: Ran N tests … OK  (N grows with the suite)
+
+# Approved baseline: full suite on actual CPython 3.6.8 (OAR-29)
+# PYTHONPATH=src python3.6 -m unittest discover -s tests -v
+# CI also runs the suite in an isolated Python 3.6 container; do not
+# substitute a syntax-only check if that gate is missing.
 
 # Host doctor (offline)
 PYTHONPATH=src python3 -m oar doctor
@@ -95,7 +100,9 @@ Human maintainer on the enterprise host:
 | Symptom | Action |
 |---|---|
 | Doctor config exit 2 | Fix `OAR_CONFIG` / JSON; see [troubleshooting.md](troubleshooting.md) |
-| `--llm live` exit 2 | Expected until gateway verified (#4) |
+| `--llm live` exit 2 | Doctor live probe still fail-closed until
+  verified gateway acceptance (#13); transport adapter exists (OAR-29) |
+| Python 3.6.8 full suite | Required synthetic gate (OAR-29); not syntax-only |
 | `--publish` fails closed | Expected until OAR-09 publisher is configured |
 | Package contains `.git` / `.env` | Fail the release; fix builder exclusions |
 
