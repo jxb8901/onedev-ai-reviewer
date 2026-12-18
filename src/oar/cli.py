@@ -275,6 +275,15 @@ def build_parser() -> argparse.ArgumentParser:
         default="git",
         help="trusted git executable for the prereq check (default: git)",
     )
+    doctor.add_argument(
+        "--debug",
+        action="store_true",
+        help=(
+            "include full redacted exception traceback chains in trusted "
+            "local doctor diagnostics (never prints Authorization or "
+            "response bodies)"
+        ),
+    )
 
     diag = subparsers.add_parser(
         "diagnostics-demo",
@@ -683,6 +692,7 @@ def _run_doctor(args: argparse.Namespace) -> int:
             llm_mode=args.llm,
             connect_onedev=args.connect,
             git_executable=args.git,
+            debug=bool(getattr(args, "debug", False)),
         )
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)

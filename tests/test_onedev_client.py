@@ -8,11 +8,20 @@ auth failure, 404, timeout, redirects, sanitization, and identity checks.
 from typing import List, Optional, Type
 
 import json
+import ssl
 import threading
 import unittest
+import urllib.error
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-from http_fakes import FakeResponse, Router, http_error, json_response, timeout_error
+from http_fakes import (
+    FakeResponse,
+    Router,
+    http_error,
+    json_response,
+    text_response,
+    timeout_error,
+)
 from oar.clients.onedev import (
     OneDevAuthError,
     OneDevClient,
@@ -24,11 +33,14 @@ from oar.clients.onedev import (
     OneDevTimeoutError,
     _default_opener,
     extract_commit_identity,
+    format_onedev_diagnostic,
     is_target_onedev_version,
+    parse_server_version_payload,
     redact_secrets,
     sanitize_keys_only,
     validate_base_url,
 )
+from urllib.parse import parse_qs, unquote, urlparse
 
 
 def _creds() -> OneDevCredentials:
@@ -197,16 +209,61 @@ class OneDevClientSuccessTest(unittest.TestCase):
         self.router.add("GET", "/version/server", json_response("16.5.8"))
         self.assertEqual(self.client.get_server_version(), "16.5.8")
 
+    def test_get_server_version_bare_text(self) -> None:
+        self.router.add(
+            "GET",
+            "/version/server",
+            text_response("16.5.8", content_type="text/plain"),
+        )
+        self.assertEqual(self.client.get_server_version(), "16.5.8")
+
+    def test_get_server_version_json_string(self) -> None:
+        self.router.add("GET", "/version/server", json_response("16.5.8"))
+        self.assertEqual(self.client.get_server_version(), "16.5.8")
+
     def test_rejects_html_masquerading_as_json(self) -> None:
         self.router.add(
             "GET",
             "/version/server",
             lambda request, timeout=None: FakeResponse(
-                b"<html>not json</html>", status=200
+                b"<html>not json</html>",
+                status=200,
+                headers={"Content-Type": "text/html"},
             ),
         )
+        with self.assertRaises(OneDevError) as ctx:
+            self.client.get_server_version()
+        self.assertIn("HTML", str(ctx.exception))
+        self.assertEqual(ctx.exception.http_status, 200)
+        self.assertEqual(ctx.exception.content_type, "text/html")
+
+    def test_rejects_empty_and_invalid_version(self) -> None:
+        self.router.add("GET", "/version/server", text_response(""))
+        with self.assertRaises(OneDevError) as ctx:
+            self.client.get_server_version()
+        self.assertIn("Empty", str(ctx.exception))
+
+        self.router.add("GET", "/version/server", text_response("not-a-version"))
         with self.assertRaises(OneDevError):
             self.client.get_server_version()
+
+        self.router.add("GET", "/version/server", json_response({"v": "16.5.8"}))
+        with self.assertRaises(OneDevError):
+            self.client.get_server_version()
+
+        self.router.add("GET", "/version/server", json_response(16))
+        with self.assertRaises(OneDevError):
+            self.client.get_server_version()
+
+    def test_non_version_api_still_rejects_bare_text(self) -> None:
+        self.router.add(
+            "GET",
+            "/projects/1",
+            text_response("16.5.8", content_type="text/plain"),
+        )
+        with self.assertRaises(OneDevError) as ctx:
+            self.client.get_project(1)
+        self.assertIn("not valid JSON", str(ctx.exception))
 
     def test_project_and_pr_flow(self) -> None:
         self.router.add("GET", "/projects/ids/acme/demo", json_response(42))
@@ -445,6 +502,113 @@ class ProbeVersionEndpointsTest(unittest.TestCase):
         self.assertTrue(results["16.5.x"]["ok"])
         self.assertFalse(results["16.5.x"]["matches_target"])
         self.assertNotIn("17.1.0", json.dumps(results))
+
+
+class VersionPayloadParseTest(unittest.TestCase):
+    def test_parse_helpers(self) -> None:
+        self.assertEqual(parse_server_version_payload("16.5.8"), "16.5.8")
+        self.assertEqual(parse_server_version_payload('"16.5.8"'), "16.5.8")
+        with self.assertRaises(OneDevError):
+            parse_server_version_payload("")
+        with self.assertRaises(OneDevError):
+            parse_server_version_payload("<html>x</html>")
+        with self.assertRaises(OneDevError):
+            parse_server_version_payload('{"version":"16.5.8"}')
+
+
+class PullRequestQuerySyntaxTest(unittest.TestCase):
+    def test_direct_pr_reference_query_encoded(self) -> None:
+        router = Router()
+
+        def handler(request, timeout=None):
+            parsed = urlparse(request.full_url)
+            qs = parse_qs(parsed.query)
+            self.assertEqual(unquote(qs["query"][0]), "acme/demo#3")
+            self.assertNotIn('"Number" is', unquote(qs["query"][0]))
+            return FakeResponse(
+                json.dumps(
+                    [
+                        {
+                            "id": 7,
+                            "number": 3,
+                            "targetProjectId": 42,
+                        }
+                    ]
+                ).encode("utf-8")
+            )
+
+        router.add("GET", "/pulls", handler)
+        client = OneDevClient(_config(), opener=router.open)
+        pr = client.find_pull_request_by_number(
+            "acme/demo", 3, expected_project_id=42
+        )
+        self.assertEqual(pr["id"], 7)
+        self.assertEqual(pr["number"], 3)
+        # Internal id must remain distinct from UI number for /pulls/{id}.
+        self.assertNotEqual(pr["id"], pr["number"])
+
+    def test_query_server_error_preserves_diagnostics(self) -> None:
+        router = Router()
+        router.add(
+            "GET",
+            "/pulls",
+            http_error(503, "unavailable SECRET_TOKEN", content_type="text/plain"),
+        )
+        client = OneDevClient(_config(), opener=router.open)
+        with self.assertRaises(OneDevError) as ctx:
+            client.find_pull_request_by_number("acme/demo", 3)
+        exc = ctx.exception
+        self.assertEqual(exc.http_status, 503)
+        self.assertEqual(exc.query, "acme/demo#3")
+        self.assertEqual(exc.stage, "onedev_pr_resolve")
+        diag = format_onedev_diagnostic(
+            exc, secrets_list=["SECRET_TOKEN", "synth-token-not-real"]
+        )
+        self.assertIn("acme/demo#3", diag)
+        self.assertIn("http_status: 503", diag)
+        self.assertNotIn("SECRET_TOKEN", diag)
+        self.assertNotIn("synth-token-not-real", diag)
+        self.assertNotIn("Authorization", diag)
+
+    def test_no_fallback_on_empty_result(self) -> None:
+        router = Router()
+        calls = {"n": 0}
+
+        def handler(request, timeout=None):
+            calls["n"] += 1
+            return FakeResponse(b"[]", status=200)
+
+        router.add("GET", "/pulls", handler)
+        client = OneDevClient(_config(), opener=router.open)
+        with self.assertRaises(OneDevNotFoundError):
+            client.find_pull_request_by_number("acme/demo", 3)
+        self.assertEqual(calls["n"], 1)
+
+
+class TrustedOneDevDiagnosticTest(unittest.TestCase):
+    def test_tls_failure_redacts_secrets(self) -> None:
+        router = Router()
+
+        def boom(request, timeout=None):
+            raise urllib.error.URLError(
+                ssl.SSLError("certificate verify failed SECRET_CERT synth-token-not-real")
+            )
+
+        router.add("GET", "/version/server", boom)
+        client = OneDevClient(_config(), opener=router.open)
+        with self.assertRaises(OneDevError) as ctx:
+            client.get_server_version()
+        diag = format_onedev_diagnostic(
+            ctx.exception,
+            secrets_list=["synth-token-not-real", "SECRET_CERT"],
+            debug=True,
+        )
+        self.assertIn("tls: verify=True", diag)
+        self.assertIn("GET", diag)
+        self.assertIn("/version/server", diag)
+        self.assertNotIn("synth-token-not-real", diag)
+        self.assertNotIn("SECRET_CERT", diag)
+        self.assertIn("traceback:", diag)
 
 
 class RedirectRejectionTest(unittest.TestCase):

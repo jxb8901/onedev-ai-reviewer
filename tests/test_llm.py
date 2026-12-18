@@ -8,12 +8,14 @@ import http.client
 import io
 import json
 import math
+import ssl
 import unittest
 import urllib.error
 from contextlib import redirect_stderr, redirect_stdout
 
 from oar.cli import main
 from oar.llm import (
+    DOCTOR_PROBE_MAX_TOKENS_CAP,
     MAX_RESPONSE_BYTES,
     ChatRequest,
     ChatResponse,
@@ -26,11 +28,15 @@ from oar.llm import (
     MalformedResponseError,
     Message,
     MockLLMClient,
+    OpenAIClientConfig,
+    OpenAICompatibleClient,
     SimulatedGatewayClient,
     TruncatedResponseError,
     UnexpectedFinishReasonError,
     doctor_probe,
+    format_llm_diagnostic,
     parse_chat_response,
+    resolve_doctor_probe_max_tokens,
 )
 
 SECRET = "synthetic-secret-value"
@@ -388,6 +394,8 @@ class DoctorTest(unittest.TestCase):
         self.assertEqual(report.mode, "mock")
         self.assertIn("mock evidence only", report.render())
         self.assertEqual(report.actual_model, "mock:deepseek")
+        self.assertEqual(report.request_max_tokens, DOCTOR_PROBE_MAX_TOKENS_CAP)
+        self.assertIn("request_max_tokens: {0}".format(DOCTOR_PROBE_MAX_TOKENS_CAP), report.render())
 
     def test_doctor_simulated_is_labelled_simulated(self):
         client = simulated(lambda body, timeout: (200, json.dumps(payload()).encode()))
@@ -410,11 +418,110 @@ class DoctorTest(unittest.TestCase):
         self.assertFalse(report.ok)
         self.assertEqual(report.mode, "unverified")
 
+    def test_doctor_probe_budget_respects_configured_cap(self):
+        self.assertEqual(resolve_doctor_probe_max_tokens(512), 512)
+        self.assertEqual(resolve_doctor_probe_max_tokens(16000), DOCTOR_PROBE_MAX_TOKENS_CAP)
+        client = MockLLMClient()
+        report = doctor_probe(client, max_output_tokens=512)
+        self.assertEqual(report.request_max_tokens, 512)
+        self.assertEqual(client.requests[0].max_tokens, 512)
+
+    def test_doctor_probe_reasoning_success_and_one_call(self):
+        calls = {"n": 0}
+
+        def transport(body, timeout):
+            calls["n"] += 1
+            data = json.loads(body.decode("utf-8"))
+            self.assertEqual(data["max_tokens"], DOCTOR_PROBE_MAX_TOKENS_CAP)
+            return (
+                200,
+                json.dumps(
+                    payload(
+                        choices=[
+                            {
+                                "message": {
+                                    "role": "assistant",
+                                    "content": "ok",
+                                    "reasoning_content": "thinking",
+                                },
+                                "finish_reason": "stop",
+                            }
+                        ]
+                    )
+                ).encode(),
+            )
+
+        report = doctor_probe(simulated(transport))
+        self.assertTrue(report.ok)
+        self.assertTrue(report.reasoning_present)
+        self.assertEqual(calls["n"], 1)
+        self.assertIn("simulated evidence only", report.render())
+        self.assertIn("request_max_tokens: {0}".format(DOCTOR_PROBE_MAX_TOKENS_CAP), report.render())
+
+    def test_doctor_probe_length_failure_no_retry(self):
+        calls = {"n": 0}
+
+        def transport(body, timeout):
+            calls["n"] += 1
+            return (
+                200,
+                json.dumps(
+                    payload(
+                        choices=[
+                            {
+                                "message": {"role": "assistant", "content": "partial"},
+                                "finish_reason": "length",
+                            }
+                        ]
+                    )
+                ).encode(),
+            )
+
+        report = doctor_probe(simulated(transport), max_output_tokens=128)
+        self.assertFalse(report.ok)
+        self.assertEqual(report.finish_reason, "length")
+        self.assertEqual(report.request_max_tokens, 128)
+        self.assertEqual(calls["n"], 1)
+        self.assertIn("TruncatedResponseError", report.trusted_diagnostic)
+
+    def test_doctor_probe_tls_failure_redacts_secrets(self):
+        def opener(request, timeout=None):
+            raise urllib.error.URLError(
+                ssl.SSLError("certificate verify failed " + SECRET)
+            )
+
+        client = OpenAICompatibleClient(
+            OpenAIClientConfig(
+                endpoint="https://gateway.example.invalid/v1",
+                api_key=SECRET,
+                model_id="synthetic-model",
+                max_output_tokens=4096,
+                verify_tls=True,
+            ),
+            opener=opener,
+        )
+        report = doctor_probe(client, debug=True)
+        self.assertFalse(report.ok)
+        rendered = report.render()
+        self.assertNotIn(SECRET, rendered)
+        self.assertIn("tls: verify=True", report.trusted_diagnostic)
+        self.assertIn("method: POST", report.trusted_diagnostic)
+        self.assertIn("traceback:", report.trusted_diagnostic)
+        self.assertEqual(report.request_max_tokens, DOCTOR_PROBE_MAX_TOKENS_CAP)
+
+    def test_format_llm_diagnostic_never_emits_authorization(self):
+        exc = LLMTransportError("gateway transport failed", run_id="r", model="qwen")
+        exc.__cause__ = urllib.error.URLError("Authorization: Bearer " + SECRET)
+        text = format_llm_diagnostic(exc, secrets_list=[SECRET], debug=True)
+        self.assertNotIn(SECRET, text)
+        self.assertNotIn("Bearer " + SECRET, text)
+
     def test_cli_doctor_mock_and_live(self):
         stdout = io.StringIO()
         with redirect_stdout(stdout):
             self.assertEqual(main(["doctor"]), 0)
         self.assertIn("mode=mock", stdout.getvalue())
+        self.assertIn("not full OneDev/gateway contract acceptance", stdout.getvalue())
         stdout = io.StringIO()
         with redirect_stdout(stdout):
             self.assertEqual(main(["doctor", "--llm", "live"]), 2)

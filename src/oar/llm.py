@@ -726,6 +726,44 @@ class OpenAICompatibleClient(object):
         )
 
 
+# Doctor live/synthetic probe budget: bounded, model-aware, one request.
+# Does not change review-engine max_tokens policy.
+DOCTOR_PROBE_MAX_TOKENS_CAP = 2048
+
+
+def resolve_doctor_probe_max_tokens(
+    configured_max_output_tokens=None,  # type: Optional[int]
+    client=None,  # type: Optional[Any]
+):
+    # type: (...) -> int
+    """Return ``min(2048, configured max_output_tokens)`` for doctor only.
+
+    Prefer an explicit configured cap, then the client's
+    ``OpenAIClientConfig.max_output_tokens``, else the adapter default.
+    Review budgets are unchanged.
+    """
+    configured = configured_max_output_tokens
+    if configured is None and client is not None:
+        cfg = getattr(client, "_config", None)
+        if cfg is not None:
+            value = getattr(cfg, "max_output_tokens", None)
+            if (
+                isinstance(value, int)
+                and not isinstance(value, bool)
+                and value > 0
+            ):
+                configured = value
+    if configured is None:
+        configured = DEFAULT_MAX_OUTPUT_TOKENS
+    if (
+        isinstance(configured, bool)
+        or not isinstance(configured, int)
+        or configured <= 0
+    ):
+        raise ValueError("configured max_output_tokens must be a positive int")
+    return min(DOCTOR_PROBE_MAX_TOKENS_CAP, configured)
+
+
 @dataclass(frozen=True)
 class DoctorReport:
     mode: str  # "mock", "simulated", "live" or "unverified"
@@ -735,6 +773,11 @@ class DoctorReport:
     finish_reason: str = ""
     request_id: str = ""
     usage: Usage = field(default_factory=Usage)
+    request_max_tokens: Optional[int] = None
+    http_status: Optional[int] = None
+    latency_ms: Optional[int] = None
+    reasoning_present: bool = False
+    trusted_diagnostic: str = ""
 
     def render(self) -> str:
         lines = [
@@ -743,6 +786,10 @@ class DoctorReport:
             ),
             "detail: {0}".format(self.detail),
         ]
+        if self.request_max_tokens is not None:
+            lines.append(
+                "request_max_tokens: {0}".format(self.request_max_tokens)
+            )
         if self.actual_model:
             lines.append(
                 "actual_model: {0}".format(_display_identifier(self.actual_model))
@@ -757,10 +804,33 @@ class DoctorReport:
             lines.append(
                 "request_id: {0}".format(_display_identifier(self.request_id))
             )
+        if self.http_status is not None:
+            lines.append("http_status: {0}".format(self.http_status))
+        if self.latency_ms is not None:
+            lines.append("latency_ms: {0}".format(self.latency_ms))
         if self.usage.total_tokens is not None:
             lines.append(
                 "usage_total_tokens: {0}".format(self.usage.total_tokens)
             )
+            if self.usage.prompt_tokens is not None:
+                lines.append(
+                    "usage_prompt_tokens: {0}".format(self.usage.prompt_tokens)
+                )
+            if self.usage.completion_tokens is not None:
+                lines.append(
+                    "usage_completion_tokens: {0}".format(
+                        self.usage.completion_tokens
+                    )
+                )
+        elif self.mode == "live":
+            lines.append("usage_total_tokens: unavailable")
+        lines.append(
+            "reasoning_present: {0}".format(
+                "true" if self.reasoning_present else "false"
+            )
+        )
+        # trusted_diagnostic is for local operator tooling / check detail;
+        # keep it off the default public render to avoid raw exception text.
         if self.mode in ("mock", "simulated"):
             lines.append(
                 "note: {0} evidence only; no gateway was contacted".format(
@@ -769,19 +839,127 @@ class DoctorReport:
             )
         elif self.mode == "live":
             lines.append(
-                "note: live transport path used; enterprise gateway "
-                "contract and limits remain unverified (#13)"
+                "note: live probe transport success is not full gateway "
+                "contract acceptance; enterprise limits and schemas remain "
+                "unverified (#13)"
             )
         return "\n".join(lines)
 
 
-def doctor_probe(client: LLMClient, *, model: str = "qwen", run_id: str = "doctor") -> DoctorReport:
-    """Send one synthetic ping and report mock/simulated vs live honestly."""
+def format_llm_diagnostic(
+    exc,  # type: BaseException
+    client=None,  # type: Optional[Any]
+    secrets_list=None,  # type: Optional[Sequence[str]]
+    debug=False,  # type: bool
+):
+    # type: (...) -> str
+    """Trusted local LLM transport/parse diagnostic (redacted)."""
+    from oar.diagnostics import (
+        format_cause_chain,
+        format_cause_summary,
+        redact_known,
+        trusted_text,
+    )
+
+    secrets = list(secrets_list or ())
+    cfg = getattr(client, "_config", None) if client is not None else None
+    if cfg is not None:
+        api_key = getattr(cfg, "api_key", None)
+        if isinstance(api_key, str) and api_key:
+            secrets.append(api_key)
+    secrets_t = tuple(secrets)
+    lines = []  # type: List[str]
+    if isinstance(exc, LLMError):
+        lines.append(
+            "llm_error: {0} stage={1}".format(
+                type(exc).__name__, exc.stage
+            )
+        )
+        # LLMError messages are caller-supplied; public/trusted doctor
+        # output uses diagnostic() fields only — never raw str(exc).
+        lines.append("diagnostic: {0}".format(exc.diagnostic()))
+        if exc.http_status is not None:
+            lines.append("http_status: {0}".format(exc.http_status))
+        if exc.finish_reason:
+            lines.append(
+                "finish_reason: {0}".format(
+                    _display_identifier(exc.finish_reason)
+                )
+            )
+        if exc.actual_model:
+            lines.append(
+                "actual_model: {0}".format(
+                    _display_identifier(exc.actual_model)
+                )
+            )
+        if exc.request_id:
+            lines.append(
+                "request_id: {0}".format(_display_identifier(exc.request_id))
+            )
+    else:
+        lines.append(
+            "error: {0}".format(
+                trusted_text(
+                    "{0}: {1}".format(type(exc).__name__, exc),
+                    secrets_list=secrets_t,
+                )
+            )
+        )
+    if cfg is not None:
+        endpoint = getattr(cfg, "endpoint", None) or getattr(cfg, "chat_url", None)
+        if endpoint:
+            lines.append(
+                "endpoint: {0}".format(
+                    redact_known(str(endpoint), secrets_list=secrets_t)
+                )
+            )
+        lines.append("method: POST")
+        verify = getattr(cfg, "verify_tls", None)
+        ca_file = getattr(cfg, "ca_file", None)
+        level = getattr(cfg, "tls_security_level", None)
+        tls_bits = []
+        if verify is not None:
+            tls_bits.append("verify={0}".format(verify))
+        if ca_file:
+            tls_bits.append("ca_file={0}".format(ca_file))
+        if level is not None:
+            tls_bits.append("security_level={0}".format(level))
+        if tls_bits:
+            lines.append("tls: {0}".format(" ".join(tls_bits)))
+    cause = getattr(exc, "__cause__", None)
+    summary = format_cause_summary(cause, secrets_list=secrets_t)
+    if summary:
+        lines.append("cause: {0}".format(summary))
+    if debug:
+        chain = format_cause_chain(exc, secrets_list=secrets_t)
+        if chain:
+            lines.append("traceback:")
+            lines.append(chain)
+    return redact_known("\n".join(lines), secrets_list=secrets_t)
+
+
+def doctor_probe(
+    client,  # type: LLMClient
+    model="qwen",  # type: str
+    run_id="doctor",  # type: str
+    max_output_tokens=None,  # type: Optional[int]
+    debug=False,  # type: bool
+):
+    # type: (...) -> DoctorReport
+    """Send one synthetic ping and report mock/simulated vs live honestly.
+
+    Uses a bounded model-aware ``max_tokens`` budget (never the hardcoded
+    16-token probe). One request only; length failures stay failed
+    (no retry/fallback). Review budgets are not modified.
+    """
+    effective_max = resolve_doctor_probe_max_tokens(
+        max_output_tokens, client=client
+    )
     request = ChatRequest(
         model=model,
         messages=(Message("user", "Reply with the single word: ok"),),
         run_id=run_id,
-        max_tokens=16,
+        max_tokens=effective_max,
     )
     try:
         response = client.complete(request)
@@ -789,7 +967,13 @@ def doctor_probe(client: LLMClient, *, model: str = "qwen", run_id: str = "docto
         return DoctorReport(
             mode="unverified",
             ok=False,
-            detail=f"gateway protocol is not verified [{exc.diagnostic()}]",
+            detail="gateway protocol is not verified [{0}]".format(
+                exc.diagnostic()
+            ),
+            request_max_tokens=effective_max,
+            trusted_diagnostic=format_llm_diagnostic(
+                exc, client=client, debug=debug
+            ),
         )
     except LLMError as exc:
         # Public summary only; exact IDs stay on the error object and the
@@ -797,8 +981,15 @@ def doctor_probe(client: LLMClient, *, model: str = "qwen", run_id: str = "docto
         return DoctorReport(
             mode=getattr(client, "mode", "simulated"),
             ok=False,
-            detail=f"probe failed [{exc.diagnostic()}]",
+            detail="probe failed [{0}]".format(exc.diagnostic()),
             request_id=exc.request_id,
+            actual_model=exc.actual_model,
+            finish_reason=exc.finish_reason,
+            http_status=exc.http_status,
+            request_max_tokens=effective_max,
+            trusted_diagnostic=format_llm_diagnostic(
+                exc, client=client, debug=debug
+            ),
         )
     return DoctorReport(
         mode=response.mode,
@@ -808,6 +999,12 @@ def doctor_probe(client: LLMClient, *, model: str = "qwen", run_id: str = "docto
         finish_reason=response.finish_reason,
         request_id=response.request_id,
         usage=response.usage,
+        request_max_tokens=effective_max,
+        latency_ms=response.latency_ms,
+        http_status=200 if response.mode == "live" else None,
+        reasoning_present=bool(
+            isinstance(response.reasoning, str) and response.reasoning.strip()
+        ),
     )
 
 

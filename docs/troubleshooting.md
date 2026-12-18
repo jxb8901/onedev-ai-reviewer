@@ -12,10 +12,13 @@ prompt bodies into public issues.
 | `check config: fail` | Invalid JSON, empty `OAR_CONFIG`/`OAR_MODEL`, unknown alias | Fix trusted config; no silent fallback |
 | `check llm: fail` with `mode=unverified` | `--llm live` | Expected; use mock until gateway verified |
 | `check onedev: skip` | Credentials unset or no `--connect` | Set `OAR_ONEDEV_URL`/`USER`/`TOKEN` and pass `--connect`, or run `oar onedev-probe` |
-| `check onedev: fail` | Auth/TLS/network/API | Inspect stage/http_status only; full probe via `onedev-probe`; gaps → #3 |
+| `check onedev: fail` with version parse | Bare/HTML/empty version body | Doctor shows path/status/content-type/TLS/cause; `#32` accepts bare `16.5.8` / JSON string only |
+| `check onedev: fail` TLS | Certificate/CA/verify | Cause chain names SSL errors; `--debug` for traceback; never paste tokens |
+| `check llm: fail` `finish_reason=length` | Doctor probe budget too small for reasoning models | Doctor uses `min(2048, max_output_tokens)`; length still fails closed (no retry) |
+| `check onedev: fail` | Auth/TLS/network/API | Inspect stage/http_status/path/content-type/TLS; full probe via `onedev-probe` |
 
 Exit codes: `0` all non-skipped checks ok; `1` failed check; `2` config
-error or live-LLM unverified.
+error or live-LLM unverified. Live probe success ≠ contract acceptance.
 
 ## Review engine
 

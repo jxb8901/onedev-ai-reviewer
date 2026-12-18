@@ -147,6 +147,12 @@ class OneDevError(Exception):
         http_status: Optional[int] = None,
         method: Optional[str] = None,
         path: Optional[str] = None,
+        request_url: Optional[str] = None,
+        content_type: Optional[str] = None,
+        query: Optional[str] = None,
+        tls_verify: Optional[bool] = None,
+        tls_ca_file: Optional[str] = None,
+        tls_security_level: Optional[int] = None,
         cause: Optional[BaseException] = None,
     ) -> None:
         super().__init__(message)
@@ -154,6 +160,12 @@ class OneDevError(Exception):
         self.http_status = http_status
         self.method = method
         self.path = path
+        self.request_url = request_url
+        self.content_type = content_type
+        self.query = query
+        self.tls_verify = tls_verify
+        self.tls_ca_file = tls_ca_file
+        self.tls_security_level = tls_security_level
         self.__cause__ = cause
 
     def public_dict(self) -> Dict[str, Any]:
@@ -164,7 +176,36 @@ class OneDevError(Exception):
             "http_status": self.http_status,
             "method": self.method,
             "path": self.path,
+            "content_type": self.content_type,
             "cause_type": type(self.__cause__).__name__ if self.__cause__ else None,
+        }
+
+    def trusted_dict(
+        self,
+        *,
+        secrets_list: Optional[Sequence[str]] = None,
+    ) -> Dict[str, Any]:
+        """Trusted local diagnostics: exact paths/URL shape, no secrets/bodies."""
+        from oar.diagnostics import format_cause_summary, redact_known, trusted_text
+
+        secrets = tuple(secrets_list or ())
+        return {
+            "error": self.__class__.__name__,
+            "stage": self.stage,
+            "message": trusted_text(str(self), secrets_list=secrets, limit=4000),
+            "http_status": self.http_status,
+            "method": self.method,
+            "path": self.path,
+            "request_url": redact_known(self.request_url or "", secrets_list=secrets),
+            "content_type": self.content_type,
+            "query": redact_known(self.query or "", secrets_list=secrets),
+            "tls_verify": self.tls_verify,
+            "tls_ca_file": self.tls_ca_file,
+            "tls_security_level": self.tls_security_level,
+            "cause_type": type(self.__cause__).__name__ if self.__cause__ else None,
+            "cause_summary": format_cause_summary(
+                self.__cause__, secrets_list=secrets
+            ),
         }
 
 
@@ -228,6 +269,94 @@ def is_version_string(value: Any) -> bool:
     return isinstance(value, str) and bool(_VERSION_RE.fullmatch(value.strip()))
 
 
+def _looks_like_html(text: str) -> bool:
+    stripped = text.lstrip().lower()
+    return stripped.startswith("<!doctype") or stripped.startswith("<html") or (
+        stripped.startswith("<") and "</" in stripped[:200]
+    )
+
+
+def parse_server_version_payload(
+    text: str,
+    *,
+    stage: str = "onedev_server_version",
+    method: str = "GET",
+    path: str = VERSION_PATH_16_5,
+    http_status: Optional[int] = None,
+    content_type: Optional[str] = None,
+) -> str:
+    """Parse a version-endpoint body: bare text or JSON string only.
+
+    Rejects HTML, empty payloads, malformed text, and unexpected JSON types.
+    Non-version APIs must keep the strict JSON path in ``request()``.
+    """
+    if not isinstance(text, str):
+        raise OneDevError(
+            "Unexpected or malformed server version payload",
+            stage=stage,
+            http_status=http_status,
+            method=method,
+            path=path,
+            content_type=content_type,
+        )
+    stripped = text.strip()
+    if not stripped:
+        raise OneDevError(
+            "Empty version response",
+            stage=stage,
+            http_status=http_status,
+            method=method,
+            path=path,
+            content_type=content_type,
+        )
+    if _looks_like_html(stripped):
+        raise OneDevError(
+            "Version response looked like HTML, not a version string",
+            stage=stage,
+            http_status=http_status,
+            method=method,
+            path=path,
+            content_type=content_type,
+        )
+
+    first = stripped[:1]
+    if first in "\"{[":
+        try:
+            value = json.loads(stripped)
+        except json.JSONDecodeError as exc:
+            raise OneDevError(
+                "Version response was not valid JSON or bare version text",
+                stage=stage,
+                http_status=http_status,
+                method=method,
+                path=path,
+                content_type=content_type,
+                cause=exc,
+            ) from exc
+        if isinstance(value, str) and is_version_string(value):
+            return str(value).strip()
+        raise OneDevError(
+            "Unexpected or malformed server version payload",
+            stage=stage,
+            http_status=http_status,
+            method=method,
+            path=path,
+            content_type=content_type,
+        )
+
+    # Bare version text (OneDev 16.5.8 VersionResource may return plain text).
+    if is_version_string(stripped) and "\n" not in stripped and "\r" not in stripped:
+        return stripped.strip()
+    raise OneDevError(
+        "Unexpected or malformed server version payload",
+        stage=stage,
+        http_status=http_status,
+        method=method,
+        path=path,
+        content_type=content_type,
+    )
+
+
 def is_target_onedev_version(value: Any) -> bool:
     """True when *value* is a parseable 16.5.x version (goal family 16.5.8).
 
@@ -275,6 +404,106 @@ def _read_bounded(stream: Any, limit: int) -> bytes:
     return b"".join(chunks)
 
 
+def _response_content_type(response: Any) -> Optional[str]:
+    """Best-effort Content-Type from a response or HTTPError."""
+    headers = getattr(response, "headers", None)
+    if headers is None:
+        headers = getattr(response, "hdrs", None)
+    if headers is None:
+        return None
+    getter = getattr(headers, "get", None)
+    if not callable(getter):
+        return None
+    value = getter("Content-Type")
+    if value is None:
+        value = getter("content-type")
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
+
+
+def format_onedev_diagnostic(
+    exc: BaseException,
+    *,
+    secrets_list: Optional[Sequence[str]] = None,
+    debug: bool = False,
+) -> str:
+    """Concise trusted local OneDev diagnostic lines (redacted).
+
+    Normal output: method/path/status/content-type/TLS/error/cause summary.
+    ``debug=True`` appends a full redacted traceback chain.
+    """
+    from oar.diagnostics import (
+        format_cause_chain,
+        format_cause_summary,
+        redact_known,
+        trusted_text,
+    )
+
+    secrets = tuple(secrets_list or ())
+    lines: List[str] = []
+    if isinstance(exc, OneDevError):
+        trusted = exc.trusted_dict(secrets_list=secrets)
+        lines.append(
+            "onedev_error: {0} stage={1}".format(
+                trusted.get("error"), trusted.get("stage")
+            )
+        )
+        if trusted.get("method") or trusted.get("path"):
+            lines.append(
+                "request: {0} {1}".format(
+                    trusted.get("method") or "?",
+                    trusted.get("path") or "?",
+                )
+            )
+        if trusted.get("request_url"):
+            lines.append("url: {0}".format(trusted["request_url"]))
+        if trusted.get("query"):
+            lines.append("query: {0}".format(trusted["query"]))
+        if trusted.get("http_status") is not None:
+            lines.append("http_status: {0}".format(trusted["http_status"]))
+        if trusted.get("content_type"):
+            lines.append("content_type: {0}".format(trusted["content_type"]))
+        tls_bits = []
+        if trusted.get("tls_verify") is not None:
+            tls_bits.append("verify={0}".format(trusted["tls_verify"]))
+        if trusted.get("tls_ca_file"):
+            tls_bits.append("ca_file={0}".format(trusted["tls_ca_file"]))
+        if trusted.get("tls_security_level") is not None:
+            tls_bits.append(
+                "security_level={0}".format(trusted["tls_security_level"])
+            )
+        if tls_bits:
+            lines.append("tls: {0}".format(" ".join(tls_bits)))
+        lines.append("message: {0}".format(trusted.get("message") or ""))
+        if trusted.get("cause_summary"):
+            lines.append("cause: {0}".format(trusted["cause_summary"]))
+    else:
+        lines.append(
+            "error: {0}".format(
+                trusted_text(
+                    "{0}: {1}".format(type(exc).__name__, exc),
+                    secrets_list=secrets,
+                    limit=4000,
+                )
+            )
+        )
+        summary = format_cause_summary(exc.__cause__, secrets_list=secrets)
+        if summary:
+            lines.append("cause: {0}".format(summary))
+    if debug:
+        chain = format_cause_chain(
+            exc, secrets_list=secrets
+        )
+        if chain:
+            lines.append("traceback:")
+            lines.append(chain)
+    # Final safety pass — never emit Authorization / Basic blobs.
+    joined = "\n".join(lines)
+    return redact_known(joined, secrets_list=secrets)
+
+
 UrlOpener = Callable[[Request, Optional[float]], Any]
 
 
@@ -313,6 +542,31 @@ class OneDevClient:
         encoded = base64.b64encode(raw.encode("utf-8")).decode("ascii")
         return f"Basic {encoded}"
 
+    def _diag_fields(
+        self,
+        *,
+        method: str,
+        path: str,
+        request_url: str,
+        query_value: Optional[str] = None,
+        http_status: Optional[int] = None,
+        content_type: Optional[str] = None,
+        cause: Optional[BaseException] = None,
+    ) -> Dict[str, Any]:
+        """Common trusted diagnostic fields for OneDev errors."""
+        return {
+            "http_status": http_status,
+            "method": method.upper(),
+            "path": path,
+            "request_url": request_url,
+            "content_type": content_type,
+            "query": query_value,
+            "tls_verify": self._config.verify_tls,
+            "tls_ca_file": self._config.ca_file,
+            "tls_security_level": self._config.tls_security_level,
+            "cause": cause,
+        }
+
     def request(
         self,
         method: str,
@@ -321,17 +575,26 @@ class OneDevClient:
         query: Optional[Mapping[str, Union[str, int]]] = None,
         body: Optional[Any] = None,
         expect_json: bool = True,
+        expect_version: bool = False,
         allow_empty: bool = False,
         stage: str = "onedev_http",
     ) -> Any:
-        """Perform an authenticated JSON request under ``/~api``.
+        """Perform an authenticated request under ``/~api``.
 
         ``path`` is API-relative (for example ``/pulls/1``), not a full URL.
         Redirects are rejected. Error bodies are never copied into messages.
+
+        Default ``expect_json=True`` keeps a strict JSON contract. Version
+        endpoints may pass ``expect_version=True`` to accept bare version
+        text or a JSON string (see ``parse_server_version_payload``).
         """
         url = _join_api(self._config.base_url, path)
+        query_value = None  # type: Optional[str]
         if query:
             pairs = [(str(k), str(v)) for k, v in query.items() if v is not None]
+            # Preserve the logical query string for trusted diagnostics.
+            if "query" in query and query["query"] is not None:
+                query_value = str(query["query"])
             url = url + "?" + urllib.parse.urlencode(pairs, doseq=True)
 
         headers: MutableMapping[str, str] = {
@@ -345,21 +608,30 @@ class OneDevClient:
             headers["Content-Type"] = "application/json"
 
         request = Request(url, data=data, headers=headers, method=method.upper())
+        content_type = None  # type: Optional[str]
+        status = None  # type: Optional[int]
         try:
             with self._opener(request, self._config.timeout_s) as response:
                 status = getattr(response, "status", None) or response.getcode()
+                content_type = _response_content_type(response)
                 if status in (301, 302, 303, 307, 308):
                     raise OneDevRedirectError(
                         f"OneDev redirect rejected for {method.upper()} {path}",
                         stage=stage,
-                        http_status=int(status),
-                        method=method.upper(),
-                        path=path,
+                        **self._diag_fields(
+                            method=method,
+                            path=path,
+                            request_url=url,
+                            query_value=query_value,
+                            http_status=int(status),
+                            content_type=content_type,
+                        ),
                     )
                 raw = _read_bounded(response, self._config.max_response_bytes)
         except OneDevError:
             raise
         except urllib.error.HTTPError as exc:
+            err_ct = _response_content_type(exc)
             # Drain/bound error body then discard — never embed in diagnostics.
             try:
                 try:
@@ -373,77 +645,128 @@ class OneDevClient:
                     exc.close()
                 except Exception:  # noqa: BLE001
                     pass
+            diag = self._diag_fields(
+                method=method,
+                path=path,
+                request_url=url,
+                query_value=query_value,
+                http_status=exc.code,
+                content_type=err_ct,
+                cause=exc,
+            )
             if exc.code in (301, 302, 303, 307, 308):
                 raise OneDevRedirectError(
                     f"OneDev redirect rejected for {method.upper()} {path}",
                     stage=stage,
-                    http_status=exc.code,
-                    method=method.upper(),
-                    path=path,
-                    cause=exc,
+                    **diag,
                 ) from exc
             message = f"OneDev HTTP {exc.code} for {method.upper()} {path}"
             if exc.code in (401, 403):
-                raise OneDevAuthError(
-                    message,
-                    stage=stage,
-                    http_status=exc.code,
-                    method=method.upper(),
-                    path=path,
-                    cause=exc,
-                ) from exc
+                raise OneDevAuthError(message, stage=stage, **diag) from exc
             if exc.code == 404:
-                raise OneDevNotFoundError(
-                    message,
-                    stage=stage,
-                    http_status=exc.code,
-                    method=method.upper(),
-                    path=path,
-                    cause=exc,
-                ) from exc
-            raise OneDevError(
-                message,
-                stage=stage,
-                http_status=exc.code,
-                method=method.upper(),
-                path=path,
-                cause=exc,
-            ) from exc
+                raise OneDevNotFoundError(message, stage=stage, **diag) from exc
+            raise OneDevError(message, stage=stage, **diag) from exc
         except TimeoutError as exc:
             raise OneDevTimeoutError(
                 f"OneDev request timed out for {method.upper()} {path}",
                 stage=stage,
-                method=method.upper(),
-                path=path,
-                cause=exc,
+                **self._diag_fields(
+                    method=method,
+                    path=path,
+                    request_url=url,
+                    query_value=query_value,
+                    cause=exc,
+                ),
             ) from exc
         except urllib.error.URLError as exc:
             reason = exc.reason
+            diag = self._diag_fields(
+                method=method,
+                path=path,
+                request_url=url,
+                query_value=query_value,
+                cause=exc,
+            )
             if isinstance(reason, TimeoutError) or (
                 isinstance(reason, OSError) and "timed out" in str(reason).lower()
             ):
                 raise OneDevTimeoutError(
                     f"OneDev request timed out for {method.upper()} {path}",
                     stage=stage,
-                    method=method.upper(),
-                    path=path,
-                    cause=exc,
+                    **diag,
                 ) from exc
             raise OneDevError(
                 f"OneDev transport error for {method.upper()} {path}",
                 stage=stage,
-                method=method.upper(),
-                path=path,
-                cause=exc,
+                **diag,
             ) from exc
         except (http.client.HTTPException, OSError) as exc:
             raise OneDevError(
                 f"OneDev HTTP/OS error for {method.upper()} {path}",
                 stage=stage,
-                method=method.upper(),
-                path=path,
-                cause=exc,
+                **self._diag_fields(
+                    method=method,
+                    path=path,
+                    request_url=url,
+                    query_value=query_value,
+                    cause=exc,
+                ),
             ) from exc
+
+        status_i = int(status) if status is not None else None
+
+        if expect_version:
+            if not raw:
+                raise OneDevError(
+                    "Empty version response",
+                    stage=stage,
+                    **self._diag_fields(
+                        method=method,
+                        path=path,
+                        request_url=url,
+                        query_value=query_value,
+                        http_status=status_i,
+                        content_type=content_type,
+                    ),
+                )
+            try:
+                text = raw.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise OneDevError(
+                    "OneDev version response was not UTF-8",
+                    stage=stage,
+                    **self._diag_fields(
+                        method=method,
+                        path=path,
+                        request_url=url,
+                        query_value=query_value,
+                        http_status=status_i,
+                        content_type=content_type,
+                        cause=exc,
+                    ),
+                ) from exc
+            try:
+                return parse_server_version_payload(
+                    text,
+                    stage=stage,
+                    method=method.upper(),
+                    path=path,
+                    http_status=status_i,
+                    content_type=content_type,
+                )
+            except OneDevError as exc:
+                # Attach transport diagnostics while preserving parse message.
+                if exc.request_url is None:
+                    exc.request_url = url
+                if exc.query is None:
+                    exc.query = query_value
+                if exc.tls_verify is None:
+                    exc.tls_verify = self._config.verify_tls
+                if exc.tls_ca_file is None:
+                    exc.tls_ca_file = self._config.ca_file
+                if exc.tls_security_level is None:
+                    exc.tls_security_level = self._config.tls_security_level
+                raise
 
         if not expect_json:
             return raw.decode("utf-8", errors="replace")
@@ -454,9 +777,14 @@ class OneDevClient:
             raise OneDevError(
                 f"Empty JSON response for {method.upper()} {path}",
                 stage=stage,
-                http_status=int(status) if status is not None else None,
-                method=method.upper(),
-                path=path,
+                **self._diag_fields(
+                    method=method,
+                    path=path,
+                    request_url=url,
+                    query_value=query_value,
+                    http_status=status_i,
+                    content_type=content_type,
+                ),
             )
 
         try:
@@ -465,10 +793,15 @@ class OneDevClient:
             raise OneDevError(
                 f"OneDev response was not UTF-8 for {method.upper()} {path}",
                 stage=stage,
-                http_status=int(status) if status is not None else None,
-                method=method.upper(),
-                path=path,
-                cause=exc,
+                **self._diag_fields(
+                    method=method,
+                    path=path,
+                    request_url=url,
+                    query_value=query_value,
+                    http_status=status_i,
+                    content_type=content_type,
+                    cause=exc,
+                ),
             ) from exc
 
         stripped = text.lstrip()
@@ -477,9 +810,14 @@ class OneDevClient:
             raise OneDevError(
                 f"OneDev response was not JSON for {method.upper()} {path}",
                 stage=stage,
-                http_status=int(status) if status is not None else None,
-                method=method.upper(),
-                path=path,
+                **self._diag_fields(
+                    method=method,
+                    path=path,
+                    request_url=url,
+                    query_value=query_value,
+                    http_status=status_i,
+                    content_type=content_type,
+                ),
             )
         try:
             return json.loads(text)
@@ -487,25 +825,29 @@ class OneDevClient:
             raise OneDevError(
                 f"OneDev response was not valid JSON for {method.upper()} {path}",
                 stage=stage,
-                http_status=int(status) if status is not None else None,
-                method=method.upper(),
-                path=path,
-                cause=exc,
+                **self._diag_fields(
+                    method=method,
+                    path=path,
+                    request_url=url,
+                    query_value=query_value,
+                    http_status=status_i,
+                    content_type=content_type,
+                    cause=exc,
+                ),
             ) from exc
 
     # --- Server -----------------------------------------------------------
 
     def get_server_version(self) -> str:
-        """Return server version string (16.5.8 path)."""
-        value = self.request(
-            "GET", VERSION_PATH_16_5, stage="onedev_server_version"
-        )
-        if is_version_string(value):
-            return str(value).strip()
-        raise OneDevError(
-            "Unexpected or malformed server version payload",
+        """Return server version string (16.5.8 path).
+
+        Accepts bare version text and JSON string payloads only.
+        """
+        return self.request(
+            "GET",
+            VERSION_PATH_16_5,
+            expect_version=True,
             stage="onedev_server_version",
-            path=VERSION_PATH_16_5,
         )
 
     def probe_version_endpoints(self) -> Dict[str, Any]:
@@ -520,7 +862,12 @@ class OneDevClient:
             ("17.x", VERSION_PATH_17),
         ):
             try:
-                value = self.request("GET", path, stage="onedev_version_probe")
+                value = self.request(
+                    "GET",
+                    path,
+                    expect_version=True,
+                    stage="onedev_version_probe",
+                )
                 ok = is_version_string(value)
                 matches_target = is_target_onedev_version(value)
                 results[label] = {
@@ -609,26 +956,61 @@ class OneDevClient:
         *,
         expected_project_id: Optional[int] = None,
     ) -> Dict[str, Any]:
-        """Resolve UI PR number to internal id via Number query.
+        """Resolve UI PR number to internal id via direct PR reference query.
 
-        Validates returned ``number`` and optional ``targetProjectId`` before
-        any write path uses the id.
+        OneDev 16.5.8 accepts ``group/project#123`` (not
+        ``"Number" is "…"``). CLI input remains the UI number; callers must
+        use the resolved internal ``id`` for ``/pulls/{id}`` paths — never
+        substitute the UI number. No automatic fallback or retries.
         """
-        query = f'"Number" is "{project_path}#{number}"'
-        rows = self.query_pull_requests(query, offset=0, count=10)
+        if not isinstance(project_path, str) or not project_path.strip():
+            raise OneDevError(
+                "project_path must be a non-empty string",
+                stage="onedev_pr_resolve",
+                path="/pulls",
+            )
+        if (
+            isinstance(number, bool)
+            or not isinstance(number, int)
+            or number < 0
+        ):
+            raise OneDevError(
+                "PR number must be a non-negative integer",
+                stage="onedev_pr_resolve",
+                path="/pulls",
+            )
+        # Direct PR reference syntax (operator-verified on 16.5.8).
+        query = "{0}#{1}".format(project_path.strip(), number)
+        try:
+            rows = self.query_pull_requests(query, offset=0, count=10)
+        except OneDevError as exc:
+            if exc.query is None:
+                exc.query = query
+            if exc.stage == "onedev_pr_query":
+                # Preserve server stage/status; annotate resolve intent.
+                exc.stage = "onedev_pr_resolve"
+            raise
         if not rows:
             raise OneDevNotFoundError(
-                f"No pull request matched {project_path}#{number}",
+                "No pull request matched {0}".format(query),
                 stage="onedev_pr_resolve",
                 http_status=404,
                 method="GET",
                 path="/pulls",
+                query=query,
+                tls_verify=self._config.verify_tls,
+                tls_ca_file=self._config.ca_file,
+                tls_security_level=self._config.tls_security_level,
             )
         if len(rows) > 1:
             raise OneDevError(
-                f"Ambiguous pull request query for {project_path}#{number}",
+                "Ambiguous pull request query for {0}".format(query),
                 stage="onedev_pr_resolve",
                 path="/pulls",
+                query=query,
+                tls_verify=self._config.verify_tls,
+                tls_ca_file=self._config.ca_file,
+                tls_security_level=self._config.tls_security_level,
             )
         row = rows[0]
         request_id = require_int_id(
@@ -648,6 +1030,7 @@ class OneDevClient:
                 "Pull request number mismatch after resolve",
                 stage="onedev_pr_resolve",
                 path="/pulls",
+                query=query,
             )
         if expected_project_id is not None:
             target_project_id = require_int_id(
@@ -661,8 +1044,9 @@ class OneDevClient:
                     "Pull request target project mismatch after resolve",
                     stage="onedev_pr_resolve",
                     path="/pulls",
+                    query=query,
                 )
-        # Ensure callers always see normalized id.
+        # Ensure callers always see normalized internal id (≠ UI number).
         row = dict(row)
         row["id"] = request_id
         row["number"] = row_number

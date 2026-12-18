@@ -351,8 +351,55 @@ def filter_extra(
     return out
 
 
-def format_cause_chain(exc: Optional[BaseException]) -> str:
-    """Full exception chain with traceback; cycle-safe."""
+def _iter_cause_chain(exc: Optional[BaseException]) -> List[BaseException]:
+    """Walk ``__cause__`` then ``__context__``; cycle-safe, depth-bounded."""
+    out: List[BaseException] = []
+    seen: Set[int] = set()
+    current: Optional[BaseException] = exc
+    depth = 0
+    while current is not None and depth < 32:
+        if id(current) in seen:
+            break
+        seen.add(id(current))
+        out.append(current)
+        nxt = current.__cause__
+        if nxt is None and not getattr(current, "__suppress_context__", False):
+            nxt = current.__context__
+        current = nxt
+        depth += 1
+    return out
+
+
+def format_cause_summary(
+    exc: Optional[BaseException],
+    *,
+    secrets_list: Optional[Sequence[str]] = None,
+    prompts: Optional[Sequence[str]] = None,
+    limit: int = _MAX_TRUSTED_MESSAGE,
+) -> str:
+    """Concise ``Type: message`` chain without traceback (trusted local)."""
+    if exc is None:
+        return ""
+    parts: List[str] = []
+    for current in _iter_cause_chain(exc):
+        parts.append(
+            trusted_text(
+                "{0}: {1}".format(type(current).__name__, current),
+                secrets_list=secrets_list,
+                prompts=prompts,
+                limit=limit,
+            )
+        )
+    return " | ".join(parts)
+
+
+def format_cause_chain(
+    exc: Optional[BaseException],
+    *,
+    secrets_list: Optional[Sequence[str]] = None,
+    prompts: Optional[Sequence[str]] = None,
+) -> str:
+    """Full exception chain with traceback; cycle-safe; secrets redacted."""
     if exc is None:
         return ""
     parts: List[str] = []
@@ -364,14 +411,25 @@ def format_cause_chain(exc: Optional[BaseException]) -> str:
             parts.append("<cause cycle detected>")
             break
         seen.add(id(current))
-        parts.append(f"{type(current).__name__}: {current}")
+        parts.append(
+            trusted_text(
+                "{0}: {1}".format(type(current).__name__, current),
+                secrets_list=secrets_list,
+                prompts=prompts,
+            )
+        )
         if current.__traceback__ is not None:
+            raw_tb = "".join(
+                traceback.format_exception(
+                    type(current), current, current.__traceback__
+                )
+            ).rstrip()
             parts.append(
-                "".join(
-                    traceback.format_exception(
-                        type(current), current, current.__traceback__
-                    )
-                ).rstrip()
+                trusted_text(
+                    raw_tb,
+                    secrets_list=secrets_list,
+                    prompts=prompts,
+                )
             )
         nxt = current.__cause__
         if nxt is None and not getattr(current, "__suppress_context__", False):
@@ -842,7 +900,11 @@ class DiagnosticSession:
         cause_text = ""
         if cause is not None:
             cause_type = type(cause).__name__
-            cause_text = format_cause_chain(cause)
+            cause_text = format_cause_chain(
+                cause,
+                secrets_list=self._secrets,
+                prompts=self._prompts,
+            )
         record = StageRecord(
             stage=stage.strip(),
             status=status,

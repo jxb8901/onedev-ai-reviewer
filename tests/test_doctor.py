@@ -47,6 +47,9 @@ class DoctorSuiteTests(unittest.TestCase):
         self.assertTrue(result.ok)
         self.assertFalse(result.skipped)
         self.assertIn("provisional", result.detail)
+        self.assertIn("version=16.5.8", result.detail)
+        self.assertIn("http_status=200", result.detail)
+        self.assertIn("not full OneDev", result.detail)
         client_cls.assert_called_once()
 
     def test_onedev_without_connect_skips(self) -> None:
@@ -149,6 +152,38 @@ class DoctorCliSuiteTests(unittest.TestCase):
             code = main(["doctor", "--check", "llm", "--model", "nope"])
         self.assertEqual(code, 2)
         self.assertIn("nope", out.getvalue())
+
+    def test_onedev_connect_failure_includes_trusted_diagnostics(self) -> None:
+        from oar.clients.onedev import OneDevError
+
+        env = {
+            "OAR_ONEDEV_URL": "https://onedev.example.invalid",
+            "OAR_ONEDEV_USER": "bot",
+            "OAR_ONEDEV_TOKEN": "synthetic-token",
+        }
+        err = OneDevError(
+            "OneDev transport error for GET /version/server",
+            stage="onedev_server_version",
+            method="GET",
+            path="/version/server",
+            request_url="https://onedev.example.invalid/~api/version/server",
+            tls_verify=True,
+            cause=OSError("certificate verify failed synthetic-token"),
+        )
+        with mock.patch("oar.doctor.OneDevClient") as client_cls:
+            client_cls.return_value.get_server_version.side_effect = err
+            result = check_onedev(connect=True, environ=env, debug=True)
+        self.assertFalse(result.ok)
+        self.assertIn("stage=onedev_server_version", result.detail)
+        self.assertIn("/version/server", result.detail)
+        self.assertIn("tls_verify=True", result.detail)
+        self.assertNotIn("synthetic-token", result.detail)
+        self.assertIn("traceback:", result.detail)
+
+    def test_doctor_reports_request_max_tokens(self) -> None:
+        report = run_doctor_suite(checks=("llm",))
+        self.assertTrue(report.ok)
+        self.assertIn("request_max_tokens=", report.checks[0].detail)
 
 
 if __name__ == "__main__":

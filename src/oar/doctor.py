@@ -26,6 +26,7 @@ from oar.clients.onedev import (
     OneDevClientConfig,
     OneDevCredentials,
     OneDevError,
+    format_onedev_diagnostic,
 )
 from oar.clients.onedev_probe import ENV_BASE_URL, ENV_TOKEN, ENV_USER
 from oar.config import Config, ConfigError, load_config, resolve_model
@@ -73,7 +74,8 @@ class DoctorSuiteReport:
         lines.extend(c.render() for c in self.checks)
         lines.append(
             "note: mock/offline evidence unless a live check is explicitly "
-            "requested and labelled; gateway protocol remains unverified"
+            "requested and labelled; a successful live transport probe is "
+            "not full OneDev/gateway contract acceptance (#13)"
         )
         return "\n".join(lines)
 
@@ -196,10 +198,17 @@ def check_config(
 
 
 def check_llm(
-    *,
-    mode: str,
-    model_alias: str,
-) -> CheckResult:
+    mode,  # type: str
+    model_alias,  # type: str
+    config=None,  # type: Optional[Config]
+    debug=False,  # type: bool
+):
+    # type: (...) -> CheckResult
+    """LLM doctor check.
+
+    Live mode remains fail-closed on main (#34 owns live CLI wiring).
+    Mock still exercises the model-aware doctor probe budget.
+    """
     if mode == "live":
         return CheckResult(
             "llm",
@@ -207,12 +216,29 @@ def check_llm(
             "mode=unverified gateway protocol, model IDs and limits are "
             "not verified; live probe is disabled",
         )
-    report = doctor_probe(MockLLMClient(), model=model_alias)
-    return CheckResult(
-        "llm",
-        report.ok,
-        f"mode={report.mode} {report.detail}",
+    max_out = None  # type: Optional[int]
+    if config is not None:
+        model = config.models.get(model_alias)
+        if model is not None and getattr(model, "max_output_tokens", None):
+            max_out = model.max_output_tokens
+    report = doctor_probe(
+        MockLLMClient(),
+        model=model_alias,
+        max_output_tokens=max_out,
+        debug=debug,
     )
+    bits = [
+        "mode={0}".format(report.mode),
+        report.detail,
+        "request_max_tokens={0}".format(report.request_max_tokens),
+    ]
+    if report.finish_reason:
+        bits.append("finish_reason={0}".format(report.finish_reason))
+    if report.usage.total_tokens is not None:
+        bits.append("usage_total_tokens={0}".format(report.usage.total_tokens))
+    if report.trusted_diagnostic and not report.ok:
+        bits.append(report.trusted_diagnostic.replace("\n", " | "))
+    return CheckResult("llm", report.ok, " ".join(bits))
 
 
 def check_onedev(
@@ -220,6 +246,7 @@ def check_onedev(
     environ=None,  # type: Optional[Mapping[str, str]]
     timeout_s=15.0,  # type: float
     tls=None,  # type: Optional[Any]
+    debug=False,  # type: bool
 ):
     # type: (...) -> CheckResult
     """OneDev connectivity using provisional OAR-02 surfaces.
@@ -236,6 +263,7 @@ def check_onedev(
     user = (env.get(ENV_USER) or "").strip()
     token = (env.get(ENV_TOKEN) or "").strip()
     service_tls = tls if tls is not None else ServiceTlsConfig()
+    secrets = tuple(s for s in (token, user) if s)
     missing = [
         name
         for name, value in (
@@ -297,43 +325,63 @@ def check_onedev(
         )
         version_info = client.get_server_version()
     except OneDevError as exc:
+        diag = format_onedev_diagnostic(
+            exc, secrets_list=secrets, debug=debug
+        )
+        # Concise single-line check detail; full multiline stays in diag.
         public = exc.public_dict()
         return CheckResult(
             "onedev",
             False,
-            "connect failed "
-            "stage={0} http_status={1} error={2}".format(
+            "connect failed stage={0} http_status={1} error={2} "
+            "path={3} content_type={4} tls_verify={5} | {6}".format(
                 public.get("stage"),
                 public.get("http_status"),
                 public.get("error"),
+                public.get("path"),
+                public.get("content_type"),
+                onedev_settings.verify,
+                diag.replace("\n", " | "),
             ),
         )
     except (OSError, ValueError) as exc:
+        diag = format_onedev_diagnostic(
+            exc, secrets_list=secrets, debug=debug
+        )
         return CheckResult(
             "onedev",
             False,
-            "connect failed: {0}".format(type(exc).__name__),
+            "connect failed: {0} | {1}".format(
+                type(exc).__name__, diag.replace("\n", " | ")
+            ),
         )
-    _ = version_info
     detail = (
-        "server-version probe returned; treat as provisional evidence only "
-        "(OneDev contracts remain unverified for production)"
+        "server-version probe ok version={0} http_status=200 "
+        "tls_verify={1}; provisional evidence only — not full OneDev "
+        "contract acceptance".format(version_info, onedev_settings.verify)
     )
+    if onedev_settings.ca_file:
+        detail = detail + " ca_file={0}".format(onedev_settings.ca_file)
+    if onedev_settings.security_level is not None:
+        detail = detail + " tls_security_level={0}".format(
+            onedev_settings.security_level
+        )
     if warn_bits:
         detail = detail + " | WARN " + " | WARN ".join(warn_bits)
     return CheckResult("onedev", True, detail)
 
 
 def run_doctor_suite(
-    *,
-    checks: Sequence[str] = CHECK_NAMES,
-    config_path: Optional[str] = None,
-    explicit_model: Optional[str] = None,
-    llm_mode: str = "mock",
-    connect_onedev: bool = False,
-    git_executable: str = "git",
-    environ: Optional[Mapping[str, str]] = None,
-) -> DoctorSuiteReport:
+    checks=CHECK_NAMES,  # type: Sequence[str]
+    config_path=None,  # type: Optional[str]
+    explicit_model=None,  # type: Optional[str]
+    llm_mode="mock",  # type: str
+    connect_onedev=False,  # type: bool
+    git_executable="git",  # type: str
+    environ=None,  # type: Optional[Mapping[str, str]]
+    debug=False,  # type: bool
+):
+    # type: (...) -> DoctorSuiteReport
     wanted = tuple(checks) if checks else CHECK_NAMES
     unknown = [name for name in wanted if name not in CHECK_NAMES]
     if unknown:
@@ -379,13 +427,23 @@ def run_doctor_suite(
             return report
 
     if "llm" in wanted:
-        report.checks.append(check_llm(mode=llm_mode, model_alias=model_alias))
+        report.checks.append(
+            check_llm(
+                mode=llm_mode,
+                model_alias=model_alias,
+                config=loaded_config,
+                debug=debug,
+            )
+        )
 
     if "onedev" in wanted:
         tls = loaded_config.tls if loaded_config is not None else None
         report.checks.append(
             check_onedev(
-                connect=connect_onedev, environ=environ, tls=tls
+                connect=connect_onedev,
+                environ=environ,
+                tls=tls,
+                debug=debug,
             )
         )
 
