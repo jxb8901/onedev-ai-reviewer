@@ -14,6 +14,7 @@ import json
 import math
 import socket
 import ssl
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -68,7 +69,71 @@ class HttpRedirectError(HttpError):
 
 
 class HttpTimeoutError(HttpError):
-    """Request timed out."""
+    """Request timed out.
+
+    ``timeout_kind`` is best-effort (``connect`` / ``read`` / ``unknown``):
+    stdlib urllib uses one timeout for connect and read, so many failures
+    cannot be classified more precisely than ``unknown``.
+    """
+
+    def __init__(
+        self,
+        message,  # type: str
+        stage="http",  # type: str
+        http_status=None,  # type: Optional[int]
+        method=None,  # type: Optional[str]
+        url_path=None,  # type: Optional[str]
+        cause=None,  # type: Optional[BaseException]
+        timeout_s=None,  # type: Optional[float]
+        elapsed_ms=None,  # type: Optional[int]
+        timeout_kind="unknown",  # type: str
+    ):
+        # type: (...) -> None
+        super(HttpTimeoutError, self).__init__(
+            message,
+            stage=stage,
+            http_status=http_status,
+            method=method,
+            url_path=url_path,
+            cause=cause,
+        )
+        self.timeout_s = (
+            float(timeout_s)
+            if (
+                timeout_s is not None
+                and not isinstance(timeout_s, bool)
+                and isinstance(timeout_s, (int, float))
+                and math.isfinite(float(timeout_s))
+                and float(timeout_s) > 0
+            )
+            else None
+        )
+        self.elapsed_ms = (
+            int(elapsed_ms)
+            if (
+                elapsed_ms is not None
+                and not isinstance(elapsed_ms, bool)
+                and isinstance(elapsed_ms, int)
+                and elapsed_ms >= 0
+            )
+            else None
+        )
+        kind = timeout_kind if isinstance(timeout_kind, str) else "unknown"
+        kind = kind.strip().lower()
+        if kind not in ("connect", "read", "unknown"):
+            kind = "unknown"
+        self.timeout_kind = kind
+
+    def public_dict(self):
+        # type: () -> Dict[str, Any]
+        out = super(HttpTimeoutError, self).public_dict()
+        if self.timeout_s is not None:
+            out["timeout_seconds"] = self.timeout_s
+        if self.elapsed_ms is not None:
+            out["elapsed_ms"] = self.elapsed_ms
+        out["timeout_kind"] = self.timeout_kind
+        out["retries"] = 0
+        return out
 
 
 class TlsConfigError(ValueError):
@@ -312,6 +377,50 @@ def is_timeout_exception(exc):
     return False
 
 
+def classify_timeout_kind(exc):
+    # type: (Optional[BaseException]) -> str
+    """Best-effort ``connect`` / ``read`` / ``unknown`` for timeout causes.
+
+    Stdlib urllib applies one timeout to connect and read; many failures
+    only expose a generic ``timed out`` and must stay ``unknown``.
+    """
+    if exc is None:
+        return "unknown"
+    texts = []  # type: list
+    current = exc  # type: Optional[BaseException]
+    seen = set()  # type: set
+    depth = 0
+    while current is not None and depth < 8 and id(current) not in seen:
+        seen.add(id(current))
+        texts.append(type(current).__name__.lower())
+        texts.append(str(current).lower())
+        reason = getattr(current, "reason", None)
+        if reason is not None and reason is not current:
+            texts.append(type(reason).__name__.lower())
+            texts.append(str(reason).lower())
+        nxt = getattr(current, "__cause__", None)
+        if nxt is None and not getattr(current, "__suppress_context__", False):
+            nxt = getattr(current, "__context__", None)
+        current = nxt
+        depth += 1
+    blob = " ".join(texts)
+    # Prefer explicit connect/handshake signals over generic "timed out".
+    if (
+        "connect" in blob
+        or "connection timed out" in blob
+        or "handshake timed out" in blob
+        or "name or service not known" in blob
+    ):
+        return "connect"
+    if (
+        "read timed out" in blob
+        or "reading" in blob
+        or "the read operation timed out" in blob
+    ):
+        return "read"
+    return "unknown"
+
+
 def request_json(
     method,  # type: str
     url,  # type: str
@@ -359,6 +468,22 @@ def request_json(
     parsed = urllib.parse.urlparse(url)
     url_path = parsed.path or "/"
     method_u = method.upper()
+    started = time.monotonic()
+
+    def _timeout_error(cause):
+        # type: (BaseException) -> HttpTimeoutError
+        elapsed_ms = int((time.monotonic() - started) * 1000)
+        return HttpTimeoutError(
+            "HTTP request timed out for {0} {1}".format(method_u, url_path),
+            stage=stage,
+            method=method_u,
+            url_path=url_path,
+            cause=cause,
+            timeout_s=float(timeout_s),
+            elapsed_ms=elapsed_ms,
+            timeout_kind=classify_timeout_kind(cause),
+        )
+
     try:
         response = opener(request, float(timeout_s))
         try:
@@ -435,15 +560,7 @@ def request_json(
                     pass
     except urllib.error.URLError as exc:
         if is_timeout_exception(exc):
-            raise HttpTimeoutError(
-                "HTTP request timed out for {0} {1}".format(
-                    method_u, url_path
-                ),
-                stage=stage,
-                method=method_u,
-                url_path=url_path,
-                cause=exc,
-            )
+            raise _timeout_error(exc)
         raise HttpError(
             "HTTP transport failed for {0} {1}".format(method_u, url_path),
             stage=stage,
@@ -453,15 +570,7 @@ def request_json(
         ) from exc
     except Exception as exc:
         if is_timeout_exception(exc):
-            raise HttpTimeoutError(
-                "HTTP request timed out for {0} {1}".format(
-                    method_u, url_path
-                ),
-                stage=stage,
-                method=method_u,
-                url_path=url_path,
-                cause=exc,
-            )
+            raise _timeout_error(exc)
         raise HttpError(
             "HTTP transport failed for {0} {1}".format(method_u, url_path),
             stage=stage,

@@ -22,7 +22,9 @@ import oar.cli as cli_mod
 from http_fakes import FakeResponse, Router, json_response
 from oar.cli import main
 from oar.diagnostics import ExecutionStatus
-from oar.live_review import LiveReviewAdapters
+from oar.clients.onedev import OneDevError
+from oar.live_review import LiveReviewAdapters, _format_cause
+from oar.llm import LLMTransportError
 from oar.publisher import (
     CommentPublisher,
     MockTransport,
@@ -594,6 +596,40 @@ class LiveReviewCliE2ETests(unittest.TestCase):
         self.assertIn("published: false", out)
         self.assertEqual(comment_calls, [])
 
+    def test_pr_resolve_failure_emits_trusted_onedev_diagnostics(self):
+        secret = "onedev-synthetic-token"
+
+        class BoomClient(object):
+            def get_project_id(self, project):
+                raise OneDevError(
+                    "project lookup failed {0}".format(secret),
+                    stage="onedev_project_lookup",
+                    http_status=500,
+                    method="GET",
+                    path="/projects",
+                    request_url=(
+                        "https://onedev.example.invalid/~api/projects"
+                    ),
+                    query='path:"group/name" and {0}'.format(secret),
+                    tls_verify=True,
+                    cause=OSError(
+                        "certificate verify failed {0}".format(secret)
+                    ),
+                )
+
+        adapters = LiveReviewAdapters(onedev_client=BoomClient())
+        code, _out, err = self._run_cli(self._base_args(), adapters)
+        self.assertEqual(code, 2, err)
+        self.assertIn("live review failed", err)
+        self.assertIn("onedev_error:", err)
+        self.assertIn("stage=onedev_project_lookup", err)
+        self.assertIn("GET /projects", err)
+        self.assertIn("url:", err)
+        self.assertIn("query:", err)
+        self.assertIn("tls: verify=True", err)
+        self.assertIn("http_status: 500", err)
+        self.assertNotIn(secret, err)
+
     def test_stale_source_via_remote_advance_refuse_publish(self):
         # OneDev update rows stay fixed; local tracking refs stay stale;
         # only upstream feature advances — ls-remote publish recheck → STALE.
@@ -763,6 +799,18 @@ class LiveReviewCliE2ETests(unittest.TestCase):
         self.assertEqual(code, 1, err)
         self.assertIn("status: INCOMPLETE", out)
         self.assertEqual(llm_calls, [])
+        self.assertTrue(
+            "stage=budget" in err or "stage=context" in err
+            or "stage=knowledge" in err,
+            err,
+        )
+        self.assertIn("reason=", err)
+        self.assertIn("bound_kind=adaptive_budget", err)
+        self.assertIn("estimated_input_tokens=", err)
+        self.assertIn("estimated_mandatory_tokens=", err)
+        self.assertIn("context_length=", err)
+        self.assertIn("output_reserve_tokens=", err)
+        self.assertIn("safety_margin_ratio=", err)
 
     def test_missing_credentials(self):
         del os.environ["OAR_QWEN_API_KEY"]
@@ -1069,6 +1117,80 @@ class SyntheticCliPublishRefusalTests(unittest.TestCase):
             code = main(args)
         self.assertEqual(code, 2)
         self.assertIn("refusing to publish synthetic", err.getvalue().lower())
+
+
+class LiveReviewCauseFormatTests(unittest.TestCase):
+    def test_format_cause_uses_trusted_onedev_and_llm_diagnostics(self):
+        secret = "cause-format-secret-value"
+        onedev_exc = OneDevError(
+            "transport failed {0}".format(secret),
+            stage="onedev_pr_query",
+            http_status=404,
+            method="GET",
+            path="/pulls",
+            request_url="https://onedev.example.invalid/~api/pulls",
+            query='number:1 and "{0}"'.format(secret),
+            tls_verify=True,
+            cause=ValueError("nested {0}".format(secret)),
+        )
+        text = _format_cause(onedev_exc, secrets_list=[secret])
+        self.assertIn("onedev_error:", text)
+        self.assertIn("GET /pulls", text)
+        self.assertIn("query:", text)
+        self.assertIn("tls: verify=True", text)
+        self.assertNotIn(secret, text)
+
+        llm_exc = LLMTransportError(
+            "gateway transport failed",
+            run_id="run-1",
+            model="qwen",
+        )
+        llm_exc.__cause__ = OSError("Authorization: Bearer {0}".format(secret))
+        llm_text = _format_cause(llm_exc, secrets_list=[secret])
+        self.assertIn("llm_error: LLMTransportError", llm_text)
+        self.assertIn("stage=llm.transport", llm_text)
+        self.assertNotIn(secret, llm_text)
+        self.assertNotIn("Bearer {0}".format(secret), llm_text)
+
+    def test_format_cause_redacts_basic_auth_encoded_credential(self):
+        import base64
+
+        from oar.diagnostics import expand_credential_secrets
+        from oar.live_review import LiveReviewError
+
+        user = "synth-bot"
+        token = "synth-basic-token-value"
+        secrets = expand_credential_secrets(username=user, token=token)
+        encoded = base64.b64encode(
+            "{0}:{1}".format(user, token).encode("utf-8")
+        ).decode("ascii")
+        onedev_exc = OneDevError(
+            "transport failed",
+            stage="onedev_version",
+            method="GET",
+            path="/version/server",
+            request_url="https://onedev.example.invalid/~api/version/server",
+            tls_verify=False,
+            cause=OSError(
+                "Authorization: Basic {0}".format(encoded)
+            ),
+        )
+        wrapped = LiveReviewError(
+            "probe failed", stage="onedev", cause=onedev_exc
+        )
+        text = _format_cause(
+            wrapped, secrets_list=secrets, debug=True
+        )
+        self.assertIn("onedev_error:", text)
+        self.assertIn("tls: verify=False", text)
+        self.assertNotIn(encoded, text)
+        self.assertNotIn(token, text)
+        self.assertNotIn(user, text)
+        debug_text = _format_cause(
+            onedev_exc, secrets_list=secrets, debug=True
+        )
+        self.assertIn("traceback:", debug_text)
+        self.assertNotIn(encoded, debug_text)
 
 
 if __name__ == "__main__":

@@ -276,6 +276,15 @@ def build_parser() -> argparse.ArgumentParser:
         default="git",
         help="trusted git executable for the prereq check (default: git)",
     )
+    doctor.add_argument(
+        "--debug",
+        action="store_true",
+        help=(
+            "include full redacted exception traceback chains in trusted "
+            "local doctor diagnostics (never prints Authorization or "
+            "response bodies)"
+        ),
+    )
 
     diag = subparsers.add_parser(
         "diagnostics-demo",
@@ -575,6 +584,15 @@ def build_parser() -> argparse.ArgumentParser:
         dest="knowledge_optional",
         help="root-relative optional .md path (repeatable; OAR-10)",
     )
+    review.add_argument(
+        "--debug",
+        action="store_true",
+        help=(
+            "include full redacted exception traceback chains in trusted "
+            "local review diagnostics (never prints Authorization, "
+            "prompt, or response bodies)"
+        ),
+    )
     return parser
 
 
@@ -744,6 +762,7 @@ def _run_doctor(args: argparse.Namespace) -> int:
             llm_mode=args.llm,
             connect_onedev=args.connect,
             git_executable=args.git,
+            debug=bool(getattr(args, "debug", False)),
         )
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -900,6 +919,7 @@ def _emit_review_side_channel(
     mode_label,  # type: str
     diff_evidence,  # type: str
     provider=None,  # type: Any
+    debug=False,  # type: bool
 ):
     # type: (...) -> None
     sys.stderr.write(
@@ -958,6 +978,13 @@ def _emit_review_side_channel(
     else:
         sys.stderr.write("knowledge: none configured\n")
     sys.stderr.write(report.render_diagnostics())
+    # Trusted local detail for engine failures only via the session-aware
+    # path built into the report — never format_cause_chain here without
+    # known secrets / prompt redaction context.
+    if hasattr(report, "render_trusted_failure"):
+        trusted = report.render_trusted_failure()
+        if trusted:
+            sys.stderr.write(trusted)
     sys.stdout.write(report.render_result())
 
 
@@ -1062,6 +1089,7 @@ def _run_synthetic_review(args: argparse.Namespace) -> int:
         safety_margin_tokens=knowledge_cfg.safety_margin_tokens,
         safety_margin_ratio=selected.model.safety_margin_ratio,
         known_secrets=known_secrets,
+        debug=bool(getattr(args, "debug", False)),
     )
     report = engine.run(review, model=selected.alias, publish=False)
     _emit_review_side_channel(
@@ -1075,6 +1103,7 @@ def _run_synthetic_review(args: argparse.Namespace) -> int:
             "(unverified; not OAR-04 git-diff)"
         ),
         provider=provider,
+        debug=bool(getattr(args, "debug", False)),
     )
     return exit_code_for(report.status)
 
@@ -1126,11 +1155,38 @@ def _run_live_review(args: argparse.Namespace) -> int:
             git_executable=args.git,
             timeout_s=float(args.timeout),
             adapters=_LIVE_ADAPTERS_FOR_TESTS,
+            debug=bool(getattr(args, "debug", False)),
         )
     except LiveReviewError as exc:
         stage = getattr(exc, "stage", "live_review")
+        from oar.clients.onedev_probe import ENV_TOKEN, ENV_USER
+        from oar.diagnostics import expand_credential_secrets
+        from oar.live_review import _format_cause
+
+        # run_live_review clears process-local secrets in finally before
+        # this handler runs — rebuild from the trusted environment.
+        api_key = ""
+        selected_model = locals().get("selected")
+        if selected_model is not None:
+            env_name = getattr(
+                getattr(selected_model, "model", None), "api_key_env", None
+            )
+            if env_name:
+                api_key = (os.environ.get(env_name) or "").strip()
+        secrets = expand_credential_secrets(
+            username=(os.environ.get(ENV_USER) or "").strip(),
+            token=(os.environ.get(ENV_TOKEN) or "").strip(),
+            api_key=api_key,
+        )
+        detail = _format_cause(
+            exc,
+            secrets_list=secrets,
+            debug=bool(getattr(args, "debug", False)),
+        )
         print(
-            "error: live review failed stage={0}: {1}".format(stage, exc),
+            "error: live review failed stage={0}: {1}".format(
+                stage, detail or exc
+            ),
             file=sys.stderr,
         )
         return 2
@@ -1144,6 +1200,7 @@ def _run_live_review(args: argparse.Namespace) -> int:
         publish=bool(args.publish),
         mode_label="live",
         diff_evidence=report.diff_evidence_source or "oar-04-git-diff",
+        debug=bool(getattr(args, "debug", False)),
     )
     return exit_code_for(report.status)
 

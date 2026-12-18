@@ -3,10 +3,10 @@
 |---|---|
 | 0.1.0 | Foundation: CLI, OneDev/gateway probes, mock, Git diff, validation, summary, model alias, basic knowledge/budget, diagnostics, offline package/doctor, automated integration and RC, human acceptance |
 | 0.1.x | Optional bounded model capability probe (#30) |
-| 0.2.0 | Knowledge-aware: profiles, rules, optional AI selection POC, knowledge suggestions |
+| 0.2.0 | Inline review comments (P1, API-gated), verified code navigation, knowledge-aware profiles, rules, custom templates, optional AI selection POC, knowledge suggestions |
 | 0.3.0 | Memory-aware: local JSON, lifecycle, human decisions, shared model attribution |
 | 0.4.0 | Context-aware: requirements, changed files, bounded AI read-only expansion |
-| 0.5.0 | Advanced: inline comments and cross-module review quality; chunking/incremental only if evidence warrants |
+| 0.5.0 | Advanced: cross-module review quality; chunking/incremental only if evidence warrants |
 | 0.6.0 | Automation: trusted CI, comment commands subject to feasibility, concurrency/staleness |
 | 0.7.0 | Quality and operations: benchmark, optional second opinion, upgrade/rollback/retention |
 | 1.0.0 | Production acceptance and security review |
@@ -35,3 +35,12 @@ V0.1.0 #29 includes optional max_context_length and local adaptive budgeting, wi
 
 ## Mandatory V0.1.0 live review release gate (#33)
 #33 integrates existing OneDev/Git, #29/#31 live adapter and adaptive budget, review engine, validation, SHA recheck and publisher into the actual CLI. Live review by project/PR number, dry-run default and explicit publish; no manual SHA/diff, no mock publication. #33 and blocking fixes including #32 must merge with full automated CLI E2E evidence on Python 3.6.8 and maintained Python before final acceptance RC. Reuse #12 offline packaging/checksum process. #13 remains human-only: verify both live aliases, real comment publication, at least five representative PRs and explicit approval before formal release. #30 remains optional.
+
+## Approved review localization and customization
+V0.1.0 #36: fixed Traditional Chinese + English review content and Markdown, without language configuration or selection; include a bilingual live publication case in #13. V0.2.0 #37: trusted external instructions, custom Markdown templates and project profiles. #37 is not a V0.1.0 gate. See [review presentation design](review-presentation.md).
+
+## Mandatory versioned acceptance delivery (#40)
+Every human acceptance iteration, including bugfixes/improvements, requires a unique immutable version, full offline package/checksum and matching `docs/acceptance/<version>.md`. Next handoff integrates #35 and #39 on main. See [release acceptance policy](release-acceptance-policy.md).
+
+## V0.2.0 inline review comments (approved P1)
+#42 Phase A: verified diff anchors and supported code navigation links in the existing bilingual summary. #43 Phase B: native OneDev inline comments only after the exact target REST contract is verified; OneDev 16.5.8 support is not established (upstream OD-3147 suggests 16.8.0). If unavailable, retain Phase A and seek a maintainer decision, not an undocumented workaround. Prioritize #42/#43 ahead of custom templates and knowledge suggestions (#37). No dependency on V0.3.0 memory or V0.4.0 context expansion. V0.1.0 acceptance remains unchanged. See [inline review design](inline-review.md).

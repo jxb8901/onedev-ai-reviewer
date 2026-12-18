@@ -169,6 +169,159 @@ class ReviewEngineTests(unittest.TestCase):
         assert report.error is not None
         self.assertIsInstance(report.error.__cause__, RuntimeError)
 
+    def test_llm_timeout_diagnostics_expose_timeout_and_elapsed(self) -> None:
+        err = LLMTimeoutError(
+            "gateway request timed out",
+            run_id="r",
+            model="qwen",
+            timeout_seconds=60.0,
+            elapsed_ms=60117,
+            timeout_kind="unknown",
+            retries=0,
+        )
+        report = ReviewEngine(MockLLMClient(error=err)).run(
+            make_input(), model="qwen"
+        )
+        self.assertIs(report.status, ExecutionStatus.FAILED)
+        text = report.render_diagnostics()
+        self.assertIn("timeout_seconds=60.0", text)
+        self.assertIn("elapsed_ms=60117", text)
+        self.assertIn("timeout_kind=unknown", text)
+        self.assertIn("retries=0", text)
+        self.assertIn("stage=llm.transport", text)
+        stage = report.diagnostics.stages[-1]
+        self.assertEqual(stage.duration_ms, 60117)
+        self.assertEqual(stage.extra.get("timeout_seconds"), 60.0)
+        self.assertEqual(stage.extra.get("retries"), 0)
+
+    def test_publish_identity_failure_trusted_diagnostic_redacts_secrets(self) -> None:
+        secret = "publish-identity-secret-value"
+        prompt_sentinel = "PROMPT_SENTINEL_BODY_FOR_REDACTION_TEST_XX"
+
+        class BoomIdentity(object):
+            def resolve_authenticated_user_id(self):
+                raise RuntimeError(
+                    "identity failed token={0} body={1}".format(
+                        secret, prompt_sentinel
+                    )
+                )
+
+        engine = ReviewEngine(
+            MockLLMClient(content=result_json()),
+            publisher=RecordingPublisher(),
+            sha_provider=StaticShas(),
+            identity_resolver=BoomIdentity(),
+            known_secrets=(secret,),
+            debug=True,
+        )
+        # Register prompt material via a review that includes the sentinel.
+        report = engine.run(
+            make_input(description=prompt_sentinel),
+            model="qwen",
+            publish=True,
+        )
+        self.assertIs(report.status, ExecutionStatus.FAILED)
+        trusted = report.render_trusted_failure()
+        self.assertIn("review_error: stage=publish", trusted)
+        self.assertIn("traceback:", trusted)
+        self.assertNotIn(secret, trusted)
+        self.assertNotIn(prompt_sentinel, trusted)
+        # CLI emit must not invent an unsanitized format_cause_chain fallback.
+        import contextlib
+        import io
+        from oar.cli import _emit_review_side_channel
+        from oar.config import load_config, resolve_model
+
+        config = load_config(environ={})
+        selected = resolve_model(config, explicit=None)
+        err_buf = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err_buf):
+            _emit_review_side_channel(
+                config,
+                selected,
+                report,
+                publish=True,
+                mode_label="synthetic",
+                diff_evidence="test",
+                debug=True,
+            )
+        emitted = err_buf.getvalue()
+        self.assertNotIn(secret, emitted)
+        self.assertNotIn(prompt_sentinel, emitted)
+        self.assertIn("review_error: stage=publish", emitted)
+
+    def test_stale_publish_emits_trusted_failure_diagnostic(self) -> None:
+        engine = ReviewEngine(
+            MockLLMClient(content=result_json()),
+            publisher=RecordingPublisher(),
+            sha_provider=StaticShas(source="d" * 40, target=TGT),
+            debug=True,
+        )
+        report = engine.run(make_input(), model="qwen", publish=True)
+        self.assertIs(report.status, ExecutionStatus.STALE)
+        trusted = report.render_trusted_failure()
+        self.assertIn("review_error: stage=publish.stale_check", trusted)
+        self.assertIn("traceback:", trusted)
+
+    def test_validate_debug_redacts_model_body_in_trusted_failure(self) -> None:
+        body = (
+            '{"version":1,"summary":"SENSITIVE_MODEL_BODY_SENTINEL_ABC123",'
+            '"coverage":"complete","findings":[],'
+            '"version":1}'
+        )
+        report = ReviewEngine(
+            MockLLMClient(content=body), debug=True
+        ).run(make_input(), model="qwen")
+        self.assertIs(report.status, ExecutionStatus.FAILED)
+        trusted = report.render_trusted_failure()
+        self.assertIn("validation_kind=schema", trusted)
+        self.assertIn("rule=json_parse", trusted)
+        self.assertNotIn("SENSITIVE_MODEL_BODY_SENTINEL_ABC123", trusted)
+
+    def test_engine_trusted_failure_includes_llm_endpoint_tls(self) -> None:
+        from types import SimpleNamespace
+
+        secret = "engine-trusted-secret-value"
+        err = LLMTimeoutError(
+            "gateway request timed out",
+            run_id="r",
+            model="qwen",
+            timeout_seconds=30.0,
+            elapsed_ms=30001,
+            timeout_kind="read",
+            retries=0,
+        )
+        err.__cause__ = OSError(
+            "Authorization: Bearer {0}".format(secret)
+        )
+
+        class Client(object):
+            def __init__(self):
+                self._config = SimpleNamespace(
+                    api_key=secret,
+                    endpoint="https://llm.example.invalid/v1/chat",
+                    verify_tls=True,
+                    ca_file="",
+                    tls_security_level=None,
+                    timeout_seconds=30.0,
+                )
+
+            def complete(self, request):
+                raise err
+
+        report = ReviewEngine(
+            Client(), known_secrets=(secret,), debug=True
+        ).run(make_input(), model="qwen")
+        self.assertIs(report.status, ExecutionStatus.FAILED)
+        trusted = report.render_trusted_failure()
+        self.assertIn("llm_error:", trusted)
+        self.assertIn("endpoint:", trusted)
+        self.assertIn("method: POST", trusted)
+        self.assertIn("tls: verify=True", trusted)
+        self.assertIn("timeout_seconds: 30.0", trusted)
+        self.assertNotIn(secret, trusted)
+        self.assertNotIn("Bearer {0}".format(secret), trusted)
+
     def test_llm_error_never_no_findings_and_cause_preserved(self) -> None:
         llm = MockLLMClient(
             error=LLMTimeoutError("timed out", run_id="r", model="qwen")
@@ -270,6 +423,92 @@ class ReviewCliTests(unittest.TestCase):
             diff_file = Path(tmp) / "diff.patch"
             diff_file.write_text(DIFF)
             self.assertEqual(main(self._args(diff_file, "--model", "nope")), 2)
+
+    def test_cli_validation_failure_exposes_rule_diagnostics(self) -> None:
+        import contextlib
+        import io
+
+        with tempfile.TemporaryDirectory() as tmp:
+            diff_file = Path(tmp) / "diff.patch"
+            diff_file.write_text(DIFF)
+            bad = Path(tmp) / "bad.json"
+            bad.write_text('{"version":1,"summary":"s","coverage":"incomplete","findings":[]}')
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = main(
+                    self._args(diff_file, "--mock-response-file", str(bad))
+                )
+            self.assertEqual(code, exit_code_for(ExecutionStatus.INCOMPLETE))
+            text = err.getvalue()
+            self.assertIn("stage=validate", text)
+            self.assertIn("validation_kind=coverage", text)
+            self.assertIn("rule=coverage_complete", text)
+            self.assertIn("field_path=coverage", text)
+            self.assertNotIn('"findings"', text)
+
+    def test_cli_transport_failure_trusted_diagnostic_and_debug(self) -> None:
+        import contextlib
+        import io
+        from types import SimpleNamespace
+
+        secret = "cli-transport-secret-value"
+        err = LLMTimeoutError(
+            "gateway request timed out",
+            run_id="r",
+            model="qwen",
+            timeout_seconds=5.0,
+            elapsed_ms=5001,
+            timeout_kind="read",
+            retries=0,
+        )
+        err.__cause__ = OSError("Authorization: Bearer {0}".format(secret))
+
+        class BoomClient(object):
+            def __init__(self):
+                self._config = SimpleNamespace(
+                    api_key=secret,
+                    endpoint="https://llm.example.invalid/v1/chat",
+                    verify_tls=True,
+                    ca_file="",
+                    tls_security_level=None,
+                    timeout_seconds=5.0,
+                )
+
+            def complete(self, request):
+                raise err
+
+        with tempfile.TemporaryDirectory() as tmp:
+            diff_file = Path(tmp) / "diff.patch"
+            diff_file.write_text(DIFF)
+            # Drive engine path via ReviewEngine directly through a thin
+            # synthetic CLI substitute: exercise emit + trusted failure.
+            from oar.config import load_config, resolve_model
+            from oar.cli import _emit_review_side_channel
+
+            config = load_config(environ={})
+            selected = resolve_model(config, explicit=None)
+            report = ReviewEngine(
+                BoomClient(),
+                known_secrets=(secret,),
+                debug=True,
+            ).run(make_input(), model=selected.alias)
+            out, err_buf = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err_buf):
+                _emit_review_side_channel(
+                    config,
+                    selected,
+                    report,
+                    publish=False,
+                    mode_label="synthetic",
+                    diff_evidence="caller-supplied synthetic CLI evidence",
+                    debug=True,
+                )
+            text = err_buf.getvalue()
+            self.assertIn("timeout_seconds=5.0", text)
+            self.assertIn("llm_error:", text)
+            self.assertIn("endpoint:", text)
+            self.assertIn("tls: verify=True", text)
+            self.assertNotIn(secret, text)
 
 
 class ReviewP1RegressionTests(unittest.TestCase):
@@ -470,9 +709,135 @@ class ReviewP1RegressionTests(unittest.TestCase):
             self.assertIn("caller-supplied synthetic CLI evidence", err.getvalue())
             self.assertIn("INCOMPLETE", out.getvalue())
             self.assertNotIn("caller-supplied", out.getvalue().split("diff_evidence:")[0])
+            self.assertIn("reason=", err.getvalue())
+            self.assertIn("stage=context", err.getvalue())
+            self.assertIn("bound_kind=evidence", err.getvalue())
 
+    def test_incomplete_context_diagnostics_expose_reason_and_budget(self) -> None:
+        class BoomLLM(object):
+            def complete(self, request):
+                raise AssertionError("LLM must not be called")
 
+        engine = ReviewEngine(
+            BoomLLM(),
+            context_limit_tokens=200,
+            max_context_length=200,
+            output_reserve_tokens=50,
+            safety_margin_ratio=0.15,
+        )
+        review = make_input(
+            title="t",
+            description="d" * 5000,
+            diff="x" * 5000,
+            diff_byte_length=5000,
+        )
+        report = engine.run(review, model="qwen")
+        self.assertIs(report.status, ExecutionStatus.INCOMPLETE)
+        text = report.render_diagnostics()
+        self.assertIn("stage=context", text)
+        self.assertIn("bound_kind=adaptive_budget", text)
+        self.assertIn("reason=adaptive_budget:", text)
+        self.assertIn("estimated_input_tokens=", text)
+        self.assertIn("estimated_mandatory_tokens=", text)
+        self.assertIn("context_length=200", text)
+        self.assertIn("effective_context=", text)
+        self.assertIn("max_context_length=200", text)
+        self.assertIn("output_reserve_tokens=50", text)
+        self.assertIn("safety_margin_ratio=0.15", text)
+        self.assertNotIn("<redacted_prompt>", text)
 
+    def test_fixed_diff_bound_distinguished_from_adaptive_budget(self) -> None:
+        from oar.reviewer import MAX_DIFF_BYTES
+
+        class BoomLLM(object):
+            def complete(self, request):
+                raise AssertionError("LLM must not be called")
+
+        huge = "x" * (MAX_DIFF_BYTES + 1)
+        report = ReviewEngine(BoomLLM()).run(
+            make_input(diff=huge, diff_byte_length=len(huge)),
+            model="qwen",
+        )
+        self.assertIs(report.status, ExecutionStatus.INCOMPLETE)
+        text = report.render_diagnostics()
+        self.assertIn("bound_kind=fixed_input", text)
+        self.assertIn("bound_name=diff_bytes", text)
+        self.assertIn("actual_bytes={0}".format(len(huge)), text)
+        self.assertIn("limit_bytes={0}".format(MAX_DIFF_BYTES), text)
+        self.assertIn("reason=fixed_input_bound:", text)
+        self.assertNotIn("bound_kind=adaptive_budget", text)
+        self.assertNotIn("fits=", text)
+        self.assertNotIn("effective_context=", text)
+
+    def test_validate_diagnostics_schema_coverage_finding_evidence(self) -> None:
+        """Jeff: expose rule/kind/path/expected/safe actual on validate."""
+
+        # Coverage incomplete → INCOMPLETE with validation_kind=coverage.
+        report = ReviewEngine(
+            MockLLMClient(
+                content=result_json(coverage="incomplete")
+            )
+        ).run(make_input(), model="qwen")
+        self.assertIs(report.status, ExecutionStatus.INCOMPLETE)
+        text = report.render_diagnostics()
+        self.assertIn("stage=validate", text)
+        self.assertIn("validation_kind=coverage", text)
+        self.assertIn("rule=coverage_complete", text)
+        self.assertIn("field_path=coverage", text)
+        self.assertIn("expected=complete", text)
+        self.assertIn("actual_type=str", text)
+        self.assertNotIn('"coverage"', text)
+        self.assertNotIn(DIFF, text)
+
+        # Schema: unknown root key.
+        with self.assertRaises(Exception) as ctx:
+            BasicStructuralValidator().validate(
+                result_json(extra="nope"), make_input()
+            )
+        err = ctx.exception
+        self.assertEqual(err.stage, "validate")
+        self.assertEqual(err.diag_extra.get("validation_kind"), "schema")
+        self.assertEqual(err.diag_extra.get("rule"), "root_object_keys")
+        self.assertEqual(err.diag_extra.get("extra_key_count"), 1)
+        self.assertNotIn("nope", json.dumps(err.diag_extra))
+
+        # Finding evidence: path outside changed_paths.
+        with self.assertRaises(Exception) as ctx2:
+            BasicStructuralValidator().validate(
+                result_json(
+                    [
+                        dict(
+                            FINDING,
+                            path="other.py",
+                            message="Synthetic defect.",
+                            evidence="Synthetic evidence text.",
+                        )
+                    ]
+                ),
+                make_input(),
+            )
+        err2 = ctx2.exception
+        self.assertEqual(
+            err2.diag_extra.get("validation_kind"), "finding_evidence"
+        )
+        self.assertEqual(
+            err2.diag_extra.get("rule"), "finding_path_in_changed_paths"
+        )
+        self.assertEqual(err2.diag_extra.get("field_path"), "findings[0].path")
+        self.assertIn("changed_path_count=", err2.diag_extra.get("actual_shape", ""))
+        self.assertNotIn("other.py", json.dumps(err2.diag_extra))
+
+        # Engine path: schema failure surfaces on stderr diagnostics.
+        report2 = ReviewEngine(
+            MockLLMClient(content="{not-json")
+        ).run(make_input(), model="qwen")
+        self.assertIs(report2.status, ExecutionStatus.FAILED)
+        text2 = report2.render_diagnostics()
+        self.assertIn("stage=validate", text2)
+        self.assertIn("validation_kind=schema", text2)
+        self.assertIn("rule=json_parse", text2)
+        self.assertIn("expected=json_object", text2)
+        self.assertNotIn("{not-json", text2)
 
 class ReviewP25RegressionTests(unittest.TestCase):
     """PR #25 review 6395564000: response contract, redaction, P2s."""

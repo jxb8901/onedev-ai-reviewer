@@ -147,3 +147,6 @@ selection source; invalid config or selection exits 2. `--llm live`
 still fails closed as unverified: configuring an endpoint does not
 verify the protocol. See [install.md](install.md) and
 [troubleshooting.md](troubleshooting.md).
+
+## Planned review presentation configuration
+#36 (V0.1.0) requires fixed Traditional Chinese + English review output. No language setting or CLI language option is needed or supported; existing configuration stays unchanged. #37 (V0.2.0) plans optional `review.instructions_file` and `publication.template_file` (null defaults), plus project profiles, without introducing language selection. See [review presentation design](review-presentation.md).

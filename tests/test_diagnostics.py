@@ -82,6 +82,35 @@ class RedactionTest(unittest.TestCase):
         out = redact_secrets(text, [])
         self.assertNotIn("abcdefghijklmnop", out)
 
+    def test_redact_authorization_basic_full_value(self) -> None:
+        import base64
+
+        from oar.diagnostics import expand_credential_secrets
+
+        user = "synth-user"
+        token = "synth-token-not-real-basic"
+        encoded = base64.b64encode(
+            "{0}:{1}".format(user, token).encode("utf-8")
+        ).decode("ascii")
+        # Heuristic alone must redact scheme+credential, not leave b64.
+        heuristic = redact_secrets(
+            "Authorization: Basic {0} nested".format(encoded), []
+        )
+        self.assertNotIn(encoded, heuristic)
+        self.assertIn("Basic ***", heuristic)
+        # Known-secret expansion covers raw + encoded forms.
+        secrets = expand_credential_secrets(username=user, token=token)
+        self.assertIn(encoded, secrets)
+        reflected = (
+            "cause Authorization: Basic {0} user={1} token={2}".format(
+                encoded, user, token
+            )
+        )
+        out = redact_secrets(reflected, secrets)
+        self.assertNotIn(encoded, out)
+        self.assertNotIn(token, out)
+        self.assertNotIn(user, out)
+
     def test_redact_prompt_content(self) -> None:
         text = f"model said: {PROMPT}"
         out = redact_prompt_content(text, [PROMPT])

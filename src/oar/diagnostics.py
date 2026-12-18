@@ -110,6 +110,45 @@ EXTRA_PUBLIC_KEYS = frozenset(
         "stderr_bytes",
         "finish_reason",
         "truncated",
+        # Adaptive / context budget plan (numeric; no prompt bodies).
+        "estimated_input_tokens",
+        "estimated_mandatory_tokens",
+        "context_length",
+        "max_context_length",
+        "server_context_limit",
+        "effective_context",
+        "output_reserve_tokens",
+        "safety_margin_ratio",
+        "margin_tokens",
+        "fits",
+        "pruned_optional",
+        "mandatory_overflow",
+        "expanded",
+        # Fixed vs adaptive incomplete classification (numeric + labels).
+        "bound_kind",
+        "bound_name",
+        "actual_bytes",
+        "limit_bytes",
+        "actual_count",
+        "limit_count",
+        "actual_chars",
+        "limit_chars",
+        # LLM/HTTP timeout diagnostics (no bodies; retries documents
+        # fail-closed single-attempt policy).
+        "timeout_seconds",
+        "elapsed_ms",
+        "timeout_kind",
+        "retries",
+        # Validate-stage diagnostics (no raw model bodies / diffs).
+        "validation_kind",
+        "rule",
+        "field_path",
+        "expected",
+        "actual_type",
+        "actual_count",
+        "actual_shape",
+        "extra_key_count",
+        "missing_key_count",
     }
 )
 EXTRA_TRUSTED_KEYS = EXTRA_PUBLIC_KEYS | frozenset(
@@ -133,15 +172,63 @@ _PROMPT_PLACEHOLDER = "<redacted_prompt>"
 _MAX_PUBLIC_MESSAGE = 240
 _MAX_TRUSTED_MESSAGE = 4000
 _MAX_TRUSTED_CAUSE = 12_000
+# Short PR titles / fragments must not be registered as prompt redaction
+# bodies: a 1-char title would otherwise destroy every diagnostic line.
+_MIN_PROMPT_REDACT_CHARS = 8
 _IDENTIFIER_UNSAFE = re.compile(r"[^A-Za-z0-9._:/-]")
 _KEY_SAFE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 _SECRET_PATTERNS = (
+    # Scheme-aware: redact the credential after Bearer/Basic, not only the
+    # scheme word. Avoid a generic "Authorization: \S+" pattern — it would
+    # re-match "Basic" after the Basic rule and leave the encoded value.
     re.compile(r"(?i)(authorization\s*:\s*bearer\s+)\S+"),
-    re.compile(r"(?i)(authorization\s*:\s*)\S+"),
+    re.compile(r"(?i)(authorization\s*:\s*basic\s+)\S+"),
+    re.compile(r"(?i)(authorization\s*:\s*)(?!(?:bearer|basic)\b)\S+"),
     re.compile(r"(?i)((?:api[_-]?key|token|password|secret|passwd)\s*[=:]\s*)\S+"),
     re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._\-+/=]{8,}"),
+    re.compile(r"(?i)(basic\s+)[A-Za-z0-9+/]+=*"),
 )
+
+
+def expand_credential_secrets(
+    secrets_list=None,  # type: Optional[Sequence[str]]
+    *,
+    username="",  # type: str
+    token="",  # type: str
+    api_key="",  # type: str
+):
+    # type: (...) -> Tuple[str, ...]
+    """Deduplicate known secrets and add HTTP Basic encodings.
+
+    OneDev uses ``Authorization: Basic base64(username:token)``. Callers
+    that only register the raw username/token must also register the
+    encoded forms so cause/traceback text cannot leak them.
+    """
+    import base64
+
+    out = []  # type: List[str]
+    seen = set()  # type: set
+
+    def add(value):
+        # type: (object) -> None
+        if isinstance(value, str) and value and value not in seen:
+            seen.add(value)
+            out.append(value)
+
+    for item in secrets_list or ():
+        add(item)
+    add(username)
+    add(token)
+    add(api_key)
+    user = username if isinstance(username, str) else ""
+    tok = token if isinstance(token, str) else ""
+    if user and tok:
+        pair = "{0}:{1}".format(user, tok)
+        add(pair)
+        encoded = base64.b64encode(pair.encode("utf-8")).decode("ascii")
+        add(encoded)
+    return tuple(out)
 
 
 def new_run_id() -> str:
@@ -351,8 +438,55 @@ def filter_extra(
     return out
 
 
-def format_cause_chain(exc: Optional[BaseException]) -> str:
-    """Full exception chain with traceback; cycle-safe."""
+def _iter_cause_chain(exc: Optional[BaseException]) -> List[BaseException]:
+    """Walk ``__cause__`` then ``__context__``; cycle-safe, depth-bounded."""
+    out: List[BaseException] = []
+    seen: Set[int] = set()
+    current: Optional[BaseException] = exc
+    depth = 0
+    while current is not None and depth < 32:
+        if id(current) in seen:
+            break
+        seen.add(id(current))
+        out.append(current)
+        nxt = current.__cause__
+        if nxt is None and not getattr(current, "__suppress_context__", False):
+            nxt = current.__context__
+        current = nxt
+        depth += 1
+    return out
+
+
+def format_cause_summary(
+    exc: Optional[BaseException],
+    *,
+    secrets_list: Optional[Sequence[str]] = None,
+    prompts: Optional[Sequence[str]] = None,
+    limit: int = _MAX_TRUSTED_MESSAGE,
+) -> str:
+    """Concise ``Type: message`` chain without traceback (trusted local)."""
+    if exc is None:
+        return ""
+    parts: List[str] = []
+    for current in _iter_cause_chain(exc):
+        parts.append(
+            trusted_text(
+                "{0}: {1}".format(type(current).__name__, current),
+                secrets_list=secrets_list,
+                prompts=prompts,
+                limit=limit,
+            )
+        )
+    return " | ".join(parts)
+
+
+def format_cause_chain(
+    exc: Optional[BaseException],
+    *,
+    secrets_list: Optional[Sequence[str]] = None,
+    prompts: Optional[Sequence[str]] = None,
+) -> str:
+    """Full exception chain with traceback; cycle-safe; secrets redacted."""
     if exc is None:
         return ""
     parts: List[str] = []
@@ -364,14 +498,25 @@ def format_cause_chain(exc: Optional[BaseException]) -> str:
             parts.append("<cause cycle detected>")
             break
         seen.add(id(current))
-        parts.append(f"{type(current).__name__}: {current}")
+        parts.append(
+            trusted_text(
+                "{0}: {1}".format(type(current).__name__, current),
+                secrets_list=secrets_list,
+                prompts=prompts,
+            )
+        )
         if current.__traceback__ is not None:
+            raw_tb = "".join(
+                traceback.format_exception(
+                    type(current), current, current.__traceback__
+                )
+            ).rstrip()
             parts.append(
-                "".join(
-                    traceback.format_exception(
-                        type(current), current, current.__traceback__
-                    )
-                ).rstrip()
+                trusted_text(
+                    raw_tb,
+                    secrets_list=secrets_list,
+                    prompts=prompts,
+                )
             )
         nxt = current.__cause__
         if nxt is None and not getattr(current, "__suppress_context__", False):
@@ -702,16 +847,82 @@ class DiagnosticReport:
             f"truncated={cov['truncated']},"
             f"omitted={len(cov['omitted'])}"
         )
-        failed = [
-            s for s in d["stages"] if s["status"] != ExecutionStatus.COMPLETED.value
+        failed_recs = [
+            s for s in self.stages if s.status is not ExecutionStatus.COMPLETED
         ]
-        if failed:
-            last = failed[-1]
-            parts.append(f"stage={last['stage']}")
-            if last.get("http_status") is not None:
-                parts.append(f"http_status={last['http_status']}")
-            if last.get("cause_type"):
-                parts.append(f"cause_type={last['cause_type']}")
+        if failed_recs:
+            last_rec = failed_recs[-1]
+            # Stage names are fixed allowlisted tokens; secret-redact only so
+            # short PR titles registered as prompt bodies cannot destroy them.
+            stage_name = display_identifier(
+                redact_secrets(last_rec.stage, secrets_list=self._secrets)
+            )
+            parts.append("stage={0}".format(stage_name or last_rec.stage))
+            if last_rec.http_status is not None:
+                parts.append("http_status={0}".format(last_rec.http_status))
+            if last_rec.cause_type:
+                cause = display_identifier(
+                    redact_secrets(
+                        last_rec.cause_type, secrets_list=self._secrets
+                    )
+                )
+                if cause:
+                    parts.append("cause_type={0}".format(cause))
+            # Operator-facing failure reason: secret-redact + bound. Fixed
+            # ReviewError/KnowledgeError text has no prompt bodies; avoid
+            # prompt-substring redaction that mangles diagnostics.
+            if last_rec.message:
+                reason = safe_message(
+                    last_rec.message,
+                    secrets_list=self._secrets,
+                    prompts=None,
+                    limit=_MAX_PUBLIC_MESSAGE,
+                )
+                if reason:
+                    parts.append("reason={0}".format(reason))
+            extra = filter_extra(
+                last_rec.extra,
+                secrets_list=self._secrets,
+                prompts=self._prompts,
+                trusted=False,
+            )
+            for key in (
+                "bound_kind",
+                "bound_name",
+                "actual_bytes",
+                "limit_bytes",
+                "actual_chars",
+                "limit_chars",
+                "actual_count",
+                "limit_count",
+                "estimated_input_tokens",
+                "estimated_mandatory_tokens",
+                "context_length",
+                "effective_context",
+                "max_context_length",
+                "server_context_limit",
+                "output_reserve_tokens",
+                "safety_margin_ratio",
+                "margin_tokens",
+                "fits",
+                "pruned_optional",
+                "mandatory_overflow",
+                "expanded",
+                "timeout_seconds",
+                "elapsed_ms",
+                "timeout_kind",
+                "retries",
+                "validation_kind",
+                "rule",
+                "field_path",
+                "expected",
+                "actual_type",
+                "actual_shape",
+                "extra_key_count",
+                "missing_key_count",
+            ):
+                if key in extra and extra[key] is not None:
+                    parts.append("{0}={1}".format(key, extra[key]))
         return " ".join(parts)
 
     def to_json(self, *, trusted: bool = False, indent: Optional[int] = 2) -> str:
@@ -763,7 +974,11 @@ class DiagnosticSession:
         self.stages: List[StageRecord] = []
         self.notes: List[str] = []
         self._secrets = tuple(s for s in (secrets_list or ()) if s)
-        self._prompts = tuple(p for p in (prompts or ()) if p)
+        self._prompts = tuple(
+            p
+            for p in (prompts or ())
+            if isinstance(p, str) and len(p) >= _MIN_PROMPT_REDACT_CHARS
+        )
         self._started_mono = time.monotonic()
 
     def set_identity(self, identity: CommitIdentity) -> None:
@@ -808,7 +1023,11 @@ class DiagnosticSession:
             if isinstance(secret, str) and secret and secret not in self._secrets:
                 self._secrets = (*self._secrets, secret)
         for prompt in prompts or ():
-            if isinstance(prompt, str) and prompt and prompt not in self._prompts:
+            if (
+                isinstance(prompt, str)
+                and len(prompt) >= _MIN_PROMPT_REDACT_CHARS
+                and prompt not in self._prompts
+            ):
                 self._prompts = (*self._prompts, prompt)
 
     def mark_stale(self, message: str = "source or target SHA moved") -> StageRecord:
@@ -842,7 +1061,11 @@ class DiagnosticSession:
         cause_text = ""
         if cause is not None:
             cause_type = type(cause).__name__
-            cause_text = format_cause_chain(cause)
+            cause_text = format_cause_chain(
+                cause,
+                secrets_list=self._secrets,
+                prompts=self._prompts,
+            )
         record = StageRecord(
             stage=stage.strip(),
             status=status,

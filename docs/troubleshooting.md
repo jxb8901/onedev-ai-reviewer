@@ -12,16 +12,21 @@ prompt bodies into public issues.
 | `check config: fail` | Invalid JSON, empty `OAR_CONFIG`/`OAR_MODEL`, unknown alias | Fix trusted config; no silent fallback |
 | `check llm: fail` with `mode=unverified` | `--llm live` | Expected; use mock until gateway verified |
 | `check onedev: skip` | Credentials unset or no `--connect` | Set `OAR_ONEDEV_URL`/`USER`/`TOKEN` and pass `--connect`, or run `oar onedev-probe` |
-| `check onedev: fail` | Auth/TLS/network/API | Inspect stage/http_status only; full probe via `onedev-probe`; gaps → #3 |
+| `check onedev: fail` with version parse | Bare/HTML/empty version body | Doctor shows path/status/content-type/TLS/cause; `#32` accepts bare `16.5.8` / JSON string only |
+| `check onedev: fail` TLS | Certificate/CA/verify | Cause chain names SSL errors; `--debug` for traceback; never paste tokens |
+| `check llm: fail` `finish_reason=length` | Doctor probe budget too small for reasoning models | Doctor uses `min(2048, max_output_tokens)`; length still fails closed (no retry) |
+| `check onedev: fail` | Auth/TLS/network/API | Inspect stage/http_status/path/content-type/TLS; full probe via `onedev-probe` |
 
 Exit codes: `0` all non-skipped checks ok; `1` failed check; `2` config
-error or live-LLM unverified.
+error or live-LLM unverified. Live probe success ≠ contract acceptance.
 
 ## Review engine
 
 | Observation | Likely cause | What to do |
 |---|---|---|
-| `INCOMPLETE` before LLM | Truncated/empty/unlabelled diff, oversized input, knowledge budget | Supply complete evidence; reduce knowledge; see [review-engine.md](review-engine.md) |
+| `INCOMPLETE` before LLM | Truncated/empty/unlabelled diff, oversized input, knowledge budget | Read stderr `bound_kind=` (`fixed_input` vs `adaptive_budget` vs `evidence`) and `reason=`. Fixed input bounds report `actual_bytes`/`limit_bytes` (engine caps such as diff 256KiB are independent of Git’s larger fetch budget). Adaptive overflow reports estimated prompt/mandatory tokens plus `context_length` / `effective_context` / `max_context_length` / `server_context_limit`, reserves, and `fits`. Do not assume adaptive overflow from a large PR alone. See [review-engine.md](review-engine.md) |
+| `FAILED` `LLMTimeoutError` / `llm.transport` | Model HTTP request hit configured timeout (default 60s) | Stderr shows `timeout_seconds=` (effective), `elapsed_ms=`, and `timeout_kind=` (`connect` / `read` / `unknown`; urllib often cannot distinguish). `retries=0` — no automatic retry. Raise per-model `timeout_seconds` in trusted config (≤600) and retest; not evidence of a gateway contract defect by itself |
+| `INCOMPLETE`/`FAILED` at `stage=validate` | Model JSON failed schema, coverage, or finding-evidence checks | Stderr shows `validation_kind=` (`schema` / `coverage` / `finding_evidence`), `rule=` (error code), `field_path=`, `expected=`, and safe `actual_type` / `actual_count` / `actual_shape` (plus key counts when relevant). Cause chain is redacted; raw model response and diffs are never dumped. Fail-closed — no automatic repair/retry. Compare another model on the same PR if needed |
 | `FAILED` + `UNDETERMINED` | Invalid model JSON, timeout, publisher error | Do not treat as no findings; check diagnostics |
 | `STALE` on publish | Source/target SHA moved | Re-run against current SHAs |
 | Synthetic `--publish` refused | Mock path must not write to OneDev (#33) | Use `--mode live` with `review --repo … --publish` |
@@ -36,6 +41,8 @@ error or live-LLM unverified.
 | Publish fails resolving `/users/me` | Token lacks identity or endpoint unavailable | Fix OneDev credentials/permissions; dry-run does not call `/users/me` |
 | Comment create HTTP 500 without `userId` | 16.5.8 requires authenticated `userId` | Use a build that resolves `/users/me` on `--publish` only |
 | Secret appears in logs | Bug | Stop; file issue; never commit the log |
+| Need endpoint/TLS/cause on real review failure | Public stderr is `console_summary` only | Pass `review --debug` for redacted traceback chains; trusted failure lines (endpoint/method/TLS/cause) emit on engine failures without dumping prompts/responses. Doctor uses `--debug` the same way |
+| `Authorization: Basic …` in cause text | Encoded credential must be redacted | Known secrets include `base64(user:token)`; heuristics redact full Basic/Bearer values |
 
 ## Installation
 

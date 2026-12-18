@@ -51,11 +51,11 @@ Since OneDev 7.8.0 the REST prefix is `/~api` (not `/api`).
 
 | Concern | Method | Path (under `/~api`) | Notes |
 |---|---|---|---|
-| Server version (16.5.8) | GET | `/version/server` | `VersionResource` in 16.5.8 |
+| Server version (16.5.8) | GET | `/version/server` | May return bare text `16.5.8` or a JSON string; other APIs stay strict JSON |
 | Server version (17.x help) | GET | `/server/version` | Probe also tries this; do not assume equivalence |
 | Project id by path | GET | `/projects/ids/{path}` | Path may contain `/` |
 | Project | GET | `/projects/{projectId}` | |
-| Query PRs | GET | `/pulls?query=&offset=&count=` | Number query resolves UI number → id |
+| Query PRs | GET | `/pulls?query=&offset=&count=` | Direct PR reference `group/project#N` resolves UI number → internal id |
 | PR | GET | `/pulls/{requestId}` | Internal id ≠ UI number |
 | PR updates (SHAs) | GET | `/pulls/{requestId}/updates` | `headCommitHash`, `targetHeadCommitHash` |
 | Merge preview | GET | `/pulls/{requestId}/merge-preview` | May be null |
@@ -71,13 +71,22 @@ Since OneDev 7.8.0 the REST prefix is `/~api` (not `/api`).
 
 ### Resolving project / PR numbers
 
-Pull request **id** differs from pull request **number**. 16.5.8 help:
+Pull request **id** differs from pull request **number**. CLI input remains
+the UI number; `/pulls/{id}` paths must use the resolved internal id.
+
+On OneDev 16.5.8 Community, the working query grammar for resolve is the
+direct PR reference (operator-verified):
 
 ```text
-"Number" is "path/to/project#100"
+path/to/project#100
 ```
 
-or project-key form `"Number" is "PROJECTKEY-100"`.
+The older help form `"Number" is "path/to/project#100"` returned HTTP 406
+(and later 503) in enterprise acceptance and is **not** used. OAR encodes
+the direct reference once, requires a unique match, validates returned
+`number` / optional `targetProjectId`, and does not fall back or retry.
+Trusted local diagnostics may include the redacted query string and HTTP
+status; a lone 503 does not prove grammar failure.
 
 ### Commit identity mapping (provisional historical candidates)
 
@@ -161,3 +170,6 @@ Until this succeeds on the internal 16.5.8 host, AGENTS.md still applies:
 | Mock HTTP success / 401 / 403 / 404 / timeout unit tests | Required; run in CI |
 | Internal 16.5.8 live probe | Not run in public CI; operator runs `onedev-probe` |
 | Verified production contract | Blocked on successful internal probe + human review |
+
+## Planned inline comment API feasibility (#43)
+Upstream [OD-3147](https://code.onedev.io/onedev/server/~issues/3147) is a lead that Code Comment CRUD endpoints were added in 16.8.0. Do not assume they exist in the internal 16.5.8 deployment. Inspect exact tagged source and verify supported endpoints, permissions, payload, commit/path/line-side anchors and receipts with a human-approved test PR before implementing native writes. #42 separately verifies supported navigation URLs. Unsupported native publication is BLOCKED; retain summary navigation and seek maintainer decision. Never use undocumented UI automation, database writes or automatic server upgrade.

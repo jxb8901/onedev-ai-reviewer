@@ -72,17 +72,41 @@ class KnowledgeError(ValueError):
         incomplete: bool = False,
         path: str = "",
         root: str = "",
+        estimated_input_tokens=None,  # type: Optional[int]
+        estimated_mandatory_tokens=None,  # type: Optional[int]
     ) -> None:
         super().__init__(message)
         self.stage = stage
         self.incomplete = incomplete
         self.path = path if isinstance(path, str) else ""
         self.root = root if isinstance(root, str) else ""
+        self.estimated_input_tokens = (
+            estimated_input_tokens
+            if (
+                not isinstance(estimated_input_tokens, bool)
+                and isinstance(estimated_input_tokens, int)
+                and estimated_input_tokens >= 0
+            )
+            else None
+        )
+        self.estimated_mandatory_tokens = (
+            estimated_mandatory_tokens
+            if (
+                not isinstance(estimated_mandatory_tokens, bool)
+                and isinstance(estimated_mandatory_tokens, int)
+                and estimated_mandatory_tokens >= 0
+            )
+            else None
+        )
 
     def public_dict(self) -> Dict[str, object]:
         out: Dict[str, object] = {}
         if self.path:
             out["path"] = self.path
+        if self.estimated_input_tokens is not None:
+            out["estimated_input_tokens"] = self.estimated_input_tokens
+        if self.estimated_mandatory_tokens is not None:
+            out["estimated_mandatory_tokens"] = self.estimated_mandatory_tokens
         return out
 
     def trusted_dict(self) -> Dict[str, object]:
@@ -755,6 +779,23 @@ class FileKnowledgeProvider:
             item = KnowledgeItem(name=rel, content=content, mandatory=mandatory)
             if not would_fit(item, nbytes):
                 if mandatory:
+                    estimated_input = None  # type: Optional[int]
+                    estimated_mandatory = None  # type: Optional[int]
+                    if review is not None:
+                        try:
+                            candidate = tuple(selected_items) + (item,)
+                            estimated_input = measure_prompt_bytes(
+                                review, candidate
+                            )
+                            estimated_mandatory = measure_prompt_bytes(
+                                review,
+                                tuple(
+                                    k for k in candidate if k.mandatory
+                                ),
+                            )
+                        except ValueError:
+                            estimated_input = None
+                            estimated_mandatory = None
                     raise KnowledgeError(
                         "mandatory knowledge exceeds remaining context "
                         "budget; not truncated",
@@ -762,6 +803,8 @@ class FileKnowledgeProvider:
                         incomplete=True,
                         path=rel,
                         root=root_display,
+                        estimated_input_tokens=estimated_input,
+                        estimated_mandatory_tokens=estimated_mandatory,
                     )
                 skipped.append(
                     KnowledgeSkip(
@@ -807,12 +850,22 @@ class FileKnowledgeProvider:
                 **self.budget.fit_kwargs()
             ):
                 # Should not happen after would_fit; fail closed.
+                mandatory_bytes = None  # type: Optional[int]
+                try:
+                    mandatory_bytes = measure_prompt_bytes(
+                        review,
+                        tuple(k for k in items if k.mandatory),
+                    )
+                except ValueError:
+                    mandatory_bytes = None
                 raise KnowledgeError(
                     "mandatory knowledge exceeds remaining context "
                     "budget; not truncated",
                     stage="budget",
                     incomplete=True,
                     root=root_display,
+                    estimated_input_tokens=prompt_bytes,
+                    estimated_mandatory_tokens=mandatory_bytes,
                 )
 
         available_reported = available if review is None else None
