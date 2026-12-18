@@ -127,3 +127,6 @@ classification by HTTP status / timeout type.
 
 ## Planned localization and custom templates
 #36 uses one fixed Traditional Chinese + English Markdown format, paired per finding without duplicating findings or locations. No language selection or other languages. #37 adds trusted external Markdown templates using finite placeholders. Canonical results, mandatory attribution, marker, escaping, bounds and publication guards remain unchanged. See [review presentation design](review-presentation.md). These options are planned, not implemented by this documentation change.
+
+## Planned V0.2.0 inline comments (#42/#43)
+Phase A adds verified code navigation while preserving one summary POST. Phase B adds native inline writes only after the target API is verified, with explicit opt-in, bounded plan, per-write freshness and receipt tracking, stop-on-failure/stale/ambiguity, and manual reconciliation. The existing summary remains authoritative and retains unanchorable findings. No automatic resolve/reopen or blind retries. See [inline review design](inline-review.md). This is planned, not current implementation.
