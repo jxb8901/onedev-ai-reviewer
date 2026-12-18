@@ -7,7 +7,7 @@ prompt bodies into public issues.
 
 | Observation | Likely cause | What to do |
 |---|---|---|
-| `check prereq: fail` Python version | Host &lt; 3.10 | Install/use Python 3.10+ |
+| `check prereq: fail` Python version | Host &lt; 3.6.8 | Install/use Python 3.6.8+ (approved baseline) |
 | `check prereq: fail` git not found | Git missing or wrong `--git` | Install Git or pass `--git /path/to/git` |
 | `check config: fail` | Invalid JSON, empty `OAR_CONFIG`/`OAR_MODEL`, unknown alias | Fix trusted config; no silent fallback |
 | `check llm: fail` with `mode=unverified` | `--llm live` | Expected; use mock until gateway verified |

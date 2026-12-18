@@ -5,7 +5,8 @@ issue #12. They are explicitly mock evidence — not real OneDev/gateway
 acceptance (#13).
 """
 
-from __future__ import annotations
+
+from typing import List, Tuple
 
 import io
 import json
@@ -71,7 +72,7 @@ def _input(**overrides) -> ReviewInput:
 
 class RecordingPublisher:
     def __init__(self) -> None:
-        self.calls: list[object] = []
+        self.calls: List[object]= []
 
     def publish(self, report: object) -> PublishReceipt:
         self.calls.append(report)
@@ -82,7 +83,7 @@ class StaticShas:
     def __init__(self, source: str = SRC, target: str = TGT) -> None:
         self.source, self.target = source, target
 
-    def current_shas(self, review: ReviewInput) -> tuple[str, str]:
+    def current_shas(self, review: ReviewInput) -> Tuple[str, str]:
         return self.source, self.target
 
 
@@ -297,8 +298,7 @@ print(f"receipt={report2.publish_receipt_id}")
                 ],
                 cwd=str(REPO_ROOT),
                 env=env,
-                capture_output=True,
-                text=True,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True,
                 timeout=60,
                 check=False,
             )
@@ -326,8 +326,7 @@ print(f"receipt={report2.publish_receipt_id}")
                     "--bin-dir",
                     str(root / "bin"),
                 ],
-                capture_output=True,
-                text=True,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True,
                 timeout=60,
                 check=False,
             )
@@ -344,8 +343,7 @@ print(f"receipt={report2.publish_receipt_id}")
             completed = subprocess.run(
                 [sys.executable, "-c", self._SCRIPT, str(fixture)],
                 env=run_env,
-                capture_output=True,
-                text=True,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True,
                 timeout=60,
                 check=False,
                 cwd=str(prefix),

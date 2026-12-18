@@ -40,12 +40,12 @@ Safety contract:
   that marker before any manual re-publish and avoid duplicates.
 """
 
-from __future__ import annotations
 
 import hashlib
 import re
-from dataclasses import dataclass, field
-from typing import Any, Callable, Protocol, Sequence
+from oar.compat import dataclass, field
+from oar.compat import Protocol
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 from oar.diagnostics import ExecutionStatus, redact_secrets
 from oar.llm import RESPONSE_MODES, SUCCESS_FINISH_REASONS
@@ -103,7 +103,7 @@ _LEGACY_SEVERITY = {
 _SEVERITIES = tuple(sev.value for sev in Severity)
 
 
-def _canonical_severity(value: object) -> Severity | None:
+def _canonical_severity(value: object) -> Optional[Severity]:
     if isinstance(value, Severity):
         return value
     if isinstance(value, str) and value in _LEGACY_SEVERITY:
@@ -148,7 +148,7 @@ class TransportError(Exception):
         message: str,
         *,
         ambiguous: bool = True,
-        http_status: int | None = None,
+        http_status: Optional[int] = None,
     ) -> None:
         super().__init__(message)
         self.ambiguous = ambiguous
@@ -167,7 +167,7 @@ class CommentTransport(Protocol):
 
     def post_comment(
         self, *, project: str, pr_number: int, body: str
-    ) -> str | int:
+    ) -> Union[str, int]:
         ...
 
 
@@ -175,9 +175,9 @@ class CommentTransport(Protocol):
 class MockTransport:
     """Offline transport for tests/dry runs; records every call."""
 
-    error: Exception | None = None
+    error: Optional[Exception] = None
     receipt_id: object = None
-    calls: list[dict[str, Any]] = field(default_factory=list)
+    calls: List[Dict[str, Any]] = field(default_factory=list)
 
     def post_comment(
         self, *, project: str, pr_number: int, body: str
@@ -294,7 +294,7 @@ def idempotency_marker(report: ReviewReport) -> str:
     )
 
 
-def _status_of(report: ReviewReport) -> ExecutionStatus | None:
+def _status_of(report: ReviewReport) -> Optional[ExecutionStatus]:
     status = getattr(report, "status", None)
     if isinstance(status, ExecutionStatus):
         return status
@@ -341,7 +341,7 @@ def _check_publishable(report: ReviewReport) -> None:
             marker=idempotency_marker(report),
         )
     # Attribution consistent with OAR-07: requested alias, actual
-    # model, request ID, mock/simulated mode, successful finish.
+    # model, request ID, mock/simulated/live mode, successful finish.
     for name in ("run_id", "requested_model", "actual_model", "request_id"):
         value = getattr(report, name, "")
         if not isinstance(value, str) or not value.strip():
@@ -352,7 +352,7 @@ def _check_publishable(report: ReviewReport) -> None:
             )
     if getattr(report, "mode", "") not in RESPONSE_MODES:
         raise PublishRefusedError(
-            "refusing to publish: mode attribution is not mock/simulated",
+            "refusing to publish: mode attribution is not mock/simulated/live",
             marker=idempotency_marker(report),
         )
     if getattr(report, "finish_reason", "") not in SUCCESS_FINISH_REASONS:
@@ -448,7 +448,7 @@ def render_markdown(
         f"{sev}={counts[sev]}" for sev in _SEVERITIES if counts[sev]
     ) or "none"
 
-    lines: list[str] = []
+    lines: List[str] = []
     if current:
         lines.append("## Advisory AI review")
     else:
@@ -503,7 +503,7 @@ def render_markdown(
         ("Diff evidence", esc(report.diff_evidence_source) or "not recorded"),
         ("Findings", f"{len(findings)} ({counts_text})"),
     ]
-    optional_rows: list[tuple[str, str]] = []
+    optional_rows: List[Tuple[str, str]] = []
     usage_text = _usage_text(report)
     if usage_text:
         optional_rows.append(("Usage", esc(usage_text)))
@@ -533,7 +533,7 @@ def render_markdown(
     # Each finding is one whole block (never split, evidence never
     # orphaned). Canonical OAR-08 field names (summary/start_line)
     # and legacy OAR-07 names (message/line) both render.
-    blocks: list[list[str]] = []
+    blocks: List[List[str]] = []
     for index, finding in enumerate(findings[:max_findings], start=1):
         sev = _canonical_severity(getattr(finding, "severity", None))
         severity = sev.value if sev is not None else "unknown"
@@ -571,8 +571,8 @@ def render_markdown(
     ]
 
     def omitted_names(
-        optional: list[tuple[str, str]], *, has_summary: bool
-    ) -> list[str]:
+        optional: List[Tuple[str, str]], *, has_summary: bool
+    ) -> List[str]:
         """Optional attribution rows and Summary dropped to fit."""
         chosen = {name for name, _ in optional}
         names = [name for name, _ in optional_rows if name not in chosen]
@@ -580,11 +580,11 @@ def render_markdown(
             names.append("Summary")
         return names
 
-    def truncation_lines(shown: int, omitted: list[str]) -> list[str]:
+    def truncation_lines(shown: int, omitted: List[str]) -> List[str]:
         findings_cut = shown < len(findings)
         if not omitted and not findings_cut:
             return []
-        bits: list[str] = []
+        bits: List[str] = []
         if findings_cut:
             bits.append(f"showing {shown} of {len(findings)} findings")
         if omitted:
@@ -597,10 +597,10 @@ def render_markdown(
         ]
 
     def assemble(
-        optional: list[tuple[str, str]],
-        sections: list[list[str]],
+        optional: List[Tuple[str, str]],
+        sections: List[List[str]],
         shown: int,
-        omitted: list[str],
+        omitted: List[str],
         *,
         reserve_note: bool = False,
     ) -> str:
@@ -636,7 +636,7 @@ def render_markdown(
             f"do not fit in {max_chars} chars",
             marker=marker,
         )
-    chosen_optional: list[tuple[str, str]] = []
+    chosen_optional: List[Tuple[str, str]] = []
     for row in optional_rows:
         trial_optional = chosen_optional + [row]
         trial = assemble(
@@ -648,7 +648,7 @@ def render_markdown(
         )
         if len(trial) <= max_chars:
             chosen_optional.append(row)
-    sections: list[list[str]] = []
+    sections: List[List[str]] = []
     has_summary = False
     trial = assemble(
         chosen_optional,
@@ -727,7 +727,7 @@ class CommentPublisher:
 
     def __init__(
         self,
-        transport: CommentTransport | None = None,
+        transport: Optional[CommentTransport] = None,
         *,
         dry_run: bool = True,
         known_secrets: Sequence[str] = (),

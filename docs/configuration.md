@@ -32,15 +32,50 @@ non-empty `models` object. Each model entry may set:
   whitespace/control characters, no userinfo — even empty — and no
   query or fragment, including bare `?`/`#` delimiters)
 - `api_key_env` (environment variable **name** or `null`)
-- `context_limit_tokens` (positive integer or `null`)
+- `context_length` / `context_limit_tokens` (synonyms; positive integer or
+  `null`; default `131072`, unverified base context)
+- `max_context_length` (positive integer or `null`; defaults to
+  `context_length` — expansion disabled until raised by the operator)
+- `server_context_limit` (positive integer or `null`; reported ceiling only,
+  never treated as verified usable capacity)
+- `max_output_tokens` (positive integer or `null`; default `16000`,
+  unverified; also the request `max_tokens` cap and part of the unified
+  output+reasoning reserve with `knowledge.reasoning_reserve_tokens`)
+- `safety_margin_ratio` (finite number in `[0, 1)`, default `0.15`; used by
+  the adaptive per-request budget)
 - `timeout_seconds` (finite, in `(0, 600]`, default 60)
+
+Adaptive budgeting (ADR-012 / OAR-29): before each planned LLM call the
+engine chooses the smallest integer context `C >= context_length` such that
+`P + O + ceil(C*r) <= C`, bounded by `max_context_length`. Ceiling and
+margin use Decimal-derived integer arithmetic. `O` is the unified
+`max_output_tokens + knowledge.reasoning_reserve_tokens` reserve (null
+`max_output_tokens` uses the default 16000 for that check). Optional
+content may be pruned; mandatory overflow is INCOMPLETE and no oversized
+request is sent. Local context limits are never forwarded to the gateway.
+Standalone knowledge selection sizes against the operator **cap** capacity;
+effective `C` is computed after selection.
+
+Optional top-level `tls` object with independent `onedev` / `llm`
+objects (OAR-29):
+
+- `verify` (boolean, default `true`)
+- `ca_file` (path string or `null`; rejected when combined with
+  `verify=false`)
+- `security_level` (integer `0..5` or `null`; per-context OpenSSL cipher
+  `@SECLEVEL` only — never a global policy change)
+
+Doctor warns when verification is disabled or a security level is set.
 
 Optional `knowledge` object (when present):
 
 - `root` (path string or `null`; required when path lists are non-empty)
 - `mandatory` / `optional` (arrays of root-relative `.md` paths, ≤64)
 - `max_file_bytes` / `max_total_bytes` (positive ints; file ≤ total ≤ 128 KiB)
-- `output_reserve_tokens` / `safety_margin_tokens` (non-negative ints)
+- `output_reserve_tokens` / `safety_margin_tokens` (non-negative ints;
+  when a model `max_output_tokens` is set, CLI/engine use the unified
+  reserve `max_output_tokens + reasoning_reserve_tokens` instead)
+- `reasoning_reserve_tokens` (non-negative int; default `2048`)
 
 Unknown keys at any level are rejected, as are duplicate JSON keys and
 nonstandard JSON constants (`NaN`, `Infinity`). `version` must be the

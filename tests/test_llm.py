@@ -129,11 +129,13 @@ class ParseResponseTest(unittest.TestCase):
         self.assertEqual(response.usage.total_tokens, 4)
         self.assertEqual(response.mode, "simulated")
 
-    def test_live_mode_cannot_be_claimed(self):
-        with self.assertRaises(ValueError):
-            parse_chat_response(payload(), requested_model="qwen", mode="live")
-        with self.assertRaises(ValueError):
-            ChatResponse(content="ok", mode="live")
+    def test_live_mode_labels_transport_path(self):
+        response = parse_chat_response(
+            payload(), requested_model="qwen", mode="live"
+        )
+        self.assertEqual(response.mode, "live")
+        live = ChatResponse(content="ok", mode="live", actual_model="x", request_id="r")
+        self.assertEqual(live.mode, "live")
 
     def test_malformed_json_does_not_echo_payload(self):
         with self.assertRaises(MalformedResponseError) as ctx:
@@ -172,11 +174,27 @@ class ParseResponseTest(unittest.TestCase):
                 with self.assertRaises(MalformedResponseError):
                     parse_chat_response(payload(**overrides), requested_model="qwen")
 
-    def test_missing_or_invalid_usage_rejected(self):
+    def test_missing_usage_allowed_invalid_usage_rejected(self):
+        # OAR-29: usage is optional; missing/empty is success with empty Usage.
+        for usage in (None, {}):
+            with self.subTest(usage=usage):
+                response = parse_chat_response(
+                    payload(usage=usage), requested_model="qwen"
+                )
+                self.assertIsNone(response.usage.total_tokens)
+        without = payload()
+        del without["usage"]
+        response = parse_chat_response(without, requested_model="qwen")
+        self.assertIsNone(response.usage.prompt_tokens)
+        # Partial usage (some fields present) is allowed; present fields
+        # must be valid non-negative ints.
+        partial = parse_chat_response(
+            payload(usage={"prompt_tokens": 3, "completion_tokens": 1}),
+            requested_model="qwen",
+        )
+        self.assertEqual(partial.usage.prompt_tokens, 3)
+        self.assertIsNone(partial.usage.total_tokens)
         bad_usages = [
-            None,
-            {},
-            {"prompt_tokens": 3, "completion_tokens": 1},  # no total
             {"prompt_tokens": -1, "completion_tokens": 1, "total_tokens": 0},
             {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": -4},
             {"prompt_tokens": 3.0, "completion_tokens": 1, "total_tokens": 4},

@@ -1,6 +1,7 @@
 """OAR-07 review engine tests. Synthetic data only, mock LLM."""
 
-from __future__ import annotations
+
+from typing import Dict, List, Optional, Tuple
 
 import json
 import tempfile
@@ -30,7 +31,7 @@ DIFF = "diff --git a/app.py b/app.py\n+print('synthetic')\n"
 
 
 def make_input(**overrides: object) -> ReviewInput:
-    values: dict[str, object] = dict(
+    values: Dict[str, object]= dict(
         project="group/name",
         pr_number=7,
         title="Synthetic change",
@@ -49,8 +50,8 @@ def make_input(**overrides: object) -> ReviewInput:
     return ReviewInput(**values)  # type: ignore[arg-type]
 
 
-def result_json(findings: list[object] | None = None, **overrides: object) -> str:
-    payload: dict[str, object] = {
+def result_json(findings: Optional[List[object]]= None, **overrides: object) -> str:
+    payload: Dict[str, object]= {
         "version": 1,
         "summary": "Synthetic summary.",
         "coverage": "complete",
@@ -70,8 +71,8 @@ FINDING = {
 
 
 class RecordingPublisher:
-    def __init__(self, error: Exception | None = None) -> None:
-        self.calls: list[object] = []
+    def __init__(self, error: Optional[Exception]= None) -> None:
+        self.calls: List[object]= []
         self.error = error
 
     def publish(self, report: object) -> PublishReceipt:
@@ -85,7 +86,7 @@ class StaticShas:
     def __init__(self, source: str = SRC, target: str = TGT) -> None:
         self.source, self.target = source, target
 
-    def current_shas(self, review: ReviewInput) -> tuple[str, str]:
+    def current_shas(self, review: ReviewInput) -> Tuple[str, str]:
         return self.source, self.target
 
 
@@ -208,7 +209,7 @@ class ReviewEngineTests(unittest.TestCase):
 
     def test_knowledge_seam_and_bound(self) -> None:
         class Provider:
-            def load(self, review: ReviewInput) -> tuple[KnowledgeItem, ...]:
+            def load(self, review: ReviewInput) -> Tuple[KnowledgeItem, ...]:
                 return (KnowledgeItem("rules.md", "Synthetic rule.", mandatory=True),)
 
         llm = MockLLMClient(content=result_json())
@@ -221,7 +222,7 @@ class ReviewEngineTests(unittest.TestCase):
         self.assertEqual(payload["knowledge"][0]["name"], "rules.md")
 
         class Oversized:
-            def load(self, review: ReviewInput) -> tuple[KnowledgeItem, ...]:
+            def load(self, review: ReviewInput) -> Tuple[KnowledgeItem, ...]:
                 return (KnowledgeItem("big.md", "x" * (128 * 1024 + 1)),)
 
         report = ReviewEngine(
@@ -241,7 +242,7 @@ class ReviewEngineTests(unittest.TestCase):
 
 
 class ReviewCliTests(unittest.TestCase):
-    def _args(self, diff_file: Path, *extra: str) -> list[str]:
+    def _args(self, diff_file: Path, *extra: str) -> List[str]:
         return [
             "review",
             "--project", "group/name",
@@ -478,7 +479,7 @@ class ReviewP25RegressionTests(unittest.TestCase):
     def _response(self, **overrides: object):
         from oar.llm import ChatResponse, Usage
 
-        values: dict[str, object] = dict(
+        values: Dict[str, object]= dict(
             content=result_json(),
             requested_model="qwen",
             actual_model="mock:qwen",
@@ -544,15 +545,33 @@ class ReviewP25RegressionTests(unittest.TestCase):
         self.assertIs(report.status, ExecutionStatus.FAILED)
         self.assertEqual(report.finish_reason, "content_filter")
 
-    def test_invalid_or_incomplete_usage_rejected_by_engine(self) -> None:
+    def test_optional_usage_accepted_invalid_usage_rejected(self) -> None:
         from types import SimpleNamespace
 
         from oar.llm import Usage
 
-        bad_usages: list[object] = [
-            Usage(None, 5, 15),
-            Usage(10, None, 15),
+        # OAR-29: usage is optional; absent or partial None fields are OK.
+        for usage in (
+            Usage(),
+            Usage(None, None, None),
+            Usage(10, None, None),
+            Usage(None, 5, None),
             Usage(10, 5, None),
+        ):
+            report = self._engine_returning(
+                self._response(usage=usage)
+            ).run(make_input(), model="qwen")
+            self.assertIs(
+                report.status, ExecutionStatus.COMPLETED, repr(usage)
+            )
+        # Live mode is a valid transport label (not verified gateway).
+        live = self._engine_returning(
+            self._response(mode="live", usage=Usage())
+        ).run(make_input(), model="qwen")
+        self.assertIs(live.status, ExecutionStatus.COMPLETED)
+        self.assertEqual(live.mode, "live")
+
+        bad_usages: List[object] = [
             Usage(-1, 5, 4),
             Usage(10, True, 11),
             Usage(10.5, 5, 15),  # type: ignore[arg-type]

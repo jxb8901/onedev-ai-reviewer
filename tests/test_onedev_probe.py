@@ -1,6 +1,7 @@
 """Mock tests for the OneDev probe runner and CLI wiring (OAR-02)."""
 
-from __future__ import annotations
+
+from typing import Optional
 
 import io
 import json
@@ -109,7 +110,7 @@ def _install_success_routes(router: Router) -> None:
 
     comment_state = {"content": "OAR probe (synthetic)"}
 
-    def _comment_get(request: object, timeout: float | None = None) -> FakeResponse:
+    def _comment_get(request: object, timeout: Optional[float]= None) -> FakeResponse:
         body = json.dumps(
             {
                 "id": 55,
@@ -120,7 +121,7 @@ def _install_success_routes(router: Router) -> None:
         ).encode("utf-8")
         return FakeResponse(body, status=200)
 
-    def _comment_update(request: object, timeout: float | None = None) -> FakeResponse:
+    def _comment_update(request: object, timeout: Optional[float]= None) -> FakeResponse:
         # Mirror client: POST body is a JSON string of the new content.
         raw = getattr(request, "data", None) or b""
         comment_state["content"] = json.loads(raw.decode("utf-8"))

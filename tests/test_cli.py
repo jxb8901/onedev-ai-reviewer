@@ -73,8 +73,7 @@ class ModuleEntryPointTest(unittest.TestCase):
         env["PYTHONPATH"] = src + os.pathsep + env.get("PYTHONPATH", "")
         return subprocess.run(
             [sys.executable, "-m", "oar", *args],
-            capture_output=True,
-            text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True,
             env=env,
             timeout=30,
         )
@@ -99,7 +98,7 @@ class PackagingTest(unittest.TestCase):
         with open(REPO_ROOT / "pyproject.toml", "rb") as fh:
             project = tomllib.load(fh)["project"]
         self.assertEqual(project["dependencies"], [])
-        self.assertEqual(project["requires-python"], ">=3.10")
+        self.assertEqual(project["requires-python"], ">=3.6.8")
         self.assertEqual(project["scripts"]["oar"], "oar.cli:main")
 
 

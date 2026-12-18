@@ -14,14 +14,12 @@ OneDev calls here. This module owns the canonical result schema; temporary
 validators in the review engine (OAR-07) are replaced at integration.
 """
 
-from __future__ import annotations
 
 import json
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from oar.compat import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Any
+from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 from oar.diagnostics import (
     ExecutionStatus,
@@ -137,8 +135,8 @@ class ValidationError(ValueError):
     def trusted_message(
         self,
         *,
-        secrets_list: Sequence[str] | None = None,
-        prompts: Sequence[str] | None = None,
+        secrets_list: Optional[Sequence[str]] = None,
+        prompts: Optional[Sequence[str]] = None,
     ) -> str:
         """Public message plus redacted trusted detail for local diagnostics."""
         base = self.public_message()
@@ -164,7 +162,7 @@ class Coverage:
 
     mandatory_complete: bool = False
     truncated: bool = False
-    omitted: tuple[str, ...] = ()
+    omitted: Tuple[str, ...] = ()
     detail: str = ""
 
     def implies_incomplete(self) -> bool:
@@ -174,7 +172,7 @@ class Coverage:
             or bool(self.omitted)
         )
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> Dict[str, Any]:
         return {
             "mandatory_complete": self.mandatory_complete,
             "truncated": self.truncated,
@@ -192,11 +190,11 @@ class Finding:
     evidence: str
     path: str
     id: str = ""
-    start_line: int | None = None
-    end_line: int | None = None
+    start_line: Optional[int] = None
+    end_line: Optional[int] = None
 
-    def to_dict(self) -> dict[str, Any]:
-        out: dict[str, Any] = {
+    def to_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {
             "severity": self.severity.value,
             "summary": self.summary,
             "evidence": self.evidence,
@@ -221,8 +219,8 @@ class KnowledgeSuggestion:
     rationale: str = ""
     related_finding: str = ""
 
-    def to_dict(self) -> dict[str, Any]:
-        out: dict[str, Any] = {
+    def to_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {
             "action": self.action,
             "target": self.target,
         }
@@ -243,12 +241,12 @@ class ReviewResult:
     verdict: Verdict
     summary: str
     coverage: Coverage
-    findings: tuple[Finding, ...] = ()
-    knowledge_suggestions: tuple[KnowledgeSuggestion, ...] = ()
+    findings: Tuple[Finding, ...] = ()
+    knowledge_suggestions: Tuple[KnowledgeSuggestion, ...] = ()
     schema_id: str = SCHEMA_ID
     schema_version: int = SCHEMA_VERSION
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> Dict[str, Any]:
         return {
             "schema_id": self.schema_id,
             "schema_version": self.schema_version,
@@ -262,7 +260,7 @@ class ReviewResult:
             ],
         }
 
-    def to_json(self, *, indent: int | None = 2) -> str:
+    def to_json(self, *, indent: Optional[int] = 2) -> str:
         return json.dumps(self.to_dict(), indent=indent, sort_keys=True) + "\n"
 
     def is_empty_completed(self) -> bool:
@@ -425,7 +423,7 @@ def _parse_line(
 
 
 def _unknown_keys(
-    obj: Mapping[str, Any], allowed: frozenset[str], *, field_path: str
+    obj: Mapping[str, Any], allowed: FrozenSet[str], *, field_path: str
 ) -> None:
     unknown = sorted(set(obj.keys()) - allowed)
     if unknown:
@@ -456,7 +454,7 @@ def _parse_coverage(raw: object) -> Coverage:
     omitted_raw = obj.get("omitted", [])
     if not isinstance(omitted_raw, list):
         raise ValidationError("must be an array", path="coverage.omitted")
-    omitted: list[str] = []
+    omitted: List[str] = []
     for i, item in enumerate(omitted_raw):
         omitted.append(
             _require_str(
@@ -522,8 +520,8 @@ def _parse_finding(raw: object, *, index: int) -> Finding:
                 "id must not contain whitespace", path=f"{path_prefix}.id"
             )
 
-    start_line: int | None = None
-    end_line: int | None = None
+    start_line: Optional[int] = None
+    end_line: Optional[int] = None
     if "start_line" in obj:
         start_line = _parse_line(
             obj["start_line"], field_path=f"{path_prefix}.start_line"
@@ -705,7 +703,7 @@ def parse_review_result(payload: object) -> ReviewResult:
     )
 
     # Duplicate finding ids are rejected so memory can key on them later.
-    seen_ids: set[str] = set()
+    seen_ids: Set[str] = set()
     for i, finding in enumerate(findings):
         if not finding.id:
             continue
@@ -776,9 +774,9 @@ def parse_review_result(payload: object) -> ReviewResult:
     )
 
 
-def _object_no_duplicates(pairs: list[tuple[str, object]]) -> dict[str, object]:
+def _object_no_duplicates(pairs: List[Tuple[str, object]]) -> Dict[str, object]:
     """Reject duplicate object keys at every nesting level (fail closed)."""
-    obj: dict[str, object] = {}
+    obj: Dict[str, object] = {}
     for key, value in pairs:
         if key in obj:
             raise ValidationError(
@@ -799,7 +797,7 @@ def _reject_json_constant(name: str) -> object:
 
 
 def parse_review_result_json(
-    text: str | bytes,
+    text: Union[str, bytes],
     *,
     max_bytes: int = MAX_RESULT_BYTES,
 ) -> ReviewResult:
@@ -843,7 +841,7 @@ def parse_review_result_json(
     return parse_review_result(payload)
 
 
-def loads_review_result(text: str | bytes) -> ReviewResult:
+def loads_review_result(text: Union[str, bytes]) -> ReviewResult:
     """Alias for ``parse_review_result_json``."""
     return parse_review_result_json(text)
 
@@ -865,7 +863,7 @@ FIXTURE_NAMES = (
 )
 
 
-def build_fixture_payload(name: str) -> dict[str, Any] | str:
+def build_fixture_payload(name: str) -> Union[Dict[str, Any], str]:
     """Return a synthetic payload (object or raw truncated JSON string)."""
     if name == "empty-completed":
         return {
@@ -1004,7 +1002,7 @@ def build_fixture_payload(name: str) -> dict[str, Any] | str:
     raise ValueError(f"unknown fixture: {name!r}")
 
 
-def validate_fixture(name: str) -> tuple[bool, str]:
+def validate_fixture(name: str) -> Tuple[bool, str]:
     """Validate a named fixture. Returns (ok, message)."""
     if name not in FIXTURE_NAMES:
         raise ValueError(f"unknown fixture: {name!r}")

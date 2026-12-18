@@ -1,6 +1,7 @@
 """OAR-09 publisher tests. Synthetic data only, mock transport."""
 
-from __future__ import annotations
+
+from typing import Dict, List, Tuple
 
 import unittest
 
@@ -43,7 +44,7 @@ FINDING = Finding(
 
 
 def make_report(**overrides: object) -> ReviewReport:
-    values: dict[str, object] = dict(
+    values: Dict[str, object]= dict(
         run_id="run-1",
         status=ExecutionStatus.COMPLETED,
         verdict=Verdict.CHANGES_REQUIRED,
@@ -292,7 +293,7 @@ class PublishTests(unittest.TestCase):
         )
 
     def test_ambiguous_failures_no_retry(self) -> None:
-        errors: list[Exception] = [
+        errors: List[Exception]= [
             TimeoutError("timed out"),
             TransportError("server error", http_status=503),
             TransportError("gateway timeout", http_status=408),
@@ -340,7 +341,7 @@ class PublishTests(unittest.TestCase):
 
 class OneDevAdapterTests(unittest.TestCase):
     def test_adapter_uses_provisional_client_shape(self) -> None:
-        seen: list[tuple[int, str]] = []
+        seen: List[Tuple[int, str]]= []
 
         class FakeClient:
             def create_pull_request_comment(
@@ -420,7 +421,7 @@ class EngineSeamTests(unittest.TestCase):
         publisher = CommentPublisher(transport, dry_run=False)
 
         class StaticShas:
-            def current_shas(self, review: ReviewInput) -> tuple[str, str]:
+            def current_shas(self, review: ReviewInput) -> Tuple[str, str]:
                 return SRC, TGT
 
         engine = ReviewEngine(
@@ -464,7 +465,7 @@ class ReviewFixTests(unittest.TestCase):
         )
 
         class StaticShas:
-            def current_shas(self, review: ReviewInput) -> tuple[str, str]:
+            def current_shas(self, review: ReviewInput) -> Tuple[str, str]:
                 return SRC, TGT
 
         return ReviewEngine(
@@ -616,7 +617,7 @@ class ReviewFixTests(unittest.TestCase):
             {"requested_model": ""},
             {"request_id": ""},
             {"mode": ""},
-            {"mode": "live"},
+            {"mode": "bogus"},
             {"finish_reason": ""},
             {"finish_reason": "length"},
         ):

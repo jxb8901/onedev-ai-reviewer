@@ -5,7 +5,8 @@ Never executes reviewed code — fixtures are created via trusted ``git``
 argv calls from the test process itself.
 """
 
-from __future__ import annotations
+
+from typing import Union
 
 import io
 import json
@@ -44,7 +45,7 @@ class GitFixtureTestCase(unittest.TestCase):
     def tearDown(self) -> None:
         self._tmpdir.cleanup()
 
-    def git(self, repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+    def git(self, repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess:
         env = {
             "PATH": os.environ.get("PATH", ""),
             "GIT_PAGER": "cat",
@@ -60,8 +61,7 @@ class GitFixtureTestCase(unittest.TestCase):
             ["git", "-c", "core.hooksPath=/dev/null", *args],
             cwd=str(repo),
             env=env,
-            capture_output=True,
-            text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True,
             timeout=30,
             check=False,
         )
@@ -82,7 +82,7 @@ class GitFixtureTestCase(unittest.TestCase):
         self.git(repo, "checkout", "-B", "main")
         return repo
 
-    def write(self, repo: Path, rel: str, content: bytes | str) -> None:
+    def write(self, repo: Path, rel: str, content: Union[bytes, str]) -> None:
         path = repo / rel
         path.parent.mkdir(parents=True, exist_ok=True)
         data = content.encode("utf-8") if isinstance(content, str) else content

@@ -1,6 +1,5 @@
 """OAR-05 config/alias tests: synthetic config, fictional endpoints only."""
 
-from __future__ import annotations
 
 import io
 import json

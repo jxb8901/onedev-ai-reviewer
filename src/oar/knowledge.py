@@ -14,15 +14,14 @@ to close the TOCTOU window between check and open. Stdlib only;
 synthetic fixtures in tests and samples.
 """
 
-from __future__ import annotations
 
 import errno
 import hashlib
 import os
 import stat
-from dataclasses import dataclass, field
+from oar.compat import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
 from oar.reviewer import (
     CONTEXT_OUTPUT_RESERVE_TOKENS,
@@ -80,13 +79,13 @@ class KnowledgeError(ValueError):
         self.path = path if isinstance(path, str) else ""
         self.root = root if isinstance(root, str) else ""
 
-    def public_dict(self) -> dict[str, object]:
-        out: dict[str, object] = {}
+    def public_dict(self) -> Dict[str, object]:
+        out: Dict[str, object] = {}
         if self.path:
             out["path"] = self.path
         return out
 
-    def trusted_dict(self) -> dict[str, object]:
+    def trusted_dict(self) -> Dict[str, object]:
         out = dict(self.public_dict())
         if self.root:
             # Allowlisted trusted key (also used for git repo paths).
@@ -101,8 +100,8 @@ class KnowledgeSpec:
     """Trusted selection of Markdown files under a knowledge root."""
 
     root: Path
-    mandatory: tuple[str, ...] = ()
-    optional: tuple[str, ...] = ()
+    mandatory: Tuple[str, ...] = ()
+    optional: Tuple[str, ...] = ()
     max_file_bytes: int = DEFAULT_MAX_FILE_BYTES
     max_total_bytes: int = MAX_KNOWLEDGE_BYTES
 
@@ -139,7 +138,7 @@ class KnowledgeSpec:
                 isinstance(p, str) for p in paths
             ):
                 raise KnowledgeError(f"{name} paths must be a tuple of strings")
-        seen: set[str] = set()
+        seen: Set[str] = set()
         for path in self.mandatory + self.optional:
             validate_knowledge_relative_path(path)
             if path in seen:
@@ -163,12 +162,16 @@ class ContextBudget:
     When a ``ReviewInput`` is supplied to the loader, selection uses the
     same serialized prompt measurement and reserves as the review engine.
     ``already_used_bytes`` applies only to standalone loads (no review).
+    Adaptive fields (ratio / max / server) mirror ADR-012 when set.
     """
 
-    context_limit_tokens: int | None = None
+    context_limit_tokens: Optional[int] = None
     output_reserve_tokens: int = CONTEXT_OUTPUT_RESERVE_TOKENS
     safety_margin_tokens: int = DEFAULT_SAFETY_MARGIN_TOKENS
     already_used_bytes: int = 0
+    max_context_length: Optional[int] = None
+    server_context_limit: Optional[int] = None
+    safety_margin_ratio: Optional[float] = None
 
     def __post_init__(self) -> None:
         if self.context_limit_tokens is not None and (
@@ -190,12 +193,53 @@ class ContextBudget:
                 or not isinstance(value, int)
                 or value < 0
             ):
-                raise KnowledgeError(f"{name} must be a non-negative integer")
+                raise KnowledgeError(
+                    "{0} must be a non-negative integer".format(name)
+                )
+        if self.safety_margin_ratio is not None:
+            if (
+                isinstance(self.safety_margin_ratio, bool)
+                or not isinstance(self.safety_margin_ratio, (int, float))
+                or not 0 <= float(self.safety_margin_ratio) < 1
+            ):
+                raise KnowledgeError(
+                    "safety_margin_ratio must be a finite number in [0, 1)"
+                )
 
-    def available_bytes(self) -> int | None:
-        """Bytes remaining for knowledge when no review framing is used."""
+    def fit_kwargs(self):
+        # type: () -> dict
+        return {
+            "output_reserve_tokens": self.output_reserve_tokens,
+            "safety_margin_tokens": self.safety_margin_tokens,
+            "safety_margin_ratio": self.safety_margin_ratio,
+            "max_context_length": self.max_context_length,
+            "server_context_limit": self.server_context_limit,
+        }
+
+    def available_bytes(self) -> Optional[int]:
+        """Bytes remaining for knowledge when no review framing is used.
+
+        With an adaptive ratio, room is computed at the operator
+        ``max_context_length`` cap so standalone selection is not
+        prematurely limited to the floor base. Effective context is
+        chosen after selection by the shared adaptive planner.
+        """
         if self.context_limit_tokens is None:
             return None
+        if self.safety_margin_ratio is not None:
+            from oar.budget import BudgetConfigError, capacity_at_cap
+
+            try:
+                return capacity_at_cap(
+                    self.context_limit_tokens,
+                    max_context_length=self.max_context_length,
+                    server_context_limit=self.server_context_limit,
+                    safety_margin_ratio=self.safety_margin_ratio,
+                    output_reserve_tokens=max(1, self.output_reserve_tokens),
+                    already_used=self.already_used_bytes,
+                )
+            except BudgetConfigError:
+                return 0
         remaining = (
             self.context_limit_tokens
             - self.output_reserve_tokens
@@ -217,7 +261,7 @@ class KnowledgeSelection:
 class KnowledgeSkip:
     path: str
     reason: str
-    estimated_bytes: int | None = None
+    estimated_bytes: Optional[int] = None
     mandatory: bool = False
 
 
@@ -226,19 +270,19 @@ class KnowledgeManifest:
     """Digest manifest of selected/skipped knowledge for one load."""
 
     root: str
-    selected: tuple[KnowledgeSelection, ...]
-    skipped: tuple[KnowledgeSkip, ...]
+    selected: Tuple[KnowledgeSelection, ...]
+    skipped: Tuple[KnowledgeSkip, ...]
     content_digest: str
     estimated_tokens: int
-    available_bytes: int | None
+    available_bytes: Optional[int]
     output_reserve_tokens: int
     safety_margin_tokens: int
     already_used_bytes: int
     max_file_bytes: int
     max_total_bytes: int
-    prompt_bytes: int | None = None
+    prompt_bytes: Optional[int] = None
 
-    def to_public_dict(self) -> dict[str, Any]:
+    def to_public_dict(self) -> Dict[str, Any]:
         return {
             "root": self.root,
             "selected": [
@@ -272,7 +316,7 @@ class KnowledgeManifest:
             "skipped_count": len(self.skipped),
         }
 
-    def skip_summaries(self) -> tuple[str, ...]:
+    def skip_summaries(self) -> Tuple[str, ...]:
         """Compact ``path:reason`` entries for diagnostics (no bodies)."""
         return tuple(f"{s.path}:{s.reason}" for s in self.skipped)
 
@@ -290,7 +334,7 @@ def estimate_bytes(text: str) -> int:
 def estimate_review_overhead_bytes(
     review: ReviewInput,
     *,
-    framing_pad_bytes: int | None = None,
+    framing_pad_bytes: Optional[int] = None,
 ) -> int:
     """Non-knowledge prompt size via the same serializer as the engine.
 
@@ -375,7 +419,7 @@ def validate_knowledge_relative_path(path: str) -> str:
     return path
 
 
-def _open_knowledge_root(root: Path) -> tuple[Path, int]:
+def _open_knowledge_root(root: Path) -> Tuple[Path, int]:
     """Return (resolved root path, directory fd). Caller must close fd."""
     if os.path.lexists(root) and os.path.islink(root):
         raise KnowledgeError(
@@ -412,7 +456,7 @@ def _read_via_openat(
     max_file_bytes: int,
     mandatory: bool,
     root_display: str,
-) -> tuple[str, int, str]:
+) -> Tuple[str, int, str]:
     """Read ``rel`` under ``root_fd`` without following symlinks.
 
     Uses ``openat`` + ``O_NOFOLLOW`` + ``O_NONBLOCK`` and ``fstat`` so a
@@ -425,7 +469,7 @@ def _read_via_openat(
     file_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 
     dir_fd = root_fd
-    opened_dirs: list[int] = []
+    opened_dirs: List[int] = []
     file_fd = -1
     try:
         for part in parts[:-1]:
@@ -507,7 +551,7 @@ def _read_via_openat(
                 root=root_display,
             )
 
-        chunks: list[bytes] = []
+        chunks: List[bytes] = []
         total = 0
         limit = max_file_bytes + 1
         while total < limit:
@@ -602,21 +646,21 @@ class FileKnowledgeProvider:
 
     spec: KnowledgeSpec
     budget: ContextBudget = field(default_factory=ContextBudget)
-    _last_manifest: KnowledgeManifest | None = field(
+    _last_manifest: Optional[KnowledgeManifest] = field(
         default=None, init=False, repr=False
     )
 
     @property
-    def last_manifest(self) -> KnowledgeManifest | None:
+    def last_manifest(self) -> Optional[KnowledgeManifest]:
         return self._last_manifest
 
-    def load(self, review: ReviewInput) -> tuple[KnowledgeItem, ...]:
+    def load(self, review: ReviewInput) -> Tuple[KnowledgeItem, ...]:
         result = self.load_with_manifest(review)
         return result[0]
 
     def load_with_manifest(
-        self, review: ReviewInput | None = None
-    ) -> tuple[tuple[KnowledgeItem, ...], KnowledgeManifest]:
+        self, review: Optional[ReviewInput] = None
+    ) -> Tuple[Tuple[KnowledgeItem, ...], KnowledgeManifest]:
         """Load selection applying the aligned context budget.
 
         When ``review`` is provided, selection uses ``measure_prompt_bytes``
@@ -644,12 +688,11 @@ class FileKnowledgeProvider:
         *,
         root_fd: int,
         root_display: str,
-        review: ReviewInput | None,
-    ) -> tuple[tuple[KnowledgeItem, ...], KnowledgeManifest]:
+        review: Union[ReviewInput, None,]) -> Tuple[Tuple[KnowledgeItem, ...], KnowledgeManifest]:
         available = self.budget.available_bytes()
-        selected_items: list[KnowledgeItem] = []
-        selections: list[KnowledgeSelection] = []
-        skipped: list[KnowledgeSkip] = []
+        selected_items: List[KnowledgeItem] = []
+        selections: List[KnowledgeSelection] = []
+        skipped: List[KnowledgeSkip] = []
         used = 0
 
         def raw_room() -> int:
@@ -667,8 +710,7 @@ class FileKnowledgeProvider:
                 return prompt_fits_context(
                     prompt_bytes,
                     self.budget.context_limit_tokens,
-                    output_reserve_tokens=self.budget.output_reserve_tokens,
-                    safety_margin_tokens=self.budget.safety_margin_tokens,
+                    **self.budget.fit_kwargs()
                 )
             # Standalone: raw content vs already_used budget.
             if available is None:
@@ -748,7 +790,7 @@ class FileKnowledgeProvider:
             try_select(rel, mandatory=False)
 
         items = tuple(selected_items)
-        prompt_bytes: int | None = None
+        prompt_bytes: Optional[int] = None
         if review is not None:
             try:
                 prompt_bytes = measure_prompt_bytes(review, items)
@@ -762,8 +804,7 @@ class FileKnowledgeProvider:
             if not prompt_fits_context(
                 prompt_bytes,
                 self.budget.context_limit_tokens,
-                output_reserve_tokens=self.budget.output_reserve_tokens,
-                safety_margin_tokens=self.budget.safety_margin_tokens,
+                **self.budget.fit_kwargs()
             ):
                 # Should not happen after would_fit; fail closed.
                 raise KnowledgeError(

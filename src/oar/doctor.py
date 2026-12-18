@@ -11,15 +11,14 @@ Selecting the ``llm`` check always resolves trusted config / model alias
 so disabled or unknown aliases cannot be bypassed.
 """
 
-from __future__ import annotations
 
 import os
 import shutil
 import subprocess
 import sys
-from dataclasses import dataclass, field
+from oar.compat import dataclass, field
 from pathlib import Path
-from typing import Mapping, Sequence
+from typing import Any, List, Mapping, Optional, Sequence, Tuple
 
 from oar import __version__
 from oar.clients.onedev import (
@@ -32,7 +31,9 @@ from oar.clients.onedev_probe import ENV_BASE_URL, ENV_TOKEN, ENV_USER
 from oar.config import Config, ConfigError, load_config, resolve_model
 from oar.llm import MockLLMClient, doctor_probe
 
-MIN_PYTHON = (3, 10)
+# Approved baseline: RHEL 8.10 / CPython 3.6.8 (OAR-29 / ADR-018).
+MIN_PYTHON = (3, 6)
+MIN_PYTHON_MICRO = 8  # 3.6.8 floor when major.minor == 3.6
 CHECK_NAMES = ("prereq", "config", "llm", "onedev")
 
 
@@ -55,7 +56,7 @@ class CheckResult:
 class DoctorSuiteReport:
     version: str
     package_version: str = ""
-    checks: list[CheckResult] = field(default_factory=list)
+    checks: List[CheckResult] = field(default_factory=list)
 
     @property
     def ok(self) -> bool:
@@ -98,12 +99,20 @@ def _package_version_nearby() -> str:
 
 def check_prerequisites(*, git_executable: str = "git") -> CheckResult:
     py = sys.version_info
-    if py[:2] < MIN_PYTHON:
+    if py[:2] < MIN_PYTHON or (
+        py[:2] == MIN_PYTHON and py[2] < MIN_PYTHON_MICRO
+    ):
         return CheckResult(
             "prereq",
             False,
-            f"Python {MIN_PYTHON[0]}.{MIN_PYTHON[1]}+ required; "
-            f"running {py.major}.{py.minor}.{py.micro}",
+            "Python {0}.{1}.{2}+ required; running {3}.{4}.{5}".format(
+                MIN_PYTHON[0],
+                MIN_PYTHON[1],
+                MIN_PYTHON_MICRO,
+                py.major,
+                py.minor,
+                py.micro,
+            ),
         )
     git_path = shutil.which(git_executable)
     if git_path is None:
@@ -115,8 +124,7 @@ def check_prerequisites(*, git_executable: str = "git") -> CheckResult:
     try:
         completed = subprocess.run(
             [git_path, "--version"],
-            capture_output=True,
-            text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True,
             timeout=10,
             check=False,
         )
@@ -140,11 +148,11 @@ def check_prerequisites(*, git_executable: str = "git") -> CheckResult:
 
 
 def check_config(
-    config_path: str | None,
+    config_path: Optional[str],
     *,
-    explicit_model: str | None = None,
-    environ: Mapping[str, str] | None = None,
-) -> tuple[CheckResult, Config | None, str]:
+    explicit_model: Optional[str] = None,
+    environ: Optional[Mapping[str, str]] = None,
+) -> Tuple[CheckResult, Optional[Config], str]:
     """Validate trusted config and resolve the selected model alias."""
     try:
         _ = environ  # reserved; CLI patches os.environ for tests
@@ -157,9 +165,33 @@ def check_config(
             "",
         )
     detail = (
-        f"source={config.source} alias={selected.alias} "
-        f"selection={selected.source}"
+        "source={0} alias={1} selection={2}".format(
+            config.source, selected.alias, selected.source
+        )
     )
+    # Construct both per-service SSL contexts so misconfiguration fails here.
+    try:
+        from oar.http import build_ssl_context
+
+        build_ssl_context(config.tls.onedev_settings())
+        build_ssl_context(config.tls.llm_settings())
+    except Exception as exc:
+        return (
+            CheckResult(
+                "config",
+                False,
+                "TLS context construction failed: {0}".format(
+                    type(exc).__name__
+                ),
+            ),
+            None,
+            "",
+        )
+    warnings = config.tls.warning_messages()
+    if warnings:
+        detail = detail + " tls_warnings={0}".format(len(warnings))
+        for message in warnings:
+            detail = detail + " | WARN {0}".format(message)
     return CheckResult("config", True, detail), config, selected.alias
 
 
@@ -184,20 +216,26 @@ def check_llm(
 
 
 def check_onedev(
-    *,
-    connect: bool,
-    environ: Mapping[str, str] | None = None,
-    timeout_s: float = 15.0,
-) -> CheckResult:
+    connect,  # type: bool
+    environ=None,  # type: Optional[Mapping[str, str]]
+    timeout_s=15.0,  # type: float
+    tls=None,  # type: Optional[Any]
+):
+    # type: (...) -> CheckResult
     """OneDev connectivity using provisional OAR-02 surfaces.
 
     Without ``connect``, missing credentials skip; with ``connect``,
     missing credentials fail closed (exit path must not look successful).
+    TLS comes from trusted config (independent of LLM); defaults verify=true.
     """
+    from oar.config import ServiceTlsConfig
+    from oar.http import TlsConfigError, build_ssl_context
+
     env = environ if environ is not None else os.environ
     url = (env.get(ENV_BASE_URL) or "").strip()
     user = (env.get(ENV_USER) or "").strip()
     token = (env.get(ENV_TOKEN) or "").strip()
+    service_tls = tls if tls is not None else ServiceTlsConfig()
     missing = [
         name
         for name, value in (
@@ -213,20 +251,36 @@ def check_onedev(
             return CheckResult(
                 "onedev",
                 False,
-                f"connect requested but {detail}",
+                "connect requested but {0}".format(detail),
             )
         return CheckResult(
             "onedev",
             True,
-            f"skipped ({detail})",
+            "skipped ({0})".format(detail),
             skipped=True,
         )
+    # Validate SSL context construction even when not connecting.
+    try:
+        onedev_settings = service_tls.onedev_settings()
+        build_ssl_context(onedev_settings)
+    except (TlsConfigError, OSError, ValueError) as exc:
+        return CheckResult(
+            "onedev",
+            False,
+            "onedev TLS context invalid: {0}".format(type(exc).__name__),
+        )
+    warn_bits = list(onedev_settings.warning_messages("onedev"))
     if not connect:
+        detail = (
+            "credentials present; pass --connect to attempt a live "
+            "server-version probe (provisional; contracts unverified)"
+        )
+        if warn_bits:
+            detail = detail + " | WARN " + " | WARN ".join(warn_bits)
         return CheckResult(
             "onedev",
             True,
-            "credentials present; pass --connect to attempt a live "
-            "server-version probe (provisional; contracts unverified)",
+            detail,
             skipped=True,
         )
     try:
@@ -235,7 +289,9 @@ def check_onedev(
                 base_url=url,
                 credentials=OneDevCredentials(username=user, token=token),
                 timeout_s=timeout_s,
-                verify_tls=True,
+                verify_tls=onedev_settings.verify,
+                ca_file=onedev_settings.ca_file,
+                tls_security_level=onedev_settings.security_level,
                 allow_http=False,
             )
         )
@@ -246,34 +302,37 @@ def check_onedev(
             "onedev",
             False,
             "connect failed "
-            f"stage={public.get('stage')} "
-            f"http_status={public.get('http_status')} "
-            f"error={public.get('error')}",
+            "stage={0} http_status={1} error={2}".format(
+                public.get("stage"),
+                public.get("http_status"),
+                public.get("error"),
+            ),
         )
     except (OSError, ValueError) as exc:
         return CheckResult(
             "onedev",
             False,
-            f"connect failed: {type(exc).__name__}",
+            "connect failed: {0}".format(type(exc).__name__),
         )
     _ = version_info
-    return CheckResult(
-        "onedev",
-        True,
+    detail = (
         "server-version probe returned; treat as provisional evidence only "
-        "(OneDev contracts remain unverified for production)",
+        "(OneDev contracts remain unverified for production)"
     )
+    if warn_bits:
+        detail = detail + " | WARN " + " | WARN ".join(warn_bits)
+    return CheckResult("onedev", True, detail)
 
 
 def run_doctor_suite(
     *,
     checks: Sequence[str] = CHECK_NAMES,
-    config_path: str | None = None,
-    explicit_model: str | None = None,
+    config_path: Optional[str] = None,
+    explicit_model: Optional[str] = None,
     llm_mode: str = "mock",
     connect_onedev: bool = False,
     git_executable: str = "git",
-    environ: Mapping[str, str] | None = None,
+    environ: Optional[Mapping[str, str]] = None,
 ) -> DoctorSuiteReport:
     wanted = tuple(checks) if checks else CHECK_NAMES
     unknown = [name for name in wanted if name not in CHECK_NAMES]
@@ -285,22 +344,23 @@ def run_doctor_suite(
         package_version=_package_version_nearby(),
     )
     model_alias = "qwen"
+    loaded_config = None  # type: Optional[Config]
 
     if "prereq" in wanted:
         report.checks.append(check_prerequisites(git_executable=git_executable))
 
-    # Config resolution is mandatory whenever config or llm is selected so
-    # --check llm cannot bypass disabled/unknown aliases or defaults.
-    # Config/model resolution is mandatory whenever config or llm is selected
-    # so `--check llm` cannot bypass disabled/unknown aliases or defaults.
-    need_config = "config" in wanted or "llm" in wanted
+    # Config resolution is mandatory whenever config, llm, or onedev is
+    # selected so TLS and aliases cannot be bypassed.
+    need_config = (
+        "config" in wanted or "llm" in wanted or "onedev" in wanted
+    )
     if need_config:
-        cfg_result, _config, model_alias = check_config(
+        cfg_result, loaded_config, model_alias = check_config(
             config_path,
             explicit_model=explicit_model,
             environ=environ,
         )
-        # Always record config when requested, or when resolution failed for llm.
+        # Always record config when requested, or when resolution failed.
         if "config" in wanted or not cfg_result.ok:
             report.checks.append(cfg_result)
         if not cfg_result.ok:
@@ -322,8 +382,11 @@ def run_doctor_suite(
         report.checks.append(check_llm(mode=llm_mode, model_alias=model_alias))
 
     if "onedev" in wanted:
+        tls = loaded_config.tls if loaded_config is not None else None
         report.checks.append(
-            check_onedev(connect=connect_onedev, environ=environ)
+            check_onedev(
+                connect=connect_onedev, environ=environ, tls=tls
+            )
         )
 
     return report

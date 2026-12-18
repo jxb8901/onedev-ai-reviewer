@@ -33,16 +33,15 @@ preserved verbatim for trusted local diagnostics and are not scanned or
 auto-redacted; they must not themselves contain secrets.
 """
 
-from __future__ import annotations
 
 import json
 import math
 import os
 import re
-from dataclasses import dataclass
+from oar.compat import dataclass
 from pathlib import Path
 from types import MappingProxyType
-from typing import Mapping
+from typing import Dict, FrozenSet, List, Mapping, Optional, Set, Tuple, Union
 from urllib.parse import urlsplit
 
 ENV_CONFIG = "OAR_CONFIG"
@@ -71,7 +70,7 @@ _SECRET_KEYS = frozenset(
         "token",
     }
 )
-_TOP_KEYS = frozenset({"version", "default_model", "models", "knowledge"})
+_TOP_KEYS = frozenset({"version", "default_model", "models", "knowledge", "tls"})
 _MODEL_KEYS = frozenset(
     {
         "enabled",
@@ -79,6 +78,11 @@ _MODEL_KEYS = frozenset(
         "endpoint",
         "api_key_env",
         "context_limit_tokens",
+        "context_length",
+        "max_context_length",
+        "server_context_limit",
+        "max_output_tokens",
+        "safety_margin_ratio",
         "timeout_seconds",
     }
 )
@@ -91,13 +95,20 @@ _KNOWLEDGE_KEYS = frozenset(
         "max_total_bytes",
         "output_reserve_tokens",
         "safety_margin_tokens",
+        "reasoning_reserve_tokens",
     }
 )
+_TLS_KEYS = frozenset({"onedev", "llm"})
 # Defaults aligned with oar.knowledge / oar.reviewer bounds.
 _DEFAULT_MAX_FILE_BYTES = 64 * 1024
 _DEFAULT_MAX_TOTAL_BYTES = 128 * 1024
 _DEFAULT_OUTPUT_RESERVE_TOKENS = 4096
 _DEFAULT_SAFETY_MARGIN_TOKENS = 512
+# Initial configurable targets (unverified); see OAR-29 / llm defaults.
+_DEFAULT_CONTEXT_LIMIT_TOKENS = 131072
+_DEFAULT_MAX_OUTPUT_TOKENS = 16000
+_DEFAULT_REASONING_RESERVE_TOKENS = 2048
+_DEFAULT_SAFETY_MARGIN_RATIO = 0.15
 
 
 class ConfigError(ValueError):
@@ -108,13 +119,23 @@ class ConfigError(ValueError):
 class ModelConfig:
     alias: str
     enabled: bool = True
-    model_id: str | None = None
-    endpoint: str | None = None
-    api_key_env: str | None = None
-    context_limit_tokens: int | None = None
+    model_id: Optional[str] = None
+    endpoint: Optional[str] = None
+    api_key_env: Optional[str] = None
+    # context_limit_tokens kept as synonym of context_length (base).
+    context_limit_tokens: Optional[int] = _DEFAULT_CONTEXT_LIMIT_TOKENS
+    max_context_length: Optional[int] = None
+    server_context_limit: Optional[int] = None
+    max_output_tokens: Optional[int] = _DEFAULT_MAX_OUTPUT_TOKENS
+    safety_margin_ratio: float = _DEFAULT_SAFETY_MARGIN_RATIO
     timeout_seconds: float = 60.0
 
-    def secret_from_env(self, environ: Mapping[str, str] | None = None) -> str | None:
+    @property
+    def context_length(self):
+        # type: () -> Optional[int]
+        return self.context_limit_tokens
+
+    def secret_from_env(self, environ: Optional[Mapping[str, str]] = None) -> Optional[str]:
         """Read the credential from the named env var, or None if unnamed.
 
         Raises ConfigError naming the variable (never any value) when the
@@ -126,12 +147,13 @@ class ModelConfig:
         value = env.get(self.api_key_env)
         if value is None or value == "":
             raise ConfigError(
-                f"environment variable {self.api_key_env} for model "
-                f"{self.alias!r} is not set"
+                "environment variable {0} for model {1!r} is not set".format(
+                    self.api_key_env, self.alias
+                )
             )
         return value
 
-    def redacted_summary(self) -> dict[str, object]:
+    def redacted_summary(self) -> Dict[str, object]:
         return {
             "alias": self.alias,
             "enabled": self.enabled,
@@ -140,7 +162,63 @@ class ModelConfig:
             "api_key_env": self.api_key_env,
             "api_key": "<redacted>" if self.api_key_env else None,
             "context_limit_tokens": self.context_limit_tokens,
+            "context_length": self.context_limit_tokens,
+            "max_context_length": self.max_context_length,
+            "server_context_limit": self.server_context_limit,
+            "max_output_tokens": self.max_output_tokens,
+            "safety_margin_ratio": self.safety_margin_ratio,
             "timeout_seconds": self.timeout_seconds,
+        }
+
+
+@dataclass(frozen=True)
+class ServiceTlsConfig:
+    """Independent TLS settings for OneDev and LLM (OAR-29)."""
+
+    onedev_verify: bool = True
+    onedev_ca_file: Optional[str] = None
+    onedev_security_level: Optional[int] = None
+    llm_verify: bool = True
+    llm_ca_file: Optional[str] = None
+    llm_security_level: Optional[int] = None
+
+    def onedev_settings(self):
+        from oar.http import validate_tls_settings
+
+        return validate_tls_settings(
+            verify=self.onedev_verify,
+            ca_file=self.onedev_ca_file,
+            security_level=self.onedev_security_level,
+        )
+
+    def llm_settings(self):
+        from oar.http import validate_tls_settings
+
+        return validate_tls_settings(
+            verify=self.llm_verify,
+            ca_file=self.llm_ca_file,
+            security_level=self.llm_security_level,
+        )
+
+    def warning_messages(self):
+        # type: () -> Tuple[str, ...]
+        messages = []
+        messages.extend(self.onedev_settings().warning_messages("onedev"))
+        messages.extend(self.llm_settings().warning_messages("llm"))
+        return tuple(messages)
+
+    def redacted_summary(self) -> Dict[str, object]:
+        return {
+            "onedev": {
+                "verify": self.onedev_verify,
+                "ca_file": self.onedev_ca_file,
+                "security_level": self.onedev_security_level,
+            },
+            "llm": {
+                "verify": self.llm_verify,
+                "ca_file": self.llm_ca_file,
+                "security_level": self.llm_security_level,
+            },
         }
 
 
@@ -148,15 +226,16 @@ class ModelConfig:
 class KnowledgeConfig:
     """Trusted external knowledge selection (OAR-10). Paths are data only."""
 
-    root: str | None = None
-    mandatory: tuple[str, ...] = ()
-    optional: tuple[str, ...] = ()
+    root: Optional[str] = None
+    mandatory: Tuple[str, ...] = ()
+    optional: Tuple[str, ...] = ()
     max_file_bytes: int = _DEFAULT_MAX_FILE_BYTES
     max_total_bytes: int = _DEFAULT_MAX_TOTAL_BYTES
     output_reserve_tokens: int = _DEFAULT_OUTPUT_RESERVE_TOKENS
     safety_margin_tokens: int = _DEFAULT_SAFETY_MARGIN_TOKENS
+    reasoning_reserve_tokens: int = _DEFAULT_REASONING_RESERVE_TOKENS
 
-    def redacted_summary(self) -> dict[str, object]:
+    def redacted_summary(self) -> Dict[str, object]:
         return {
             "root": self.root,
             "mandatory": list(self.mandatory),
@@ -165,6 +244,7 @@ class KnowledgeConfig:
             "max_total_bytes": self.max_total_bytes,
             "output_reserve_tokens": self.output_reserve_tokens,
             "safety_margin_tokens": self.safety_margin_tokens,
+            "reasoning_reserve_tokens": self.reasoning_reserve_tokens,
         }
 
     @property
@@ -176,18 +256,20 @@ class KnowledgeConfig:
 @dataclass(frozen=True)
 class Config:
     models: Mapping[str, ModelConfig]
-    default_model: str | None = None
+    default_model: Optional[str] = None
     knowledge: KnowledgeConfig = KnowledgeConfig()
+    tls: ServiceTlsConfig = ServiceTlsConfig()
     source: str = "built-in defaults"
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "models", MappingProxyType(dict(self.models)))
 
-    def redacted_summary(self) -> dict[str, object]:
+    def redacted_summary(self) -> Dict[str, object]:
         return {
             "source": self.source,
             "default_model": self.default_model,
             "knowledge": self.knowledge.redacted_summary(),
+            "tls": self.tls.redacted_summary(),
             "models": {
                 alias: model.redacted_summary()
                 for alias, model in sorted(self.models.items())
@@ -204,12 +286,30 @@ class SelectedModel:
 
 def builtin_config() -> Config:
     """Mock-oriented defaults: qwen/deepseek enabled, IDs/endpoints unknown."""
-    return Config(
-        models={
-            "qwen": ModelConfig(alias="qwen"),
-            "deepseek": ModelConfig(alias="deepseek"),
-        }
-    )
+    models = {
+        "qwen": ModelConfig(
+            alias="qwen",
+            max_context_length=_DEFAULT_CONTEXT_LIMIT_TOKENS,
+        ),
+        "deepseek": ModelConfig(
+            alias="deepseek",
+            max_context_length=_DEFAULT_CONTEXT_LIMIT_TOKENS,
+        ),
+    }
+    knowledge = KnowledgeConfig()
+    _cross_validate_unified_budgets(models, knowledge)
+    return Config(models=models, knowledge=knowledge)
+
+
+def unified_reserve_for(model, knowledge):
+    # type: (ModelConfig, KnowledgeConfig) -> int
+    """Single output+reasoning reserve for knowledge and the review engine."""
+    from oar.budget import unified_output_reserve
+
+    max_out = model.max_output_tokens
+    if max_out is None:
+        max_out = _DEFAULT_MAX_OUTPUT_TOKENS
+    return unified_output_reserve(max_out, knowledge.reasoning_reserve_tokens)
 
 
 def _reject_secret_keys(node: object, where: str) -> None:
@@ -259,7 +359,7 @@ def _validate_endpoint(where: str, endpoint: str) -> None:
         raise ConfigError(f"{where}.endpoint: port must be in 1..65535")
 
 
-def _check_unknown(keys: set[str], allowed: frozenset[str], where: str) -> None:
+def _check_unknown(keys: Set[str], allowed: FrozenSet[str], where: str) -> None:
     unknown = sorted(keys - allowed)
     if unknown:
         raise ConfigError(f"{where}: unknown key(s): {', '.join(unknown)}")
@@ -300,14 +400,78 @@ def _parse_model(alias: str, raw: object) -> ModelConfig:
             f"{where}.api_key_env: must be an environment variable name or null"
         )
 
-    context = raw.get("context_limit_tokens")
+    # context_length preferred; context_limit_tokens kept as synonym.
+    if "context_length" in raw and "context_limit_tokens" in raw:
+        if raw.get("context_length") != raw.get("context_limit_tokens"):
+            raise ConfigError(
+                "{0}: context_length and context_limit_tokens conflict".format(
+                    where
+                )
+            )
+    if "context_length" in raw:
+        context = raw.get("context_length")
+    else:
+        context = raw.get("context_limit_tokens", _DEFAULT_CONTEXT_LIMIT_TOKENS)
     if context is not None and (
         isinstance(context, bool)
         or not isinstance(context, int)
-        or not 1 <= context <= 10_000_000
+        or not 1 <= context <= 10000000
     ):
         raise ConfigError(
-            f"{where}.context_limit_tokens: must be a positive integer or null"
+            "{0}.context_length: must be a positive integer or null".format(
+                where
+            )
+        )
+
+    max_context = raw.get("max_context_length")
+    if max_context is None and context is not None:
+        max_context = context
+    if max_context is not None and (
+        isinstance(max_context, bool)
+        or not isinstance(max_context, int)
+        or not 1 <= max_context <= 10000000
+    ):
+        raise ConfigError(
+            "{0}.max_context_length: must be a positive integer or null".format(
+                where
+            )
+        )
+
+    server_limit = raw.get("server_context_limit")
+    if server_limit is not None and (
+        isinstance(server_limit, bool)
+        or not isinstance(server_limit, int)
+        or not 1 <= server_limit <= 10000000
+    ):
+        raise ConfigError(
+            "{0}.server_context_limit: must be a positive integer or null".format(
+                where
+            )
+        )
+
+    max_output = raw.get("max_output_tokens", _DEFAULT_MAX_OUTPUT_TOKENS)
+    if max_output is not None and (
+        isinstance(max_output, bool)
+        or not isinstance(max_output, int)
+        or not 1 <= max_output <= 10000000
+    ):
+        raise ConfigError(
+            "{0}.max_output_tokens: must be a positive integer or null".format(
+                where
+            )
+        )
+
+    ratio = raw.get("safety_margin_ratio", _DEFAULT_SAFETY_MARGIN_RATIO)
+    if (
+        isinstance(ratio, bool)
+        or not isinstance(ratio, (int, float))
+        or (isinstance(ratio, float) and not math.isfinite(ratio))
+        or not 0 <= float(ratio) < 1
+    ):
+        raise ConfigError(
+            "{0}.safety_margin_ratio: must be a finite number in [0, 1)".format(
+                where
+            )
         )
 
     timeout = raw.get("timeout_seconds", 60.0)
@@ -319,9 +483,29 @@ def _parse_model(alias: str, raw: object) -> ModelConfig:
         or not 0 < timeout <= 600
     ):
         raise ConfigError(
-            f"{where}.timeout_seconds: must be a finite number in (0, 600]"
+            "{0}.timeout_seconds: must be a finite number in (0, 600]".format(
+                where
+            )
         )
 
+    if context is not None and max_context is not None and max_context < context:
+        raise ConfigError(
+            "{0}.max_context_length: must be >= context_length".format(where)
+        )
+    if (
+        max_context is not None
+        and server_limit is not None
+        and max_context > server_limit
+    ):
+        raise ConfigError(
+            "{0}.max_context_length: must be <= server_context_limit".format(
+                where
+            )
+        )
+
+    # Structural limit checks only here. Floor budget is cross-validated
+    # in parse_config against the unified output+reasoning reserve once
+    # knowledge is known.
     return ModelConfig(
         alias=alias,
         enabled=enabled,
@@ -329,11 +513,15 @@ def _parse_model(alias: str, raw: object) -> ModelConfig:
         endpoint=endpoint,
         api_key_env=api_key_env,
         context_limit_tokens=context,
+        max_context_length=max_context,
+        server_context_limit=server_limit,
+        max_output_tokens=max_output,
+        safety_margin_ratio=float(ratio),
         timeout_seconds=float(timeout),
     )
 
 
-def _parse_path_list(raw: object, where: str) -> tuple[str, ...]:
+def _parse_path_list(raw: object, where: str) -> Tuple[str, ...]:
     if raw is None:
         return ()
     if not isinstance(raw, list) or not all(isinstance(p, str) for p in raw):
@@ -402,12 +590,20 @@ def _parse_knowledge(raw: object) -> KnowledgeConfig:
         "safety_margin_tokens",
         _DEFAULT_SAFETY_MARGIN_TOKENS,
         lo=0,
-        hi=10_000_000,
+        hi=10000000,
+    )
+    reasoning_reserve = bound_int(
+        "reasoning_reserve_tokens",
+        _DEFAULT_REASONING_RESERVE_TOKENS,
+        lo=0,
+        hi=10000000,
     )
 
     if root is None and (mandatory or optional):
         raise ConfigError(
-            f"{where}.root: required when mandatory or optional paths are set"
+            "{0}.root: required when mandatory or optional paths are set".format(
+                where
+            )
         )
 
     return KnowledgeConfig(
@@ -418,6 +614,34 @@ def _parse_knowledge(raw: object) -> KnowledgeConfig:
         max_total_bytes=max_total,
         output_reserve_tokens=output_reserve,
         safety_margin_tokens=safety,
+        reasoning_reserve_tokens=reasoning_reserve,
+    )
+
+
+def _parse_tls(raw: object) -> ServiceTlsConfig:
+    where = "tls"
+    if raw is None:
+        return ServiceTlsConfig()
+    if not isinstance(raw, dict):
+        raise ConfigError("{0}: must be an object".format(where))
+    _check_unknown(set(raw), _TLS_KEYS, where)
+    from oar.http import TlsConfigError, parse_tls_settings
+
+    def one(service: str):
+        try:
+            return parse_tls_settings(raw.get(service), "{0}.{1}".format(where, service))
+        except TlsConfigError as exc:
+            raise ConfigError(str(exc)) from exc
+
+    onedev = one("onedev") if "onedev" in raw else parse_tls_settings(None, "tls.onedev")
+    llm = one("llm") if "llm" in raw else parse_tls_settings(None, "tls.llm")
+    return ServiceTlsConfig(
+        onedev_verify=onedev.verify,
+        onedev_ca_file=onedev.ca_file,
+        onedev_security_level=onedev.security_level,
+        llm_verify=llm.verify,
+        llm_ca_file=llm.ca_file,
+        llm_security_level=llm.security_level,
     )
 
 
@@ -444,18 +668,54 @@ def parse_config(raw: object, *, source: str) -> Config:
         raise ConfigError("config.models: must be a non-empty object")
     models = {alias: _parse_model(alias, entry) for alias, entry in raw_models.items()}
     knowledge = _parse_knowledge(raw.get("knowledge"))
+    tls = _parse_tls(raw.get("tls"))
+    _cross_validate_unified_budgets(models, knowledge)
     return Config(
         models=models,
         default_model=default_model,
         knowledge=knowledge,
+        tls=tls,
         source=source,
     )
 
 
+def _cross_validate_unified_budgets(models, knowledge):
+    # type: (Mapping[str, ModelConfig], KnowledgeConfig) -> None
+    """Validate each model floor against unified max_output+reasoning reserve.
+
+    Null ``max_output_tokens`` uses the default 16000 for the reserve check
+    (same as runtime ``unified_reserve_for``). Null ``context_length`` skips
+    the adaptive floor check for that alias.
+    """
+    from oar.budget import BudgetConfigError, validate_budget_limits
+
+    for alias, model in models.items():
+        context = model.context_limit_tokens
+        if context is None:
+            continue
+        try:
+            # Null max_output uses the same default as unified_reserve_for.
+            reserve = unified_reserve_for(model, knowledge)
+            validate_budget_limits(
+                context,
+                max_context_length=model.max_context_length,
+                server_context_limit=model.server_context_limit,
+                safety_margin_ratio=model.safety_margin_ratio,
+                output_reserve_tokens=reserve,
+            )
+        except BudgetConfigError as exc:
+            raise ConfigError(
+                "models.{0}: unified output+reasoning reserve invalid: {1}".format(
+                    alias, exc
+                )
+            ) from exc
+
+
+
 def load_config(
-    path: str | Path | None = None,
+    path: Optional[Union[str, Path]] = None,
     *,
-    environ: Mapping[str, str] | None = None,
+    environ: Optional[Mapping[str, str]] = None,
 ) -> Config:
     """Load from explicit path, else $OAR_CONFIG, else built-in defaults.
 
@@ -464,7 +724,7 @@ def load_config(
     """
     env = os.environ if environ is None else environ
     if path is not None:
-        chosen: str | Path | None = path
+        chosen: Optional[Union[str, Path]] = path
         chosen_via = "--config"
     elif ENV_CONFIG in env:
         chosen = env[ENV_CONFIG]
@@ -499,8 +759,8 @@ def load_config(
     return parse_config(raw, source=str(config_path))
 
 
-def _object_no_duplicates(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    obj: dict[str, object] = {}
+def _object_no_duplicates(pairs: List[Tuple[str, object]]) -> Dict[str, object]:
+    obj: Dict[str, object] = {}
     for key, value in pairs:
         if key in obj:
             raise ConfigError(f"duplicate key {key!r} in config JSON")
@@ -515,8 +775,8 @@ def _reject_json_constant(name: str) -> object:
 def resolve_model(
     config: Config,
     *,
-    explicit: str | None = None,
-    environ: Mapping[str, str] | None = None,
+    explicit: Optional[str] = None,
+    environ: Optional[Mapping[str, str]] = None,
 ) -> SelectedModel:
     """Resolve alias by precedence; unknown/disabled never falls back."""
     env = os.environ if environ is None else environ

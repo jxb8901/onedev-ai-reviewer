@@ -1,11 +1,10 @@
 """Shared synthetic HTTP fakes for offline OneDev client tests."""
 
-from __future__ import annotations
 
 import io
 import json
 import urllib.error
-from typing import Any
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.request import Request
 
 
@@ -31,13 +30,13 @@ class Router:
     """Map method+path -> response factory for injectable openers."""
 
     def __init__(self) -> None:
-        self.routes: dict[tuple[str, str], Any] = {}
-        self.calls: list[Request] = []
+        self.routes: Dict[Tuple[str, str], Any]= {}
+        self.calls: List[Request]= []
 
     def add(self, method: str, path: str, handler: Any) -> None:
         self.routes[(method.upper(), path)] = handler
 
-    def open(self, request: Request, timeout: float | None = None) -> Any:
+    def open(self, request: Request, timeout: Optional[float]= None) -> Any:
         self.calls.append(request)
         full = request.full_url
         without_query = full.split("?", 1)[0]
@@ -55,14 +54,14 @@ class Router:
 def json_response(payload: Any, status: int = 200) -> Any:
     body = json.dumps(payload).encode("utf-8")
 
-    def handler(request: Request, timeout: float | None) -> FakeResponse:
+    def handler(request: Request, timeout: Optional[float]) -> FakeResponse:
         return FakeResponse(body, status=status)
 
     return handler
 
 
 def http_error(code: int, body: str = "error") -> Any:
-    def handler(request: Request, timeout: float | None) -> Any:
+    def handler(request: Request, timeout: Optional[float]) -> Any:
         raise urllib.error.HTTPError(
             url=request.full_url,
             code=code,
@@ -75,7 +74,7 @@ def http_error(code: int, body: str = "error") -> Any:
 
 
 def timeout_error() -> Any:
-    def handler(request: Request, timeout: float | None) -> Any:
+    def handler(request: Request, timeout: Optional[float]) -> Any:
         raise urllib.error.URLError(TimeoutError("timed out"))
 
     return handler

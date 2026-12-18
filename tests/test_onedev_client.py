@@ -4,7 +4,8 @@ Offline and synthetic only: no real OneDev network calls. Covers success,
 auth failure, 404, timeout, redirects, sanitization, and identity checks.
 """
 
-from __future__ import annotations
+
+from typing import List, Optional, Type
 
 import json
 import threading
@@ -381,7 +382,7 @@ class OneDevClientErrorTest(unittest.TestCase):
     def test_http_exception_normalized(self) -> None:
         import http.client
 
-        def boom(request: object, timeout: float | None = None) -> FakeResponse:
+        def boom(request: object, timeout: Optional[float]= None) -> FakeResponse:
             raise http.client.IncompleteRead(b"partial")
 
         self.router.add("GET", "/pulls/1", boom)
