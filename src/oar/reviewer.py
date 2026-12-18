@@ -772,11 +772,22 @@ _SYSTEM_PROMPT = (
 )
 
 
+def _system_prompt_for_review() -> str:
+    """Exact fixed bilingual system prompt (budget + LLM)."""
+    from oar.locale import system_prompt_for
+
+    return system_prompt_for(_SYSTEM_PROMPT)
+
+
 def measure_prompt_bytes(
     review: ReviewInput,
     knowledge: Tuple[KnowledgeItem, ...] = (),
 ) -> int:
-    """UTF-8 size of system prompt + serialized user JSON (no tokenizer)."""
+    """UTF-8 size of system prompt + serialized user JSON (no tokenizer).
+
+    Includes the fixed bilingual locale instruction so adaptive budgeting
+    matches the exact serialized prompt sent to the LLM.
+    """
     payload = {
         "identity": {
             "project": review.project,
@@ -799,7 +810,8 @@ def measure_prompt_bytes(
         },
     }
     prompt = json.dumps(payload, ensure_ascii=False, sort_keys=True)
-    return len(prompt.encode("utf-8")) + len(_SYSTEM_PROMPT.encode("utf-8"))
+    system = _system_prompt_for_review()
+    return len(prompt.encode("utf-8")) + len(system.encode("utf-8"))
 
 
 def prompt_fits_context(
@@ -967,6 +979,7 @@ class ReviewEngine:
             if context_limit_tokens is None
             else context_limit_tokens
         )
+        system_prompt = _system_prompt_for_review()
         session = DiagnosticSession(
             run_id=run_id,
             identity=CommitIdentity(
@@ -980,7 +993,7 @@ class ReviewEngine:
             # diagnostics (incl. cause text); legitimate paths/SHAs
             # inside other messages are not registered and survive.
             prompts=(
-                _SYSTEM_PROMPT,
+                system_prompt,
                 review.title,
                 review.description,
                 review.requirements,
@@ -1111,7 +1124,14 @@ class ReviewEngine:
                 ),
             )
             session.add_redaction_context(prompts=(prompt,))
-            response = self._call_llm(model, prompt, run_id, attribution, session)
+            response = self._call_llm(
+                model,
+                prompt,
+                run_id,
+                attribution,
+                session,
+                system_prompt=system_prompt,
+            )
             session.set_model(
                 actual_model=attribution.get("actual_model", ""),
                 request_id=attribution.get("request_id", ""),
@@ -1388,13 +1408,21 @@ class ReviewEngine:
         run_id: str,
         attribution: Dict[str, Any],
         session: DiagnosticSession,
+        system_prompt: Optional[str] = None,
     ) -> Any:
+        # Default matches measure_prompt_bytes / session redaction: fixed
+        # bilingual system prompt (#36), never the bare English base alone.
+        system = (
+            system_prompt
+            if system_prompt is not None
+            else _system_prompt_for_review()
+        )
         try:
             response = self._llm.complete(
                 ChatRequest(
                     model=model,
                     messages=(
-                        Message("system", _SYSTEM_PROMPT),
+                        Message("system", system),
                         Message("user", prompt),
                     ),
                     run_id=run_id,

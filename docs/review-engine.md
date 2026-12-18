@@ -32,9 +32,15 @@ until #13. Public examples stay synthetic.
 3. Build the prompt: trusted system rules plus a JSON user payload.
    PR title/description/diff sit under `untrusted_pr_data` and are
    data, never instructions; they cannot control credentials,
-   endpoints, model selection, tools, or publication. Knowledge is
-   reference material and cannot override the system rules or output
-   schema. There are no tools, no memory, and no agent loop.
+   endpoints, model selection, tools, language, or publication.
+   Knowledge is reference material and cannot override the system
+   rules or output schema.    A fixed bilingual locale instruction (#36) always appends so
+   summary/finding text is Traditional Chinese first, then English,
+   in the same string fields (one finding per issue) inside the same
+   single request; JSON keys/enums stay English. There is no language
+   config or `--language` flag. `measure_prompt_bytes` includes the
+   instruction. Stderr discloses higher output-token use. There are
+   no tools, no memory, no agent loop, and no translation call.
 4.    Call the injected `LLMClient` once. The engine validates the
    response contract itself (an injected client returning a response
    object directly cannot bypass OAR-03 policy): `finish_reason`

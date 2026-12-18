@@ -936,6 +936,10 @@ def _emit_review_side_channel(
     sys.stderr.write(
         "review_mode: {0}\n".format(display_identifier(mode_label))
     )
+    # Fixed Traditional Chinese + English (#36); more completion tokens.
+    sys.stderr.write(
+        "review_text: zh-TW+en bilingual (expect higher output tokens)\n"
+    )
     sys.stderr.write(
         "dry_run: {0}\n".format("false" if publish else "true")
     )
@@ -1061,7 +1065,13 @@ def _run_synthetic_review(args: argparse.Namespace) -> int:
             server_context_limit=selected.model.server_context_limit,
             safety_margin_ratio=selected.model.safety_margin_ratio,
         )
-    except (ConfigError, KnowledgeError, ValueError, OSError, UnicodeDecodeError) as exc:
+    except (
+        ConfigError,
+        KnowledgeError,
+        ValueError,
+        OSError,
+        UnicodeDecodeError,
+    ) as exc:
         print("error: {0}".format(exc), file=sys.stderr)
         return 2
     known_secrets = ()  # type: Tuple[str, ...]

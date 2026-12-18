@@ -94,6 +94,20 @@ Optional `knowledge` object (when present):
   reserve `max_output_tokens + reasoning_reserve_tokens` instead)
 - `reasoning_reserve_tokens` (non-negative int; default `2048`)
 
+### Review text language (#36)
+
+There is **no** `review.language` setting and **no** `--language` flag.
+Every review is fixed Traditional Chinese + English: Chinese first,
+English immediately after, in the same summary/finding string fields,
+via one trusted system instruction and one LLM request. Built-in
+Markdown headings, verdict/severity labels and advisory notice are
+bilingual. Existing configs need no new keys (`review` is rejected as
+unknown). Bilingual output can use more completion tokens (disclosed on
+stderr as `review_text: zh-TW+en bilingual…`); bounds and safety guards
+are unchanged. Canonical JSON enums, paths, SHAs, publication marker and
+CLI machine-readable status stay English. External templates /
+instructions / profiles are deferred to V0.2.0 (#37).
+
 Unknown keys at any level are rejected, as are duplicate JSON keys and
 nonstandard JSON constants (`NaN`, `Infinity`). `version` must be the
 integer `1` (`1.0`/`true` rejected). Aliases and env-var names must match
