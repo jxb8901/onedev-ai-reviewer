@@ -9,9 +9,15 @@ from urllib.request import Request
 
 
 class FakeResponse:
-    def __init__(self, body: bytes, status: int = 200) -> None:
+    def __init__(
+        self,
+        body: bytes,
+        status: int = 200,
+        headers: Optional[Dict[str, str]] = None,
+    ) -> None:
         self._buf = io.BytesIO(body)
         self.status = status
+        self.headers = headers or {"Content-Type": "application/json"}
 
     def read(self, size: int = -1) -> bytes:
         return self._buf.read(size)
@@ -55,18 +61,52 @@ def json_response(payload: Any, status: int = 200) -> Any:
     body = json.dumps(payload).encode("utf-8")
 
     def handler(request: Request, timeout: Optional[float]) -> FakeResponse:
-        return FakeResponse(body, status=status)
+        return FakeResponse(
+            body,
+            status=status,
+            headers={"Content-Type": "application/json"},
+        )
 
     return handler
 
 
-def http_error(code: int, body: str = "error") -> Any:
+def text_response(
+    body: str,
+    status: int = 200,
+    content_type: str = "text/plain",
+) -> Any:
+    raw = body.encode("utf-8")
+
+    def handler(request: Request, timeout: Optional[float]) -> FakeResponse:
+        return FakeResponse(
+            raw,
+            status=status,
+            headers={"Content-Type": content_type},
+        )
+
+    return handler
+
+
+def http_error(
+    code: int,
+    body: str = "error",
+    content_type: str = "text/plain",
+) -> Any:
     def handler(request: Request, timeout: Optional[float]) -> Any:
+        hdrs = {"Content-Type": content_type}
+
+        class _Hdrs(dict):
+            def get(self, key, default=None):  # type: ignore[no-untyped-def]
+                for candidate in (key, str(key).lower(), str(key).title()):
+                    if candidate in self:
+                        return dict.get(self, candidate, default)
+                return default
+
         raise urllib.error.HTTPError(
             url=request.full_url,
             code=code,
             msg="error",
-            hdrs=None,  # type: ignore[arg-type]
+            hdrs=_Hdrs(hdrs),  # type: ignore[arg-type]
             fp=io.BytesIO(body.encode("utf-8")),
         )
 

@@ -38,6 +38,7 @@ from oar.clients.onedev import (
     OneDevCredentials,
     OneDevError,
     extract_commit_identity,
+    format_onedev_diagnostic,
 )
 from oar.clients.onedev_probe import ENV_BASE_URL, ENV_TOKEN, ENV_USER
 from oar.config import (
@@ -82,23 +83,70 @@ class LiveReviewAdapters(object):
     network_env: Optional[Mapping[str, str]] = None
 
 
-def _format_cause(exc):
-    # type: (BaseException) -> str
-    """Actionable redacted cause text (coordinate with #32; no secrets)."""
+# Populated for the duration of ``run_live_review`` so nested helpers can
+# redact without threading secrets through every signature. Prefer explicit
+# secrets_list / debug arguments when available.
+_ACTIVE_CAUSE_SECRETS = ()  # type: Tuple[str, ...]
+_ACTIVE_DEBUG = False
+
+
+def _format_cause(exc, secrets_list=None, debug=None, client=None):
+    # type: (BaseException, Optional[Sequence[str]], Optional[bool], Any) -> str
+    """Trusted local cause text for live CLI errors (redacted; no bodies).
+
+    OneDev and LLM failures use the shared #32 formatters so operators see
+    method/path/URL/query/TLS/status and cause chains. Other exceptions keep
+    a concise type/message/stage summary with secret redaction.
+    """
+    from oar.diagnostics import redact_known, safe_message
+    from oar.llm import LLMError, format_llm_diagnostic
+
+    merged = []  # type: list
+    for source in (secrets_list, _ACTIVE_CAUSE_SECRETS):
+        for item in source or ():
+            if isinstance(item, str) and item and item not in merged:
+                merged.append(item)
+    secrets = tuple(merged)
+    use_debug = _ACTIVE_DEBUG if debug is None else bool(debug)
+    current = exc  # type: Optional[BaseException]
+    seen = set()  # type: set
+    depth = 0
+    while current is not None and depth < 8:
+        marker = id(current)
+        if marker in seen:
+            break
+        seen.add(marker)
+        if isinstance(current, OneDevError):
+            text = format_onedev_diagnostic(
+                current, secrets_list=secrets, debug=use_debug
+            )
+            return " | ".join(
+                line.strip() for line in text.splitlines() if line.strip()
+            )
+        if isinstance(current, LLMError):
+            text = format_llm_diagnostic(
+                current,
+                client=client,
+                secrets_list=secrets,
+                debug=use_debug,
+            )
+            return " | ".join(
+                line.strip() for line in text.splitlines() if line.strip()
+            )
+        current = getattr(current, "__cause__", None)
+        depth += 1
     parts = [type(exc).__name__]
-    msg = str(exc).strip()
+    msg = safe_message(str(exc), secrets_list=secrets, limit=240)
     if msg:
-        cleaned = " ".join(msg.split())
-        if len(cleaned) > 240:
-            cleaned = cleaned[:240] + "…"
-        parts.append(cleaned)
+        parts.append(msg)
     stage = getattr(exc, "stage", None)
     if isinstance(stage, str) and stage:
         parts.append("stage={0}".format(stage))
     http_status = getattr(exc, "http_status", None)
     if isinstance(http_status, int) and not isinstance(http_status, bool):
         parts.append("http_status={0}".format(http_status))
-    return ": ".join(parts) if len(parts) > 1 else parts[0]
+    joined = ": ".join(parts) if len(parts) > 1 else parts[0]
+    return redact_known(joined, secrets_list=secrets)
 
 
 def _branch_ref(branch):
@@ -695,6 +743,7 @@ def run_live_review(
     environ=None,  # type: Optional[Mapping[str, str]]
     adapters=None,  # type: Optional[LiveReviewAdapters]
     run_id="",  # type: str
+    debug=False,  # type: bool
 ):
     # type: (...) -> ReviewReport
     """Run one live advisory review. Dry-run unless ``publish`` is True."""
@@ -706,19 +755,82 @@ def run_live_review(
     )
     git_bin = git_executable or repository.git_executable or "git"
 
-    known_secrets = []  # type: list
+    from oar.diagnostics import expand_credential_secrets
+
+    api_key = ""
     if selected.model.api_key_env:
         try:
-            secret = selected.model.secret_from_env(env)
+            api_key = selected.model.secret_from_env(env) or ""
         except ConfigError as exc:
             raise LiveReviewError(
                 str(exc), stage="llm_credentials", cause=exc
             ) from exc
-        if secret:
-            known_secrets.append(secret)
     token = (env.get(ENV_TOKEN) or "").strip()
-    if token:
-        known_secrets.append(token)
+    user = (env.get(ENV_USER) or "").strip()
+    known_secrets = expand_credential_secrets(
+        username=user, token=token, api_key=api_key
+    )
+
+    # Prefer explicit secrets_list threading; keep a process-local fallback
+    # only for nested helpers that cannot take an extra argument yet.
+    global _ACTIVE_CAUSE_SECRETS, _ACTIVE_DEBUG
+    previous_secrets = _ACTIVE_CAUSE_SECRETS
+    previous_debug = _ACTIVE_DEBUG
+    _ACTIVE_CAUSE_SECRETS = known_secrets
+    _ACTIVE_DEBUG = bool(debug)
+    try:
+        return _run_live_review_body(
+            config=config,
+            selected=selected,
+            knowledge=knowledge,
+            project=project,
+            pr_number=pr_number,
+            publish=publish,
+            repo_override=repo_override,
+            allow_http=allow_http,
+            allow_fetch=allow_fetch,
+            git_executable=git_executable,
+            timeout_s=timeout_s,
+            git_timeout_s=git_timeout_s,
+            environ=environ,
+            adapters=adapters,
+            run_id=run_id,
+            known_secrets=known_secrets,
+            debug=bool(debug),
+        )
+    finally:
+        _ACTIVE_CAUSE_SECRETS = previous_secrets
+        _ACTIVE_DEBUG = previous_debug
+
+
+def _run_live_review_body(
+    *,
+    config,  # type: Config
+    selected,  # type: SelectedModel
+    knowledge,  # type: KnowledgeConfig
+    project,  # type: str
+    pr_number,  # type: int
+    publish=False,  # type: bool
+    repo_override=None,  # type: Optional[Path]
+    allow_http=False,  # type: bool
+    allow_fetch=None,  # type: Optional[bool]
+    git_executable=None,  # type: Optional[str]
+    timeout_s=30.0,  # type: float
+    git_timeout_s=60.0,  # type: float
+    environ=None,  # type: Optional[Mapping[str, str]]
+    adapters=None,  # type: Optional[LiveReviewAdapters]
+    run_id="",  # type: str
+    known_secrets=(),  # type: Tuple[str, ...]
+    debug=False,  # type: bool
+):
+    # type: (...) -> ReviewReport
+    env = os.environ if environ is None else environ
+    adapters = adapters or LiveReviewAdapters()
+    repository = config.repository
+    fetch_ok = (
+        repository.allow_fetch if allow_fetch is None else bool(allow_fetch)
+    )
+    git_bin = git_executable or repository.git_executable or "git"
 
     # Network Git reuses the operator's credential.helper / SSH agent via
     # preserved HOME/XDG/SSH_AUTH_SOCK. Do not inject REST-token ASKPASS.
@@ -914,6 +1026,7 @@ def run_live_review(
         safety_margin_tokens=knowledge.safety_margin_tokens,
         safety_margin_ratio=selected.model.safety_margin_ratio,
         known_secrets=tuple(known_secrets),
+        debug=bool(debug),
     )
     return engine.run(
         review,

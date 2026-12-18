@@ -285,6 +285,7 @@ class ReviewError(Exception):
         actual_model: str = "",
         request_id: str = "",
         model: str = "",
+        diag_extra=None,  # type: Optional[Dict[str, Any]]
     ) -> None:
         super().__init__(message)
         self.stage = stage
@@ -299,13 +300,16 @@ class ReviewError(Exception):
         self.actual_model = actual_model if isinstance(actual_model, str) else ""
         self.request_id = request_id if isinstance(request_id, str) else ""
         self.model = model if isinstance(model, str) else ""
+        # Allowlisted numeric/label diagnostics (fixed bound vs adaptive).
+        self.diag_extra = dict(diag_extra) if diag_extra else {}
 
 
 def _no_duplicates(pairs: List[Tuple[str, object]]) -> Dict[str, object]:
     obj: Dict[str, object] = {}
     for key, value in pairs:
         if key in obj:
-            raise ValueError(f"duplicate key: {key}")
+            # Do not echo the key (may be model-controlled).
+            raise ValueError("duplicate object key")
         obj[key] = value
     return obj
 
@@ -325,12 +329,101 @@ def _valid_finding_path(path: object) -> bool:
     )
 
 
+def _json_type_name(value):
+    # type: (object) -> str
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "bool"
+    if isinstance(value, int):
+        return "int"
+    if isinstance(value, float):
+        return "float"
+    if isinstance(value, str):
+        return "str"
+    if isinstance(value, list):
+        return "array"
+    if isinstance(value, dict):
+        return "object"
+    return type(value).__name__
+
+
+def _safe_actual_shape(value):
+    # type: (object) -> str
+    """Counts/shape only — never bodies, paths, or free-form model text."""
+    if isinstance(value, dict):
+        return "key_count={0}".format(len(value))
+    if isinstance(value, list):
+        return "len={0}".format(len(value))
+    if isinstance(value, str):
+        return "len={0}".format(len(value))
+    if value is None:
+        return "null"
+    return ""
+
+
 class BasicStructuralValidator:
-    """Minimal structural validation until OAR-08 defines the schema."""
+    """Minimal structural validation until OAR-08 defines the schema.
+
+    Failures attach allowlisted ``diag_extra`` so operators can see
+    validation_kind (schema / coverage / finding_evidence), rule code,
+    field path, expected constraint, and safe actual type/count — never
+    raw model bodies or enterprise diffs. Fail-closed; no repair/retry.
+    """
 
     def validate(self, content: str, review: ReviewInput) -> ValidatedResult:
-        def fail(msg: str) -> ReviewError:
-            return ReviewError(msg, stage="validate")
+        _ABSENT = object()
+
+        def fail(
+            msg,  # type: str
+            *,
+            rule,  # type: str
+            validation_kind="schema",  # type: str
+            field_path="",  # type: str
+            expected="",  # type: str
+            actual=_ABSENT,  # type: object
+            actual_type="",  # type: str
+            actual_count=None,  # type: Optional[int]
+            actual_shape="",  # type: str
+            extra_key_count=None,  # type: Optional[int]
+            missing_key_count=None,  # type: Optional[int]
+            status=ExecutionStatus.FAILED,  # type: ExecutionStatus
+            cause=None,  # type: Optional[BaseException]
+        ):
+            # type: (...) -> ReviewError
+            diag = {
+                "validation_kind": validation_kind,
+                "rule": rule,
+            }  # type: Dict[str, Any]
+            if field_path:
+                diag["field_path"] = field_path
+            if expected:
+                diag["expected"] = expected
+            if actual is not _ABSENT:
+                diag["actual_type"] = actual_type or _json_type_name(actual)
+                shape = actual_shape or _safe_actual_shape(actual)
+                if shape:
+                    diag["actual_shape"] = shape
+                if actual_count is None and isinstance(
+                    actual, (str, list, dict)
+                ):
+                    actual_count = len(actual)
+            elif actual_type:
+                diag["actual_type"] = actual_type
+            if actual_shape and "actual_shape" not in diag:
+                diag["actual_shape"] = actual_shape
+            if actual_count is not None:
+                diag["actual_count"] = actual_count
+            if extra_key_count is not None:
+                diag["extra_key_count"] = extra_key_count
+            if missing_key_count is not None:
+                diag["missing_key_count"] = missing_key_count
+            err = ReviewError(
+                msg, stage="validate", status=status, diag_extra=diag
+            )
+            if cause is not None:
+                err.__cause__ = cause
+            return err
 
         try:
             raw = json.loads(
@@ -339,43 +432,182 @@ class BasicStructuralValidator:
                 parse_constant=_reject_constant,
             )
         except (ValueError, RecursionError) as exc:
-            raise fail("model output is not valid JSON") from exc
-        if not isinstance(raw, dict) or set(raw) != _RESULT_KEYS:
-            raise fail("model output must be an object with version/summary/coverage/findings")
-        if raw["version"] != 1 or isinstance(raw["version"], bool) or not isinstance(raw["version"], int):
-            raise fail("model output version must be integer 1")
+            raise fail(
+                "schema: model output is not valid JSON",
+                rule="json_parse",
+                validation_kind="schema",
+                expected="json_object",
+                actual_type="invalid_json",
+                cause=exc,
+            ) from exc
+        if not isinstance(raw, dict):
+            raise fail(
+                "schema: model output must be a JSON object",
+                rule="root_type",
+                validation_kind="schema",
+                expected="object",
+                actual=raw,
+            )
+        actual_keys = set(raw)
+        if actual_keys != _RESULT_KEYS:
+            missing = sorted(_RESULT_KEYS - actual_keys)
+            extra = sorted(actual_keys - _RESULT_KEYS)
+            raise fail(
+                "schema: model output must be an object with "
+                "version/summary/coverage/findings",
+                rule="root_object_keys",
+                validation_kind="schema",
+                field_path="",
+                expected="coverage,findings,summary,version",
+                actual=raw,
+                extra_key_count=len(extra),
+                missing_key_count=len(missing),
+            )
+        version = raw["version"]
+        if (
+            version != 1
+            or isinstance(version, bool)
+            or not isinstance(version, int)
+        ):
+            raise fail(
+                "schema: model output version must be integer 1",
+                rule="version_integer_1",
+                validation_kind="schema",
+                field_path="version",
+                expected="int:1",
+                actual=version,
+            )
         summary = raw["summary"]
-        if not isinstance(summary, str) or not summary.strip() or len(summary) > MAX_SUMMARY_CHARS:
-            raise fail("model output summary must be non-empty bounded text")
-        if raw["coverage"] != "complete":
-            raise ReviewError(
-                "model reported incomplete coverage",
-                stage="validate",
+        if (
+            not isinstance(summary, str)
+            or not summary.strip()
+            or len(summary) > MAX_SUMMARY_CHARS
+        ):
+            raise fail(
+                "schema: model output summary must be non-empty bounded text",
+                rule="summary_nonempty_bounded",
+                validation_kind="schema",
+                field_path="summary",
+                expected="str:len=1..{0}".format(MAX_SUMMARY_CHARS),
+                actual_type=_json_type_name(summary),
+                actual_count=(
+                    len(summary) if isinstance(summary, str) else None
+                ),
+            )
+        coverage_val = raw["coverage"]
+        if coverage_val != "complete":
+            raise fail(
+                "coverage: model reported incomplete coverage",
+                rule="coverage_complete",
+                validation_kind="coverage",
+                field_path="coverage",
+                expected="complete",
+                actual_type=_json_type_name(coverage_val),
+                # Enum-like field: type only — do not treat value length
+                # as a meaningful count.
                 status=ExecutionStatus.INCOMPLETE,
             )
         findings_raw = raw["findings"]
         if not isinstance(findings_raw, list) or len(findings_raw) > MAX_FINDINGS:
-            raise fail("model output findings must be a bounded list")
-        findings: List[Finding] = []
-        for item in findings_raw:
+            raise fail(
+                "schema: model output findings must be a bounded list",
+                rule="findings_bounded_list",
+                validation_kind="schema",
+                field_path="findings",
+                expected="array:len<=0..{0}".format(MAX_FINDINGS),
+                actual=findings_raw,
+            )
+        findings = []  # type: List[Finding]
+        for index, item in enumerate(findings_raw):
+            prefix = "findings[{0}]".format(index)
             if not isinstance(item, dict) or set(item) != _FINDING_KEYS:
-                raise fail("each finding needs severity/path/line/message/evidence")
+                extra_n = None  # type: Optional[int]
+                missing_n = None  # type: Optional[int]
+                if isinstance(item, dict):
+                    extra_n = len(set(item) - _FINDING_KEYS)
+                    missing_n = len(_FINDING_KEYS - set(item))
+                raise fail(
+                    "schema: each finding needs "
+                    "severity/path/line/message/evidence",
+                    rule="finding_object_keys",
+                    validation_kind="schema",
+                    field_path=prefix,
+                    expected="evidence,line,message,path,severity",
+                    actual=item,
+                    extra_key_count=extra_n,
+                    missing_key_count=missing_n,
+                )
             severity, path, line = item["severity"], item["path"], item["line"]
             message, evidence = item["message"], item["evidence"]
             if severity not in _SEVERITIES:
-                raise fail("finding severity is invalid")
+                raise fail(
+                    "schema: finding severity is invalid",
+                    rule="finding_severity",
+                    validation_kind="schema",
+                    field_path="{0}.severity".format(prefix),
+                    expected="critical|major|minor|info",
+                    actual_type=_json_type_name(severity),
+                )
             if not _valid_finding_path(path):
-                raise fail("finding path is invalid")
+                raise fail(
+                    "finding_evidence: finding path is invalid",
+                    rule="finding_path_format",
+                    validation_kind="finding_evidence",
+                    field_path="{0}.path".format(prefix),
+                    expected="repo_relative_path",
+                    actual=path if isinstance(path, str) else path,
+                    actual_count=(len(path) if isinstance(path, str) else None),
+                )
             # Unconditional: empty changed_paths disables nothing.
             if path not in review.changed_paths:
-                raise fail("finding path is not in the changed paths")
+                raise fail(
+                    "finding_evidence: finding path is not in the changed paths",
+                    rule="finding_path_in_changed_paths",
+                    validation_kind="finding_evidence",
+                    field_path="{0}.path".format(prefix),
+                    expected="path_in_changed_paths",
+                    actual_type=_json_type_name(path),
+                    actual_count=(
+                        len(path) if isinstance(path, str) else None
+                    ),
+                    actual_shape="changed_path_count={0}".format(
+                        len(review.changed_paths)
+                    ),
+                )
             if line is not None and (
                 isinstance(line, bool) or not isinstance(line, int) or line <= 0
             ):
-                raise fail("finding line must be a positive integer or null")
-            for text in (message, evidence):
-                if not isinstance(text, str) or not text.strip() or len(text) > MAX_FINDING_TEXT_CHARS:
-                    raise fail("finding message/evidence must be non-empty bounded text")
+                raise fail(
+                    "schema: finding line must be a positive integer or null",
+                    rule="finding_line",
+                    validation_kind="schema",
+                    field_path="{0}.line".format(prefix),
+                    expected="int>=1|null",
+                    actual=line,
+                )
+            for field_name, text in (("message", message), ("evidence", evidence)):
+                if (
+                    not isinstance(text, str)
+                    or not text.strip()
+                    or len(text) > MAX_FINDING_TEXT_CHARS
+                ):
+                    raise fail(
+                        "schema: finding {0} must be non-empty bounded text".format(
+                            field_name
+                        ),
+                        rule="finding_{0}_bounded".format(field_name),
+                        validation_kind=(
+                            "finding_evidence"
+                            if field_name == "evidence"
+                            else "schema"
+                        ),
+                        field_path="{0}.{1}".format(prefix, field_name),
+                        expected="str:len<=1..{0}".format(MAX_FINDING_TEXT_CHARS),
+                        actual=text if isinstance(text, str) else text,
+                        actual_count=(
+                            len(text) if isinstance(text, str) else None
+                        ),
+                    )
             findings.append(Finding(severity, path, line, message, evidence))
         return ValidatedResult(summary=summary, findings=tuple(findings))
 
@@ -453,6 +685,10 @@ class ReviewReport:
     )
     # Chained cause for trusted local diagnostics.
     error: Optional[ReviewError] = field(default=None, repr=False, compare=False)
+    # Redacted trusted failure detail (endpoint/TLS/cause); never raw bodies.
+    trusted_failure_diagnostic: str = field(
+        default="", repr=False, compare=False
+    )
 
     @property
     def exit_code(self) -> int:
@@ -492,6 +728,15 @@ class ReviewReport:
             f"run_id={display_identifier(self.run_id)} "
             f"status={self.status.value} exit_code={self.exit_code}\n"
         )
+
+    def render_trusted_failure(self) -> str:
+        """Trusted local failure detail when present (already redacted)."""
+        text = self.trusted_failure_diagnostic
+        if not isinstance(text, str) or not text.strip():
+            return ""
+        if not text.endswith("\n"):
+            text = text + "\n"
+        return text
 
     def render(self) -> str:
         """Result + attribution; diagnostics stay separate."""
@@ -638,6 +883,7 @@ class ReviewEngine:
         safety_margin_tokens=CONTEXT_SAFETY_MARGIN_TOKENS,  # type: int
         safety_margin_ratio=None,  # type: Optional[float]
         known_secrets=(),  # type: Any
+        debug=False,  # type: bool
     ):
         # type: (...) -> None
         if context_limit_tokens is not None and (
@@ -679,10 +925,16 @@ class ReviewEngine:
         self._safety_margin_tokens = safety_margin_tokens
         self._safety_margin_ratio = safety_margin_ratio
         self._last_budget = None  # type: Optional[Any]
+        self._last_mandatory_estimate = None  # type: Optional[int]
+        self._debug = bool(debug)
         # Credential values the caller knows (e.g. read via api_key_env)
         # so diagnostics can redact them; never rendered anywhere.
-        self._known_secrets = tuple(
-            s for s in (known_secrets or ()) if isinstance(s, str) and s
+        from oar.diagnostics import expand_credential_secrets
+
+        self._known_secrets = expand_credential_secrets(
+            secrets_list=tuple(
+                s for s in (known_secrets or ()) if isinstance(s, str) and s
+            )
         )
 
     def _context_kwargs(self):
@@ -708,6 +960,7 @@ class ReviewEngine:
         started = time.monotonic()
         # Reset per-run adaptive diagnostics (never leak across runs).
         self._last_budget = None
+        self._last_mandatory_estimate = None
         self._pruned_optional = False
         limit = (
             self._context_limit_tokens
@@ -770,29 +1023,36 @@ class ReviewEngine:
             )
 
         def fail(exc: ReviewError) -> ReviewReport:
-            if (
-                self._last_budget is not None
-                and exc.stage in ("context", "knowledge")
-            ):
-                public = self._last_budget.public_dict()
-                session.record_stage(
-                    "context",
-                    exc.status,
-                    message=(
-                        "budget plan effective_context={0} margin={1} "
-                        "fits={2} pruned_optional={3} "
-                        "mandatory_overflow={4} omissions={5}".format(
-                            public.get("effective_context"),
-                            public.get("margin_tokens"),
-                            public.get("fits"),
-                            public.get("pruned_optional"),
-                            public.get("mandatory_overflow"),
-                            len(attribution.get("knowledge_skipped", ()) or ()),
-                        )
-                    ),
-                )
-            self._record_failure(session, exc, attribution)
-            return finish(exc.status, Verdict.UNDETERMINED, error=exc)
+            budget_extra = None  # type: Optional[Dict[str, Any]]
+            bound_kind = ""
+            if getattr(exc, "diag_extra", None):
+                bound_kind = str(exc.diag_extra.get("bound_kind") or "")
+            if exc.stage in ("context", "knowledge", "budget"):
+                if bound_kind in ("fixed_input", "evidence"):
+                    # Fixed engine input bounds / evidence gates only — do
+                    # not imply adaptive context overflow.
+                    budget_extra = dict(exc.diag_extra)
+                else:
+                    budget_extra = self._budget_diag_extra()
+                    if getattr(exc, "diag_extra", None):
+                        budget_extra.update(exc.diag_extra)
+                    if self._last_budget is not None:
+                        budget_extra.setdefault("bound_kind", "adaptive_budget")
+                    elif bound_kind:
+                        budget_extra.setdefault("bound_kind", bound_kind)
+            elif getattr(exc, "diag_extra", None):
+                budget_extra = dict(exc.diag_extra)
+            self._record_failure(
+                session, exc, attribution, budget_extra=budget_extra
+            )
+            return finish(
+                exc.status,
+                Verdict.UNDETERMINED,
+                error=exc,
+                trusted_failure_diagnostic=self._trusted_failure_text(
+                    exc, session
+                ),
+            )
 
         try:
             self._check_bounds(review)
@@ -909,18 +1169,170 @@ class ReviewEngine:
         err.__cause__ = exc
         return err
 
+    def _budget_diag_extra(self):
+        # type: () -> Dict[str, Any]
+        """Allowlisted budget/limit fields for incomplete context diagnostics.
+
+        Prefer the last adaptive plan when present; otherwise expose the
+        configured limits alone so operators can still see base/max/server
+        and reserves without assuming overflow. Never includes prompt bodies.
+        """
+        if self._last_budget is not None:
+            extra = dict(self._last_budget.public_dict())
+        else:
+            extra = {}  # type: Dict[str, Any]
+            if self._context_limit_tokens is not None:
+                extra["context_length"] = self._context_limit_tokens
+            if self._max_context_length is not None:
+                extra["max_context_length"] = self._max_context_length
+            elif self._context_limit_tokens is not None:
+                extra["max_context_length"] = self._context_limit_tokens
+            if self._server_context_limit is not None:
+                extra["server_context_limit"] = self._server_context_limit
+            if self._output_reserve_tokens:
+                extra["output_reserve_tokens"] = self._output_reserve_tokens
+            if self._safety_margin_ratio is not None:
+                extra["safety_margin_ratio"] = self._safety_margin_ratio
+            elif self._safety_margin_tokens:
+                extra["margin_tokens"] = self._safety_margin_tokens
+        if self._last_mandatory_estimate is not None:
+            extra["estimated_mandatory_tokens"] = self._last_mandatory_estimate
+        return extra
+
+    def _trusted_failure_text(self, exc, session=None):
+        # type: (ReviewError, Optional[Any]) -> str
+        """Build redacted trusted failure detail for CLI stderr.
+
+        Reuses format_llm_diagnostic / format_onedev_diagnostic with the
+        configured client so operators see endpoint/method/TLS and the
+        redacted cause chain. Always session-aware: prompt/response bodies
+        registered on the DiagnosticSession are redacted. Validate and
+        publish failures use the same path (no unsanitized fallback).
+        """
+        from oar.clients.onedev import OneDevError, format_onedev_diagnostic
+        from oar.diagnostics import (
+            format_cause_chain,
+            format_cause_summary,
+            redact_known,
+            safe_message,
+        )
+        from oar.llm import LLMError, format_llm_diagnostic
+
+        secrets = self._known_secrets
+        prompts = ()  # type: Tuple[str, ...]
+        if session is not None:
+            prompts = tuple(getattr(session, "_prompts", ()) or ())
+        debug = self._debug
+        lines = []  # type: List[str]
+        seen = set()  # type: set
+        current = exc  # type: Optional[BaseException]
+        depth = 0
+        while current is not None and depth < 8:
+            marker = id(current)
+            if marker in seen:
+                break
+            seen.add(marker)
+            if isinstance(current, LLMError):
+                text = format_llm_diagnostic(
+                    current,
+                    client=self._llm,
+                    secrets_list=secrets,
+                    prompts=prompts,
+                    debug=debug,
+                )
+                if text.strip():
+                    lines.append(text.strip())
+                break
+            if isinstance(current, OneDevError):
+                text = format_onedev_diagnostic(
+                    current,
+                    secrets_list=secrets,
+                    debug=debug,
+                )
+                if text.strip():
+                    # Final pass also covers prompt bodies if present.
+                    lines.append(
+                        redact_known(
+                            text.strip(),
+                            secrets_list=secrets,
+                            prompts=prompts,
+                        )
+                    )
+                break
+            current = getattr(current, "__cause__", None)
+            depth += 1
+        if not lines:
+            # Identity / stale / publish / validate / other ReviewError.
+            lines.append(
+                "review_error: stage={0} status={1}".format(
+                    exc.stage or "?",
+                    getattr(exc.status, "value", exc.status),
+                )
+            )
+            msg = safe_message(
+                str(exc),
+                secrets_list=secrets,
+                prompts=prompts,
+                limit=240,
+            )
+            if msg:
+                lines.append("message: {0}".format(msg))
+            extra = getattr(exc, "diag_extra", None) or {}
+            for key in (
+                "validation_kind",
+                "rule",
+                "field_path",
+                "expected",
+                "actual_type",
+                "actual_count",
+                "actual_shape",
+                "extra_key_count",
+                "missing_key_count",
+                "bound_kind",
+                "bound_name",
+            ):
+                if key in extra and extra[key] is not None:
+                    lines.append("{0}={1}".format(key, extra[key]))
+            # Cause: type/summary only by default; full chain when debug.
+            # Always pass prompts so model/parser bodies cannot leak.
+            if debug:
+                chain = format_cause_chain(
+                    exc, secrets_list=secrets, prompts=prompts
+                )
+                if chain:
+                    lines.append("traceback:")
+                    lines.append(chain)
+            else:
+                summary = format_cause_summary(
+                    getattr(exc, "__cause__", None),
+                    secrets_list=secrets,
+                    prompts=prompts,
+                )
+                if summary:
+                    lines.append("cause: {0}".format(summary))
+        if not lines:
+            return ""
+        joined = "\n".join(lines)
+        return redact_known(
+            joined, secrets_list=secrets, prompts=prompts
+        )
+
     @staticmethod
     def _record_failure(
-        session: DiagnosticSession,
-        exc: ReviewError,
-        attribution: Dict[str, Any]) -> None:
+        session,  # type: DiagnosticSession
+        exc,  # type: ReviewError
+        attribution,  # type: Dict[str, Any]
+        budget_extra=None,  # type: Optional[Dict[str, Any]]
+    ):
+        # type: (...) -> None
         """Record via adapter-aware record_exception, preserving status.
 
         HTTP status / finish reason / model / request ID come from the
         adapter cause where present; INCOMPLETE (e.g. truncation) is
         preserved rather than promoted to FAILED. The public message
         is the fixed ReviewError text; cause text is redacted with
-        the session's known secret/prompt/response values.
+        the session's known secret/prompt/response values. Optional
+        budget_extra carries allowlisted numeric plan/limit fields.
         """
         session.set_model(
             actual_model=str(
@@ -929,17 +1341,33 @@ class ReviewEngine:
             request_id=str(attribution.get("request_id", "") or exc.request_id),
         )
         cause = exc.__cause__ or exc
-        extra: Dict[str, Any] = {}
+        extra = {}  # type: Dict[str, Any]
         finish_reason = exc.finish_reason or str(
             attribution.get("finish_reason", "")
         )
         if finish_reason:
             extra["finish_reason"] = finish_reason
+        if budget_extra:
+            extra.update(budget_extra)
+        # Prefer the LLM/HTTP request elapsed time when present so operators
+        # can compare against the configured timeout_seconds.
+        duration_ms = None  # type: Optional[int]
+        for source in (cause, exc):
+            elapsed = getattr(source, "elapsed_ms", None)
+            if (
+                elapsed is not None
+                and not isinstance(elapsed, bool)
+                and isinstance(elapsed, int)
+                and elapsed >= 0
+            ):
+                duration_ms = elapsed
+                break
         record = session.record_exception(
             exc.stage,
             cause,
             status=exc.status,
             message=str(exc),
+            duration_ms=duration_ms,
             extra=extra or None,
         )
         if record.http_status is None and exc.http_status is not None:
@@ -1094,6 +1522,31 @@ class ReviewEngine:
         except ReviewError:
             raise
         except Exception as exc:
+            # OAR-08 ValidationError: preserve field path / trusted detail
+            # without importing oar.result (keep engine free of cycles).
+            if type(exc).__name__ == "ValidationError":
+                path = getattr(exc, "path", "") or ""
+                detail = getattr(exc, "trusted_detail", "") or ""
+                kind = "schema"
+                lowered = (str(exc) + " " + detail).lower()
+                if "coverage" in path or "coverage" in lowered:
+                    kind = "coverage"
+                elif "path" in path or "evidence" in path or "finding" in path:
+                    kind = "finding_evidence"
+                diag = {
+                    "validation_kind": kind,
+                    "rule": "result_validation_error",
+                    "field_path": path,
+                    "expected": "oar08_schema",
+                }  # type: Dict[str, Any]
+                if detail:
+                    # trusted_detail is already shape/type oriented.
+                    diag["actual_shape"] = detail[:120]
+                raise ReviewError(
+                    "schema: {0}".format(exc),
+                    stage="validate",
+                    diag_extra=diag,
+                ) from exc
             raise self._normalize(exc, stage="validate") from exc
         # Engine-enforced coverage, independent of the injected
         # validator: incomplete/invalid can never complete or publish.
@@ -1105,9 +1558,17 @@ class ReviewEngine:
             raise self._normalize(exc, stage="validate") from exc
         if coverage != "complete":
             raise ReviewError(
-                "validated result coverage is not complete",
+                "coverage: validated result coverage is not complete",
                 stage="validate",
                 status=ExecutionStatus.INCOMPLETE,
+                diag_extra={
+                    "validation_kind": "coverage",
+                    "rule": "engine_coverage_complete",
+                    "field_path": "coverage",
+                    "expected": "complete",
+                    "actual_type": _json_type_name(coverage),
+                    "actual_shape": _safe_actual_shape(coverage),
+                },
             )
         if (
             not isinstance(result, ValidatedResult)
@@ -1117,22 +1578,93 @@ class ReviewEngine:
             or not isinstance(findings, tuple)
             or len(findings) > MAX_FINDINGS
         ):
-            raise ReviewError("validated result is malformed", stage="validate")
-        for finding in findings:
-            if (
-                not isinstance(finding, Finding)
-                or finding.severity not in _SEVERITIES
-                or not _valid_finding_path(finding.path)
-                or finding.path not in review.changed_paths
-                or (
-                    finding.line is not None
-                    and (
-                        isinstance(finding.line, bool)
-                        or not isinstance(finding.line, int)
-                        or finding.line <= 0
-                    )
+            raise ReviewError(
+                "schema: validated result is malformed",
+                stage="validate",
+                diag_extra={
+                    "validation_kind": "schema",
+                    "rule": "engine_result_shape",
+                    "expected": "ValidatedResult",
+                    "actual_type": type(result).__name__,
+                },
+            )
+        for index, finding in enumerate(findings):
+            prefix = "findings[{0}]".format(index)
+            if not isinstance(finding, Finding):
+                raise ReviewError(
+                    "schema: validated finding is malformed",
+                    stage="validate",
+                    diag_extra={
+                        "validation_kind": "schema",
+                        "rule": "engine_finding_type",
+                        "field_path": prefix,
+                        "expected": "Finding",
+                        "actual_type": type(finding).__name__,
+                    },
                 )
-                or not isinstance(finding.message, str)
+            if finding.severity not in _SEVERITIES:
+                raise ReviewError(
+                    "schema: validated finding severity is invalid",
+                    stage="validate",
+                    diag_extra={
+                        "validation_kind": "schema",
+                        "rule": "engine_finding_severity",
+                        "field_path": "{0}.severity".format(prefix),
+                        "expected": "critical|major|minor|info",
+                        "actual_type": _json_type_name(finding.severity),
+                    },
+                )
+            if not _valid_finding_path(finding.path):
+                raise ReviewError(
+                    "finding_evidence: validated finding path is invalid",
+                    stage="validate",
+                    diag_extra={
+                        "validation_kind": "finding_evidence",
+                        "rule": "engine_finding_path_format",
+                        "field_path": "{0}.path".format(prefix),
+                        "expected": "repo_relative_path",
+                        "actual_type": _json_type_name(finding.path),
+                        "actual_count": (
+                            len(finding.path)
+                            if isinstance(finding.path, str)
+                            else None
+                        ),
+                    },
+                )
+            if finding.path not in review.changed_paths:
+                raise ReviewError(
+                    "finding_evidence: validated finding path is outside "
+                    "changed paths",
+                    stage="validate",
+                    diag_extra={
+                        "validation_kind": "finding_evidence",
+                        "rule": "engine_finding_path_in_changed_paths",
+                        "field_path": "{0}.path".format(prefix),
+                        "expected": "path_in_changed_paths",
+                        "actual_type": "str",
+                        "actual_shape": "changed_path_count={0}".format(
+                            len(review.changed_paths)
+                        ),
+                    },
+                )
+            if finding.line is not None and (
+                isinstance(finding.line, bool)
+                or not isinstance(finding.line, int)
+                or finding.line <= 0
+            ):
+                raise ReviewError(
+                    "schema: validated finding line is invalid",
+                    stage="validate",
+                    diag_extra={
+                        "validation_kind": "schema",
+                        "rule": "engine_finding_line",
+                        "field_path": "{0}.line".format(prefix),
+                        "expected": "int>=1|null",
+                        "actual_type": _json_type_name(finding.line),
+                    },
+                )
+            if (
+                not isinstance(finding.message, str)
                 or not finding.message.strip()
                 or len(finding.message) > MAX_FINDING_TEXT_CHARS
                 or not isinstance(finding.evidence, str)
@@ -1140,8 +1672,15 @@ class ReviewEngine:
                 or len(finding.evidence) > MAX_FINDING_TEXT_CHARS
             ):
                 raise ReviewError(
-                    "validated finding is malformed or outside changed paths",
+                    "schema: validated finding message/evidence is malformed",
                     stage="validate",
+                    diag_extra={
+                        "validation_kind": "schema",
+                        "rule": "engine_finding_text",
+                        "field_path": prefix,
+                        "expected": "nonempty_bounded_text",
+                        "actual_type": "Finding",
+                    },
                 )
         return result
 
@@ -1167,6 +1706,9 @@ class ReviewEngine:
                 status, Verdict.UNDETERMINED, error=err,
                 summary=report.summary, findings=report.findings,
                 coverage=report.coverage,
+                trusted_failure_diagnostic=self._trusted_failure_text(
+                    err, session
+                ),
             )
             return updated
 
@@ -1261,8 +1803,14 @@ class ReviewEngine:
 
     @classmethod
     def _check_bounds(cls, review: ReviewInput) -> None:
-        def incomplete(msg: str) -> ReviewError:
-            return ReviewError(msg, stage="context", status=ExecutionStatus.INCOMPLETE)
+        def incomplete(msg, diag_extra=None):
+            # type: (str, Optional[Dict[str, Any]]) -> ReviewError
+            return ReviewError(
+                msg,
+                stage="context",
+                status=ExecutionStatus.INCOMPLETE,
+                diag_extra=diag_extra,
+            )
 
         try:
             title_len = len(review.title)
@@ -1274,48 +1822,140 @@ class ReviewEngine:
             err.__cause__ = exc
             raise err from exc
         if title_len > MAX_TITLE_CHARS:
-            raise incomplete("PR title exceeds the review bound; not truncated")
+            raise incomplete(
+                "fixed_input_bound: PR title exceeds the review bound; "
+                "not truncated (actual_chars={0} limit_chars={1})".format(
+                    title_len, MAX_TITLE_CHARS
+                ),
+                {
+                    "bound_kind": "fixed_input",
+                    "bound_name": "title_chars",
+                    "actual_chars": title_len,
+                    "limit_chars": MAX_TITLE_CHARS,
+                },
+            )
         if description_len > MAX_DESCRIPTION_BYTES:
-            raise incomplete("PR description exceeds the review bound; not truncated")
+            raise incomplete(
+                "fixed_input_bound: PR description exceeds the review bound; "
+                "not truncated (actual_bytes={0} limit_bytes={1})".format(
+                    description_len, MAX_DESCRIPTION_BYTES
+                ),
+                {
+                    "bound_kind": "fixed_input",
+                    "bound_name": "description_bytes",
+                    "actual_bytes": description_len,
+                    "limit_bytes": MAX_DESCRIPTION_BYTES,
+                },
+            )
         if requirements_len > MAX_DESCRIPTION_BYTES:
-            raise incomplete("requirements exceed the review bound; not truncated")
+            raise incomplete(
+                "fixed_input_bound: requirements exceed the review bound; "
+                "not truncated (actual_bytes={0} limit_bytes={1})".format(
+                    requirements_len, MAX_DESCRIPTION_BYTES
+                ),
+                {
+                    "bound_kind": "fixed_input",
+                    "bound_name": "requirements_bytes",
+                    "actual_bytes": requirements_len,
+                    "limit_bytes": MAX_DESCRIPTION_BYTES,
+                },
+            )
         # OAR-04 evidence gate, before any LLM call.
         if review.diff_truncated:
-            raise incomplete("diff evidence is truncated; coverage incomplete")
+            raise incomplete(
+                "evidence: diff evidence is truncated; coverage incomplete",
+                {"bound_kind": "evidence", "bound_name": "diff_truncated"},
+            )
         if not review.diff_complete:
             raise incomplete(
-                "diff completeness evidence is missing or incomplete "
-                f"(source: {review.diff_evidence_source or 'unlabelled'})"
+                "evidence: diff completeness evidence is missing or incomplete "
+                "(source: {0})".format(
+                    review.diff_evidence_source or "unlabelled"
+                ),
+                {"bound_kind": "evidence", "bound_name": "diff_complete"},
             )
         if review.diff_empty or not review.diff.strip():
-            raise incomplete("diff is empty; coverage cannot be established")
+            raise incomplete(
+                "evidence: diff is empty; coverage cannot be established",
+                {"bound_kind": "evidence", "bound_name": "diff_empty"},
+            )
         # A completeness claim needs explicit provenance and size.
         if not review.diff_evidence_source.strip():
             raise incomplete(
-                "diff completeness claim has no explicit evidence source"
+                "evidence: diff completeness claim has no explicit "
+                "evidence source",
+                {"bound_kind": "evidence", "bound_name": "diff_evidence_source"},
             )
         if review.diff_byte_length is None:
             raise incomplete(
-                "diff completeness claim has no explicit byte length"
+                "evidence: diff completeness claim has no explicit byte length",
+                {"bound_kind": "evidence", "bound_name": "diff_byte_length"},
             )
         if review.diff_byte_length != diff_len:
-            raise incomplete("diff byte length does not match diff evidence")
+            raise incomplete(
+                "evidence: diff byte length does not match diff evidence "
+                "(claimed={0} actual_bytes={1})".format(
+                    review.diff_byte_length, diff_len
+                ),
+                {
+                    "bound_kind": "evidence",
+                    "bound_name": "diff_byte_length_mismatch",
+                    "actual_bytes": diff_len,
+                    "limit_bytes": review.diff_byte_length,
+                },
+            )
         if diff_len > MAX_DIFF_BYTES:
-            raise incomplete("diff exceeds the review bound; not truncated")
+            raise incomplete(
+                "fixed_input_bound: diff exceeds the review bound; not "
+                "truncated (actual_bytes={0} limit_bytes={1})".format(
+                    diff_len, MAX_DIFF_BYTES
+                ),
+                {
+                    "bound_kind": "fixed_input",
+                    "bound_name": "diff_bytes",
+                    "actual_bytes": diff_len,
+                    "limit_bytes": MAX_DIFF_BYTES,
+                },
+            )
         if not review.changed_paths:
             raise incomplete(
-                "changed paths are empty; finding paths cannot be verified"
+                "evidence: changed paths are empty; finding paths cannot "
+                "be verified",
+                {"bound_kind": "evidence", "bound_name": "changed_paths"},
             )
         if len(review.changed_paths) > MAX_CHANGED_PATHS:
-            raise incomplete("changed path count exceeds the review bound")
+            raise incomplete(
+                "fixed_input_bound: changed path count exceeds the review "
+                "bound (actual_count={0} limit_count={1})".format(
+                    len(review.changed_paths), MAX_CHANGED_PATHS
+                ),
+                {
+                    "bound_kind": "fixed_input",
+                    "bound_name": "changed_paths",
+                    "actual_count": len(review.changed_paths),
+                    "limit_count": MAX_CHANGED_PATHS,
+                },
+            )
         try:
             paths_bytes = sum(len(p.encode("utf-8")) for p in review.changed_paths)
         except UnicodeEncodeError as exc:
             err = ReviewError("changed paths are not encodable text", stage="context")
             err.__cause__ = exc
             raise err from exc
-        if paths_bytes > MAX_PROMPT_BYTES // 2:
-            raise incomplete("changed paths exceed the aggregate review bound")
+        paths_limit = MAX_PROMPT_BYTES // 2
+        if paths_bytes > paths_limit:
+            raise incomplete(
+                "fixed_input_bound: changed paths exceed the aggregate "
+                "review bound (actual_bytes={0} limit_bytes={1})".format(
+                    paths_bytes, paths_limit
+                ),
+                {
+                    "bound_kind": "fixed_input",
+                    "bound_name": "changed_paths_bytes",
+                    "actual_bytes": paths_bytes,
+                    "limit_bytes": paths_limit,
+                },
+            )
 
     def _load_knowledge(self, review: ReviewInput) -> Tuple[KnowledgeItem, ...]:
         try:
@@ -1323,9 +1963,18 @@ class ReviewEngine:
             items = tuple(raw)
             if len(items) > MAX_KNOWLEDGE_ITEMS:
                 raise ReviewError(
-                    "knowledge item count exceeds the review bound",
+                    "fixed_input_bound: knowledge item count exceeds the "
+                    "review bound (actual_count={0} limit_count={1})".format(
+                        len(items), MAX_KNOWLEDGE_ITEMS
+                    ),
                     stage="knowledge",
                     status=ExecutionStatus.INCOMPLETE,
+                    diag_extra={
+                        "bound_kind": "fixed_input",
+                        "bound_name": "knowledge_items",
+                        "actual_count": len(items),
+                        "limit_count": MAX_KNOWLEDGE_ITEMS,
+                    },
                 )
             total = 0
             for item in items:
@@ -1363,17 +2012,66 @@ class ReviewEngine:
                 path = getattr(exc, "path", "") or ""
                 message = str(exc)
                 if path and path not in message:
-                    message = f"{message} (path={path})"
+                    message = "{0} (path={1})".format(message, path)
+                if stage == "budget" and not message.startswith(
+                    "adaptive_budget:"
+                ):
+                    message = "adaptive_budget: {0}".format(message)
+                est_in = getattr(exc, "estimated_input_tokens", None)
+                est_man = getattr(exc, "estimated_mandatory_tokens", None)
+                if (
+                    isinstance(est_in, int)
+                    and not isinstance(est_in, bool)
+                    and est_in >= 0
+                ):
+                    self._record_budget_plan(
+                        est_in,
+                        self._context_limit_tokens,
+                        pruned_optional=False,
+                        estimated_mandatory_tokens=(
+                            est_man
+                            if (
+                                isinstance(est_man, int)
+                                and not isinstance(est_man, bool)
+                                and est_man >= 0
+                            )
+                            else None
+                        ),
+                    )
+                elif (
+                    isinstance(est_man, int)
+                    and not isinstance(est_man, bool)
+                    and est_man >= 0
+                ):
+                    self._last_mandatory_estimate = est_man
                 raise ReviewError(
-                    message, stage=stage, status=status
+                    message,
+                    stage=stage,
+                    status=status,
+                    diag_extra={
+                        "bound_kind": (
+                            "adaptive_budget"
+                            if stage == "budget"
+                            else "knowledge"
+                        )
+                    },
                 ) from exc
             # Includes encoding failures (surrogates) during processing.
             raise self._normalize(exc, stage="knowledge") from exc
         if total > MAX_KNOWLEDGE_BYTES:
             raise ReviewError(
-                "knowledge exceeds the review bound; not truncated",
+                "fixed_input_bound: knowledge exceeds the review bound; "
+                "not truncated (actual_bytes={0} limit_bytes={1})".format(
+                    total, MAX_KNOWLEDGE_BYTES
+                ),
                 stage="knowledge",
                 status=ExecutionStatus.INCOMPLETE,
+                diag_extra={
+                    "bound_kind": "fixed_input",
+                    "bound_name": "knowledge_bytes",
+                    "actual_bytes": total,
+                    "limit_bytes": MAX_KNOWLEDGE_BYTES,
+                },
             )
         return items
 
@@ -1432,16 +2130,20 @@ class ReviewEngine:
                     drop_idx = i
                     break
             if drop_idx is None:
+                # Remaining items are all mandatory at this point.
                 self._record_budget_plan(
                     size,
                     context_limit_tokens,
                     pruned_optional=bool(trimmed),
+                    estimated_mandatory_tokens=size,
                 )
                 raise ReviewError(
-                    "aggregate prompt exceeds the configured context "
-                    "limit (conservative byte bound); not truncated",
+                    "adaptive_budget: aggregate prompt exceeds the "
+                    "configured context limit (conservative byte bound); "
+                    "not truncated",
                     stage="context",
                     status=ExecutionStatus.INCOMPLETE,
+                    diag_extra={"bound_kind": "adaptive_budget"},
                 )
             dropped = items.pop(drop_idx)
             trimmed.append("{0}:budget".format(dropped.name))
@@ -1452,9 +2154,17 @@ class ReviewEngine:
         prompt_bytes,  # type: int
         context_limit_tokens,  # type: Optional[int]
         pruned_optional=False,  # type: bool
+        estimated_mandatory_tokens=None,  # type: Optional[int]
     ):
         # type: (...) -> None
         """Store adaptive plan for diagnostics, including overflow cases."""
+        if (
+            estimated_mandatory_tokens is not None
+            and not isinstance(estimated_mandatory_tokens, bool)
+            and isinstance(estimated_mandatory_tokens, int)
+            and estimated_mandatory_tokens >= 0
+        ):
+            self._last_mandatory_estimate = estimated_mandatory_tokens
         if (
             context_limit_tokens is None
             or self._safety_margin_ratio is None
@@ -1519,10 +2229,19 @@ class ReviewEngine:
             raise err from exc
         if prompt_bytes > MAX_PROMPT_BYTES:
             raise ReviewError(
-                "aggregate serialized prompt exceeds the review bound; "
-                "not truncated",
+                "fixed_input_bound: aggregate serialized prompt exceeds "
+                "the review bound; not truncated "
+                "(actual_bytes={0} limit_bytes={1})".format(
+                    prompt_bytes, MAX_PROMPT_BYTES
+                ),
                 stage="context",
                 status=ExecutionStatus.INCOMPLETE,
+                diag_extra={
+                    "bound_kind": "fixed_input",
+                    "bound_name": "prompt_bytes",
+                    "actual_bytes": prompt_bytes,
+                    "limit_bytes": MAX_PROMPT_BYTES,
+                },
             )
         if context_limit_tokens is not None:
             if (
@@ -1536,10 +2255,17 @@ class ReviewEngine:
             # Record plan before fit/raise so overflow diagnostics include
             # effective context, margin and omission flags.
             pruned = bool(getattr(self, "_pruned_optional", False))
+            mandatory_bytes = None  # type: Optional[int]
+            try:
+                mandatory_only = tuple(k for k in knowledge if k.mandatory)
+                mandatory_bytes = measure_prompt_bytes(review, mandatory_only)
+            except (UnicodeEncodeError, ValueError, TypeError):
+                mandatory_bytes = None
             self._record_budget_plan(
                 prompt_bytes,
                 context_limit_tokens,
                 pruned_optional=pruned,
+                estimated_mandatory_tokens=mandatory_bytes,
             )
             if not prompt_fits_context(
                 prompt_bytes,
@@ -1547,9 +2273,11 @@ class ReviewEngine:
                 **self._context_kwargs()
             ):
                 raise ReviewError(
-                    "aggregate prompt exceeds the configured context "
-                    "limit (conservative byte bound); not truncated",
+                    "adaptive_budget: aggregate prompt exceeds the "
+                    "configured context limit (conservative byte bound); "
+                    "not truncated",
                     stage="context",
                     status=ExecutionStatus.INCOMPLETE,
+                    diag_extra={"bound_kind": "adaptive_budget"},
                 )
         return prompt

@@ -115,15 +115,25 @@ OAR-11 expanded `oar doctor` into a host suite. The LLM check still uses
 this adapter:
 
 ```sh
-oar doctor                 # prereq + config + llm mock + onedev skip
+oar doctor --llm mock      # offline/CI: prereq + config + mock llm + onedev skip
 oar doctor --llm mock --check llm --model deepseek
-oar doctor                  # default --llm live; fails closed: mode=unverified
+oar doctor                 # default --llm live (consumes tokens)
+oar doctor --debug         # trusted local traceback chains (redacted)
 ```
 
-The LLM check sends one synthetic ping (mock) and reports mode/detail.
-A mock/simulated result proves only the interface; live acceptance
-requires the verified gateway. A blank `--model` is a clean CLI error
-(exit 2). See [install.md](install.md) and [troubleshooting.md](troubleshooting.md).
+The LLM check sends **one** synthetic ping and uses a bounded model-aware
+`max_tokens` budget: `min(2048, configured max_output_tokens)` (not a
+hardcoded 16). Length/`finish_reason=length` fails closed with no
+retry/fallback; review-engine budgets are unchanged. Doctor output reports
+effective `request_max_tokens`, actual model, finish reason, and usage
+when supplied. Transport/parse failures include trusted local diagnostics
+(endpoint/method/status/TLS, redacted cause chain; optional `--debug`
+traceback) and never Authorization, API keys, or raw payloads.
+
+A mock/simulated result proves only the interface. A successful live
+transport probe is **not** full gateway contract acceptance (#13). A blank
+`--model` is a clean CLI error (exit 2). See [install.md](install.md) and
+[troubleshooting.md](troubleshooting.md).
 
 ## CLI review vs live adapter (#33 / #13)
 

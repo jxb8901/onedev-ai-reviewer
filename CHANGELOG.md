@@ -39,6 +39,21 @@ Foundation work toward v0.1.0-rc1 (issues #12 / OAR-11, #29 runtime baseline).
   with `requestId`/`userId`/`content` and no intervening identity
   reads for OneDev 16.5.8 (#33 operator write-contract finding).
 
+### Fixed
+
+- OneDev 16.5.8 version endpoints: accept bare version text and JSON
+  string; reject HTML/empty/malformed/unexpected JSON types; keep strict
+  JSON for all other APIs (#32).
+- Doctor/OneDev/LLM trusted diagnostics: method/path/URL, HTTP status,
+  Content-Type, TLS settings, redacted cause chains; optional `--debug`
+  traceback; no credential/body leakage (#32).
+- Doctor LLM probe budget: `min(2048, configured max_output_tokens)`, one
+  request, fail closed on length; report effective max_tokens / model /
+  finish_reason / usage; live probe success ≠ contract acceptance (#32).
+- PR resolve query uses direct `group/project#N` reference syntax with
+  uniqueness and identity validation; UI number stays CLI input; internal
+  id used for `/pulls/{id}` (#32).
+
 ### Notes
 
 - Formal GitHub prerelease `v0.1.0-rc1` waits until blocking fixes

@@ -51,11 +51,11 @@ Since OneDev 7.8.0 the REST prefix is `/~api` (not `/api`).
 
 | Concern | Method | Path (under `/~api`) | Notes |
 |---|---|---|---|
-| Server version (16.5.8) | GET | `/version/server` | `VersionResource` in 16.5.8 |
+| Server version (16.5.8) | GET | `/version/server` | May return bare text `16.5.8` or a JSON string; other APIs stay strict JSON |
 | Server version (17.x help) | GET | `/server/version` | Probe also tries this; do not assume equivalence |
 | Project id by path | GET | `/projects/ids/{path}` | Path may contain `/` |
 | Project | GET | `/projects/{projectId}` | |
-| Query PRs | GET | `/pulls?query=&offset=&count=` | Number query resolves UI number → id |
+| Query PRs | GET | `/pulls?query=&offset=&count=` | Direct PR reference `group/project#N` resolves UI number → internal id |
 | PR | GET | `/pulls/{requestId}` | Internal id ≠ UI number |
 | PR updates (SHAs) | GET | `/pulls/{requestId}/updates` | `headCommitHash`, `targetHeadCommitHash` |
 | Merge preview | GET | `/pulls/{requestId}/merge-preview` | May be null |
@@ -71,13 +71,22 @@ Since OneDev 7.8.0 the REST prefix is `/~api` (not `/api`).
 
 ### Resolving project / PR numbers
 
-Pull request **id** differs from pull request **number**. 16.5.8 help:
+Pull request **id** differs from pull request **number**. CLI input remains
+the UI number; `/pulls/{id}` paths must use the resolved internal id.
+
+On OneDev 16.5.8 Community, the working query grammar for resolve is the
+direct PR reference (operator-verified):
 
 ```text
-"Number" is "path/to/project#100"
+path/to/project#100
 ```
 
-or project-key form `"Number" is "PROJECTKEY-100"`.
+The older help form `"Number" is "path/to/project#100"` returned HTTP 406
+(and later 503) in enterprise acceptance and is **not** used. OAR encodes
+the direct reference once, requires a unique match, validates returned
+`number` / optional `targetProjectId`, and does not fall back or retry.
+Trusted local diagnostics may include the redacted query string and HTTP
+status; a lone 503 does not prove grammar failure.
 
 ### Commit identity mapping (provisional historical candidates)
 

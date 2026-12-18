@@ -87,3 +87,15 @@ OneDev, Git and LLM adapters already attach stage / HTTP / request
 metadata on their errors. `DiagnosticSession.record_exception()` reads
 those attributes and optional `public_dict()` allowlists when present.
 Full orchestrator wiring arrives with the review engine (OAR-07).
+
+### Doctor / OneDev / LLM trusted local diagnostics (#32)
+
+`oar doctor --connect` and LLM probe failures emit concise trusted local
+lines: request method/path (and URL when known), HTTP status, Content-Type,
+TLS verify/CA/security level, error message, and a redacted cause-type
+chain. `oar doctor --debug` adds a full redacted traceback chain.
+Credentials, `Authorization`, API keys, and raw request/response bodies
+are never included. Public `public_dict()` views stay allowlisted and lean.
+
+Version endpoints alone may accept bare version text or a JSON string;
+all other OneDev APIs keep the strict JSON contract.

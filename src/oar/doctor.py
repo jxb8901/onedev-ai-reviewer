@@ -9,8 +9,7 @@ API contracts beyond the provisional probe surfaces.
 
 ``--connect`` with missing credentials fails closed (does not skip).
 Selecting the ``llm`` check always resolves trusted config / model alias
-so disabled or unknown aliases cannot be bypassed. Coordinate deeper
-OneDev version/diagnostic fixes with #32 (not duplicated here).
+so disabled or unknown aliases cannot be bypassed.
 """
 
 
@@ -28,9 +27,11 @@ from oar.clients.onedev import (
     OneDevClientConfig,
     OneDevCredentials,
     OneDevError,
+    format_onedev_diagnostic,
 )
 from oar.clients.onedev_probe import ENV_BASE_URL, ENV_TOKEN, ENV_USER
 from oar.config import Config, ConfigError, load_config, resolve_model
+from oar.diagnostics import expand_credential_secrets
 from oar.llm import MockLLMClient, build_openai_client, doctor_probe
 
 # Approved baseline: RHEL 8.10 / CPython 3.6.8 (OAR-29 / ADR-018).
@@ -75,7 +76,8 @@ class DoctorSuiteReport:
         lines.extend(c.render() for c in self.checks)
         lines.append(
             "note: mock/offline evidence unless a live check is explicitly "
-            "requested and labelled; gateway protocol remains unverified"
+            "requested and labelled; a successful live transport probe is "
+            "not full OneDev/gateway contract acceptance (#13)"
         )
         return "\n".join(lines)
 
@@ -197,28 +199,113 @@ def check_config(
     return CheckResult("config", True, detail), config, selected.alias
 
 
+def _llm_check_detail(report, secrets_list=None):
+    # type: (Any, Optional[Sequence[str]]) -> str
+    """Format doctor probe fields for the llm check line.
+
+    Known secrets are redacted before display escaping/truncation.
+    Prompt and completion usage are exposed when present; live probes without
+    usage metadata report unavailable rather than omitting the fields.
+    """
+    from oar.diagnostics import public_identifier, redact_known, safe_message
+
+    # Prefer explicit caller secrets; fall back to DoctorReport._secrets so
+    # probe-time credentials still redact before display escape/truncation.
+    combined = []
+    seen = set()
+    for source in (secrets_list or (), getattr(report, "_secrets", ()) or ()):
+        for item in source:
+            if isinstance(item, str) and item and item not in seen:
+                seen.add(item)
+                combined.append(item)
+    secrets = tuple(combined)
+    bits = [
+        "mode={0}".format(report.mode),
+        safe_message(report.detail, secrets_list=secrets, limit=240),
+        "request_max_tokens={0}".format(report.request_max_tokens),
+    ]
+    actual_model = public_identifier(
+        report.actual_model, secrets_list=secrets
+    )
+    if actual_model:
+        bits.append("actual_model={0}".format(actual_model))
+    request_id = public_identifier(
+        report.request_id, secrets_list=secrets
+    )
+    if request_id:
+        bits.append("request_id={0}".format(request_id))
+    if report.http_status is not None:
+        bits.append("http_status={0}".format(report.http_status))
+    finish_reason = public_identifier(
+        report.finish_reason, secrets_list=secrets
+    )
+    if finish_reason:
+        bits.append("finish_reason={0}".format(finish_reason))
+    if report.latency_ms is not None:
+        bits.append("latency_ms={0}".format(report.latency_ms))
+    if report.usage.total_tokens is not None:
+        bits.append("usage_total_tokens={0}".format(report.usage.total_tokens))
+        if report.usage.prompt_tokens is not None:
+            bits.append(
+                "usage_prompt_tokens={0}".format(report.usage.prompt_tokens)
+            )
+        if report.usage.completion_tokens is not None:
+            bits.append(
+                "usage_completion_tokens={0}".format(
+                    report.usage.completion_tokens
+                )
+            )
+    elif report.mode == "live":
+        bits.append("usage_total_tokens=unavailable")
+        bits.append("usage_prompt_tokens=unavailable")
+        bits.append("usage_completion_tokens=unavailable")
+    bits.append(
+        "reasoning_present={0}".format(
+            "true" if report.reasoning_present else "false"
+        )
+    )
+    if report.trusted_diagnostic and not report.ok:
+        bits.append(
+            redact_known(
+                report.trusted_diagnostic.replace("\n", " | "),
+                secrets_list=secrets,
+            )
+        )
+    return " ".join(bits)
+
+
 def check_llm(
-    *,
     mode,  # type: str
     model_alias,  # type: str
     config=None,  # type: Optional[Config]
     environ=None,  # type: Optional[Mapping[str, str]]
     opener=None,  # type: Optional[Any]
+    debug=False,  # type: bool
 ):
     # type: (...) -> CheckResult
     """LLM doctor check. Live is the default (#33); mock is explicit-only.
 
     Live performs one real synthetic ping via the configured OpenAI-
     compatible adapter (independent of OneDev/Git). No silent fallback
-    to mock. CI/offline suites must pass ``mode=\"mock\"``.
+    to mock. CI/offline suites must pass ``mode=\"mock\"``. Doctor probe
+    uses a bounded model-aware ``max_tokens`` budget (#32).
     """
+    max_out = None  # type: Optional[int]
+    if config is not None:
+        configured = config.models.get(model_alias)
+        if configured is not None and getattr(
+            configured, "max_output_tokens", None
+        ):
+            max_out = configured.max_output_tokens
+
     if mode == "mock":
-        report = doctor_probe(MockLLMClient(), model=model_alias)
-        return CheckResult(
-            "llm",
-            report.ok,
-            "mode={0} {1}".format(report.mode, report.detail),
+        report = doctor_probe(
+            MockLLMClient(),
+            model=model_alias,
+            max_output_tokens=max_out,
+            debug=debug,
         )
+        return CheckResult("llm", report.ok, _llm_check_detail(report))
     if mode != "live":
         return CheckResult(
             "llm",
@@ -240,6 +327,11 @@ def check_llm(
                 model_alias
             ),
         )
+    env = environ if environ is not None else os.environ
+    api_key = ""
+    if model.api_key_env:
+        api_key = (env.get(model.api_key_env) or "").strip()
+    llm_secrets = expand_credential_secrets(api_key=api_key)
     try:
         client = build_openai_client(
             model, config.tls, environ=environ, opener=opener
@@ -250,23 +342,17 @@ def check_llm(
             False,
             "mode=live credentials/config failed: {0}".format(exc),
         )
-    report = doctor_probe(client, model=model_alias)
-    bits = ["mode={0}".format(report.mode), report.detail]
-    if report.actual_model:
-        bits.append("actual_model={0}".format(report.actual_model))
-    if report.request_id:
-        bits.append("request_id={0}".format(report.request_id))
-    if report.http_status is not None:
-        bits.append("http_status={0}".format(report.http_status))
-    if report.finish_reason:
-        bits.append("finish_reason={0}".format(report.finish_reason))
-    if report.latency_ms is not None:
-        bits.append("latency_ms={0}".format(report.latency_ms))
-    if report.usage.total_tokens is not None:
-        bits.append("usage_total_tokens={0}".format(report.usage.total_tokens))
-    else:
-        bits.append("usage_total_tokens=unavailable")
-    return CheckResult("llm", report.ok, " ".join(bits))
+    report = doctor_probe(
+        client,
+        model=model_alias,
+        max_output_tokens=max_out,
+        debug=debug,
+    )
+    return CheckResult(
+        "llm",
+        report.ok,
+        _llm_check_detail(report, secrets_list=llm_secrets),
+    )
 
 
 def check_onedev(
@@ -274,6 +360,7 @@ def check_onedev(
     environ=None,  # type: Optional[Mapping[str, str]]
     timeout_s=15.0,  # type: float
     tls=None,  # type: Optional[Any]
+    debug=False,  # type: bool
 ):
     # type: (...) -> CheckResult
     """OneDev connectivity using provisional OAR-02 surfaces.
@@ -290,6 +377,7 @@ def check_onedev(
     user = (env.get(ENV_USER) or "").strip()
     token = (env.get(ENV_TOKEN) or "").strip()
     service_tls = tls if tls is not None else ServiceTlsConfig()
+    secrets = expand_credential_secrets(username=user, token=token)
     missing = [
         name
         for name, value in (
@@ -351,44 +439,64 @@ def check_onedev(
         )
         version_info = client.get_server_version()
     except OneDevError as exc:
+        diag = format_onedev_diagnostic(
+            exc, secrets_list=secrets, debug=debug
+        )
+        # Concise single-line check detail; full multiline stays in diag.
         public = exc.public_dict()
         return CheckResult(
             "onedev",
             False,
-            "connect failed "
-            "stage={0} http_status={1} error={2}".format(
+            "connect failed stage={0} http_status={1} error={2} "
+            "path={3} content_type={4} tls_verify={5} | {6}".format(
                 public.get("stage"),
                 public.get("http_status"),
                 public.get("error"),
+                public.get("path"),
+                public.get("content_type"),
+                onedev_settings.verify,
+                diag.replace("\n", " | "),
             ),
         )
     except (OSError, ValueError) as exc:
+        diag = format_onedev_diagnostic(
+            exc, secrets_list=secrets, debug=debug
+        )
         return CheckResult(
             "onedev",
             False,
-            "connect failed: {0}".format(type(exc).__name__),
+            "connect failed: {0} | {1}".format(
+                type(exc).__name__, diag.replace("\n", " | ")
+            ),
         )
-    _ = version_info
     detail = (
-        "server-version probe returned; treat as provisional evidence only "
-        "(OneDev contracts remain unverified for production)"
+        "server-version probe ok version={0} http_status=200 "
+        "tls_verify={1}; provisional evidence only — not full OneDev "
+        "contract acceptance".format(version_info, onedev_settings.verify)
     )
+    if onedev_settings.ca_file:
+        detail = detail + " ca_file={0}".format(onedev_settings.ca_file)
+    if onedev_settings.security_level is not None:
+        detail = detail + " tls_security_level={0}".format(
+            onedev_settings.security_level
+        )
     if warn_bits:
         detail = detail + " | WARN " + " | WARN ".join(warn_bits)
     return CheckResult("onedev", True, detail)
 
 
 def run_doctor_suite(
-    *,
-    checks: Sequence[str] = CHECK_NAMES,
-    config_path: Optional[str] = None,
-    explicit_model: Optional[str] = None,
-    llm_mode: str = "live",
-    connect_onedev: bool = False,
-    git_executable: str = "git",
-    environ: Optional[Mapping[str, str]] = None,
-    llm_opener: Optional[Any] = None,
-) -> DoctorSuiteReport:
+    checks=CHECK_NAMES,  # type: Sequence[str]
+    config_path=None,  # type: Optional[str]
+    explicit_model=None,  # type: Optional[str]
+    llm_mode="live",  # type: str
+    connect_onedev=False,  # type: bool
+    git_executable="git",  # type: str
+    environ=None,  # type: Optional[Mapping[str, str]]
+    llm_opener=None,  # type: Optional[Any]
+    debug=False,  # type: bool
+):
+    # type: (...) -> DoctorSuiteReport
     wanted = tuple(checks) if checks else CHECK_NAMES
     unknown = [name for name in wanted if name not in CHECK_NAMES]
     if unknown:
@@ -441,6 +549,7 @@ def run_doctor_suite(
                 config=loaded_config,
                 environ=environ,
                 opener=llm_opener,
+                debug=debug,
             )
         )
 
@@ -448,7 +557,10 @@ def run_doctor_suite(
         tls = loaded_config.tls if loaded_config is not None else None
         report.checks.append(
             check_onedev(
-                connect=connect_onedev, environ=environ, tls=tls
+                connect=connect_onedev,
+                environ=environ,
+                tls=tls,
+                debug=debug,
             )
         )
 
