@@ -2,10 +2,11 @@
 | Version | Scope |
 |---|---|
 | 0.1.0 | Foundation: CLI, OneDev/gateway probes, mock, Git diff, validation, summary, model alias, basic knowledge/budget, diagnostics, offline package/doctor, automated integration and RC, human acceptance |
+| 0.1.x | Optional bounded model capability probe (#30) |
 | 0.2.0 | Knowledge-aware: profiles, rules, optional AI selection POC, knowledge suggestions |
 | 0.3.0 | Memory-aware: local JSON, lifecycle, human decisions, shared model attribution |
 | 0.4.0 | Context-aware: requirements, changed files, bounded AI read-only expansion |
-| 0.5.0 | Advanced: chunking, cross-module review, incremental, inline comments |
+| 0.5.0 | Advanced: inline comments and cross-module review quality; chunking/incremental only if evidence warrants |
 | 0.6.0 | Automation: trusted CI, comment commands subject to feasibility, concurrency/staleness |
 | 0.7.0 | Quality and operations: benchmark, optional second opinion, upgrade/rollback/retention |
 | 1.0.0 | Production acceptance and security review |
@@ -24,3 +25,8 @@ Each subsequent version should provide a complete offline release package and co
 
 ## V0.1.0 runtime compatibility gate
 #29 coordinates runtime and transport compatibility across existing development issues; no duplicate implementation. Require Python 3.6.8 and maintained Python full synthetic tests, ordinary-user offline installation, independent HTTPS settings and single OpenAI-compatible adapter. RC must disclose missing test evidence; formal release requires #13 live Python integration and human approval.
+
+## Full-review-first and model budgets
+Full review is the default; add previous findings when memory is available and bounded read-only AI context expansion in 0.4.0. Keep budget/coverage checks; oversized reviews remain INCOMPLETE rather than silently dropping mandatory content. Chunking and incremental review are optional, evidence-driven enhancements, not V1 release prerequisites. Cross-module reasoning remains a full-review goal.
+Generic sample defaults (illustrative, not deployment claims): qwen server_context_limit=262144, context_length=131072; deepseek server_context_limit=1048576, context_length=262144; both max_output_tokens=16000 and safety_margin_ratio=0.15. The DeepSeek working target requires long-input validation; use 131072 or a lower validated budget until then. Reported limits are not verified usable capacity; never auto-increase. Use fictional model IDs and endpoints.
+Optional bounded capability probe #30 in 0.1.x; not a 0.1.0 gate.
