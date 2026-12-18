@@ -111,7 +111,8 @@ Human maintainer on the enterprise host:
 2. Verify actual OneDev and gateway contracts; record gaps back to #3/#4.
 3. Exercise both model aliases with live CLI dry-run and `--publish`,
    diagnostics, and at least five representative PRs.
-4. Never publish enterprise payloads to public GitHub.
+4. Verify default Traditional Chinese + English publication (#36), locale overrides and both bilingual modes; no duplicate findings or comments.
+5. Never publish enterprise payloads to public GitHub.
 
 Example live flags (operator fills trusted paths/config):
 
@@ -138,3 +139,6 @@ oar review --project group/name --pr-number 128 \
 | Package contains `.git` / `.env` | Fail the release; fix builder exclusions |
 
 No formal v0.1.0 until explicit human approval after #13.
+
+## Mandatory version-specific acceptance (#40)
+This guide is the reusable baseline, not a substitute for `docs/acceptance/<version>.md` shipped with every operator package. See [release acceptance policy](release-acceptance-policy.md). Each delivered fix or improvement receives a fresh immutable version and updated steps/checklist, actual results and human confirmation. Prior evidence requires explicit impact assessment.
