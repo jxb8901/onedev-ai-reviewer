@@ -135,4 +135,4 @@ verify the protocol. See [install.md](install.md) and
 [troubleshooting.md](troubleshooting.md).
 
 ## Planned review presentation configuration
-The following is approved design, not yet accepted by the current configuration parser. #36 (V0.1.0) adds optional `review.language` (`en`, `zh-CN`, `zh-TW`; default `en`), overridden by `oar review --language`. #37 (V0.2.0) adds optional `review.instructions_file` and `publication.template_file` (null defaults), plus project profiles. See [review presentation design](review-presentation.md).
+The following is approved design, not yet accepted by the current configuration parser. #36 (V0.1.0) adds optional `review.language` (`zh-TW-en`, `zh-CN-en`, `en`, `zh-CN`, `zh-TW`; default `zh-TW-en`, Traditional Chinese + English), overridden by `oar review --language`. #37 (V0.2.0) adds optional `review.instructions_file` and `publication.template_file` (null defaults), plus project profiles. See [review presentation design](review-presentation.md).
