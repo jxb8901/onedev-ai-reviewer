@@ -161,3 +161,6 @@ Until this succeeds on the internal 16.5.8 host, AGENTS.md still applies:
 | Mock HTTP success / 401 / 403 / 404 / timeout unit tests | Required; run in CI |
 | Internal 16.5.8 live probe | Not run in public CI; operator runs `onedev-probe` |
 | Verified production contract | Blocked on successful internal probe + human review |
+
+## Planned inline comment API feasibility (#43)
+Upstream [OD-3147](https://code.onedev.io/onedev/server/~issues/3147) is a lead that Code Comment CRUD endpoints were added in 16.8.0. Do not assume they exist in the internal 16.5.8 deployment. Inspect exact tagged source and verify supported endpoints, permissions, payload, commit/path/line-side anchors and receipts with a human-approved test PR before implementing native writes. #42 separately verifies supported navigation URLs. Unsupported native publication is BLOCKED; retain summary navigation and seek maintainer decision. Never use undocumented UI automation, database writes or automatic server upgrade.

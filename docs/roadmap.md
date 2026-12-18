@@ -3,10 +3,10 @@
 |---|---|
 | 0.1.0 | Foundation: CLI, OneDev/gateway probes, mock, Git diff, validation, summary, model alias, basic knowledge/budget, diagnostics, offline package/doctor, automated integration and RC, human acceptance |
 | 0.1.x | Optional bounded model capability probe (#30) |
-| 0.2.0 | Knowledge-aware: profiles, rules, optional AI selection POC, knowledge suggestions |
+| 0.2.0 | Inline review comments (P1, API-gated), verified code navigation, knowledge-aware profiles, rules, custom templates, optional AI selection POC, knowledge suggestions |
 | 0.3.0 | Memory-aware: local JSON, lifecycle, human decisions, shared model attribution |
 | 0.4.0 | Context-aware: requirements, changed files, bounded AI read-only expansion |
-| 0.5.0 | Advanced: inline comments and cross-module review quality; chunking/incremental only if evidence warrants |
+| 0.5.0 | Advanced: cross-module review quality; chunking/incremental only if evidence warrants |
 | 0.6.0 | Automation: trusted CI, comment commands subject to feasibility, concurrency/staleness |
 | 0.7.0 | Quality and operations: benchmark, optional second opinion, upgrade/rollback/retention |
 | 1.0.0 | Production acceptance and security review |
@@ -41,3 +41,6 @@ V0.1.0 #36: fixed Traditional Chinese + English review content and Markdown, wit
 
 ## Mandatory versioned acceptance delivery (#40)
 Every human acceptance iteration, including bugfixes/improvements, requires a unique immutable version, full offline package/checksum and matching `docs/acceptance/<version>.md`. Next handoff integrates #35 and #39 on main. See [release acceptance policy](release-acceptance-policy.md).
+
+## V0.2.0 inline review comments (approved P1)
+#42 Phase A: verified diff anchors and supported code navigation links in the existing bilingual summary. #43 Phase B: native OneDev inline comments only after the exact target REST contract is verified; OneDev 16.5.8 support is not established (upstream OD-3147 suggests 16.8.0). If unavailable, retain Phase A and seek a maintainer decision, not an undocumented workaround. Prioritize #42/#43 ahead of custom templates and knowledge suggestions (#37). No dependency on V0.3.0 memory or V0.4.0 context expansion. V0.1.0 acceptance remains unchanged. See [inline review design](inline-review.md).

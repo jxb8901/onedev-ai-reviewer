@@ -51,3 +51,6 @@ Optional bounded capability probe #30 in 0.1.x; not a 0.1.0 gate.
 
 ## Review presentation (approved, planned)
 #36 uses a single fixed Traditional Chinese + English prompt and bilingual Markdown renderer, without language selection without changing the canonical result schema or publication guards. #37 adds bounded external instructions and declarative Markdown templates in V0.2.0. See [review presentation design](review-presentation.md). No additional LLM calls or runtime dependencies.
+
+## V0.2.0 inline review (approved, planned)
+#42/#43 advance inline comments from V0.5.0. Derive and validate finding anchors against immutable Git diff evidence; retain unanchorable findings in the bilingual summary. Native publication is conditional on a verified supported OneDev API. Preserve dry-run, explicit write approval, single LLM request, coverage and freshness guards. Multi-write publication requires bounded plan, per-write freshness checks and per-item outcomes, with no blind retry or atomicity claim. No dependency on memory or new runtime framework. See [inline review design](inline-review.md).
