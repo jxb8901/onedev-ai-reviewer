@@ -95,23 +95,25 @@ classification by HTTP status / timeout type.
   body) -> receipt id`.
 - `MockTransport`: offline, records calls, optional injected error.
   All tests use this; there is no live evidence in this change.
-- `OneDevCommentTransport`: adapts the OAR-02 client's provisional
-  `create_pull_request_comment(request_id, content)` shape
-  (`POST /pull-request-comments`, body `requestId`/`content`, per
-  [onedev-api.md](onedev-api.md)). That shape is **unverified**
-  against an internal OneDev 16.5.8 instance. OneDev's internal
-  request id differs from the PR number, so the caller injects
-  `resolve_request_id(project, pr_number)`. Verify the endpoint,
-  permissions, comment size limit, and Markdown rendering with
-  `onedev-probe` on the internal host before any live use.
+- `OneDevCommentTransport`: adapts the OAR-02 client write path.
+  The review engine resolves authenticated `userId` via `GET /users/me`
+  **before** the final PR metadata / `ls-remote` freshness check, then
+  the transport issues a single
+  `create_pull_request_comment(request_id, content, user_id=...)`
+  (`POST /pull-request-comments` with `requestId`/`userId`/`content`,
+  per [onedev-api.md](onedev-api.md)) with no intervening identity
+  reads. Dry-run never calls `/users/me` or POST. No manual `userId`
+  config, persistent cache, or blind retry. OneDev's internal request
+  id differs from the PR number, so the caller injects
+  `resolve_request_id(project, pr_number)`.
 
 ## Limitations
 
-- No CLI wiring yet: the `review` CLI still fails closed on
-  `--publish`. Wiring needs trusted config for the OneDev connection,
-  request-id resolution, and credentials, which belongs with the
-  live-transport verification work; a preview-only CLI flag was
-  skipped to avoid `cli.py` churn against parallel issues.
+- Live CLI (#33) wires `OneDevCommentTransport` + `CommentPublisher`
+  for explicit `--publish`. Mock/simulated mode reports are refused
+  when the transport is `OneDevCommentTransport` (synthetic CLI never
+  publishes to OneDev). Enterprise comment create remains unverified
+  until #13.
 - No duplicate suppression beyond the marker: the publisher does not
   list existing comments (that read path is also unverified), so
   duplicate detection after an ambiguous failure is a manual,
@@ -119,6 +121,6 @@ classification by HTTP status / timeout type.
 - Escaping is conservative (e.g. `-`, `.`, `:` are escaped and render
   literally); OneDev's exact Markdown flavour is unverified, so
   rendering should be eyeballed on the internal instance.
-- The stale-SHA recheck remains the engine's job immediately before
-  `publish()`; the publisher itself refuses non-completed reports but
-  cannot re-read current SHAs.
+- Publish ordering on the live path: authenticated identity → final
+  stale/freshness check → single POST. The publisher itself refuses
+  non-completed reports but does not perform identity or SHA reads.

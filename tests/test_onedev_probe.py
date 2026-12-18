@@ -106,6 +106,11 @@ def _install_success_routes(router: Router) -> None:
     )
     router.add("GET", "/issues/100/links", json_response([]))
     router.add("GET", "/issues/100/pulls", json_response([{"id": 7}]))
+    router.add(
+        "GET",
+        "/users/me",
+        json_response({"id": 9, "name": "oar-bot"}),
+    )
     router.add("POST", "/pull-request-comments", json_response(55))
 
     comment_state = {"content": "OAR probe (synthetic)"}

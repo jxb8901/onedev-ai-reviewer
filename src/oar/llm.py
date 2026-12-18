@@ -840,8 +840,8 @@ class DoctorReport:
         elif self.mode == "live":
             lines.append(
                 "note: live probe transport success is not full gateway "
-                "contract acceptance; enterprise limits and schemas remain "
-                "unverified (#13)"
+                "contract acceptance (consumes tokens); enterprise limits "
+                "and schemas remain unverified (#13)"
             )
         return "\n".join(lines)
 

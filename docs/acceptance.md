@@ -1,4 +1,4 @@
-# Acceptance guide (OAR-11)
+# Acceptance guide (OAR-11 / #33)
 
 Distinguishes **mock / synthetic** automated evidence from **real
 internal** acceptance (#13). Mock results never claim verified OneDev or
@@ -18,16 +18,17 @@ PYTHONPATH=src python3 -m unittest discover -s tests -v
 # CI also runs the suite in an isolated Python 3.6 container; do not
 # substitute a syntax-only check if that gate is missing.
 
-# Host doctor (offline)
-PYTHONPATH=src python3 -m oar doctor
+# Host doctor (offline/CI: explicit mock; live is the default and fails closed)
+PYTHONPATH=src python3 -m oar doctor --llm mock
 # Expect: overall: ok; llm mode=mock; onedev skipped without credentials
 
 # Both model aliases (mock)
-PYTHONPATH=src python3 -m oar doctor --model qwen
-PYTHONPATH=src python3 -m oar doctor --check config --check llm --model deepseek
+PYTHONPATH=src python3 -m oar doctor --llm mock --model qwen
+PYTHONPATH=src python3 -m oar doctor --llm mock \
+  --check config --check llm --model deepseek
 
-# Synthetic dry-run review
-PYTHONPATH=src python3 -m oar review \
+# Synthetic dry-run review (explicit --mode mock; never publishes)
+PYTHONPATH=src python3 -m oar review --mode mock \
   --project group/name --pr-number 7 \
   --source-sha aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
   --target-sha bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb \
@@ -35,38 +36,55 @@ PYTHONPATH=src python3 -m oar review \
   --diff-file samples/acceptance/synthetic.patch \
   --changed-path app.py --diff-complete
 # Expect: status COMPLETED (or documented incomplete), published: false
+#         review_mode: synthetic
 
-# Explicit publish without OAR-09 publisher → fail closed
-PYTHONPATH=src python3 -m oar review ... --diff-complete --publish
-# Expect: non-zero; published: false (publisher not configured)
+# Synthetic --publish is refused (never write mock results to OneDev)
+PYTHONPATH=src python3 -m oar review --mode mock ... --diff-complete --publish
+# Expect: non-zero; refusing to publish synthetic/mock review results
+
+# Live CLI shape (default mode; enterprise host / #13 only — no real data):
+# oar review --project group/name --pr-number 128 \
+#   --repo /path/to/trusted/clone --config /etc/oar/config.json \
+#   --model deepseek
+# oar review ... --model deepseek --publish
 
 # Offline package build + exclusion checks (see tests/test_packaging.py)
 python3 packaging/build_offline_tarball.py --dist-dir /tmp/oar-dist-test
 ```
 
-Covered by `tests/test_acceptance.py` / `tests/test_packaging.py`:
+Covered by `tests/test_acceptance.py`, `tests/test_live_review_e2e.py`,
+`tests/test_packaging.py`:
 
 | Case | Evidence type |
 |---|---|
-| Dry-run end-to-end (qwen + deepseek) | mock |
-| Publish with injected mock publisher + fresh SHAs | mock |
-| Stale SHAs block publish | mock |
-| Invalid / timeout / truncated LLM output | mock |
-| Incomplete coverage → not success | mock |
-| Secret redaction in diagnostics | mock |
+| Dry-run end-to-end (qwen + deepseek) | mock / synthetic HTTP+Git |
+| Live CLI dry-run zero OneDev comment writes | synthetic HTTP+Git via CLI |
+| Live CLI `--publish` exactly one attributed comment (`requestId`/`userId`/`content`) | synthetic HTTP+Git via CLI |
+| Dry-run never calls `/users/me` or comment POST | synthetic HTTP+Git via CLI |
+| Missing/malformed `/users/me` refuses publish with zero writes | synthetic HTTP+Git via CLI |
+| Verified merge-base diff / identity mismatch fail-closed | synthetic HTTP+Git |
+| Stale source/target block publish | mock + synthetic HTTP+Git |
+| Invalid / timeout / truncated LLM output | mock + synthetic HTTP |
+| Mandatory overflow → INCOMPLETE, no LLM call | synthetic HTTP+Git |
+| Missing credentials fail closed | synthetic CLI |
+| Mock publish refused on OneDevCommentTransport | mock |
+| Ambiguous write: single attempt, no blind retry | synthetic HTTP |
+| Secret redaction in diagnostics | mock + synthetic |
 | Package allowlist / exclusions | offline filesystem |
 | Install/uninstall preserve external config | offline filesystem |
 
 ## RC preparation checklist (maintainer)
 
-1. Issues #2–#11 reviewed and merged (including publisher #10 / OAR-09).
-2. Local + CI synthetic suites green.
+1. Issues #2–#12 and #33 reviewed and merged; coordinate #32
+   (version/diagnostics) — do not duplicate its fix.
+2. Local + CI synthetic suites green on Python 3.6.8 and maintained
+   Python (including `tests/test_live_review_e2e.py`).
 3. Build `oar-0.1.0-rc1-linux.tar.gz` + SHA256 from a **clean** verified
    commit (`SOURCE_COMMIT` set; never `OAR_PACKAGE_ALLOW_DIRTY`); no
    production data in archive. Align archive version with runtime and the
    canonical OAR-08 prompt contract before tagging RC.
 4. Publish GitHub **prerelease** `v0.1.0-rc1` with archive, checksum, source
-   commit and this guide. Disclose live blockers.
+   commit and this guide. Disclose live blockers (#13, open #32 if any).
 5. Hand #13 to a human for internal acceptance — not a Codex coding task.
 
 `OAR_PACKAGE_ALLOW_DIRTY=1` is **test-only**: version token must contain
@@ -89,11 +107,22 @@ publication.
 Human maintainer on the enterprise host:
 
 1. Install from the RC tar.gz; run `oar doctor` and `oar doctor --connect`
-   with real OneDev credentials.
+   with real OneDev credentials (after #32 if version parsing still fails).
 2. Verify actual OneDev and gateway contracts; record gaps back to #3/#4.
-3. Exercise both model aliases, dry-run and publish, diagnostics.
-4. Review at least five representative PRs; never publish enterprise
-   payloads to public GitHub.
+3. Exercise both model aliases with live CLI dry-run and `--publish`,
+   diagnostics, and at least five representative PRs.
+4. Never publish enterprise payloads to public GitHub.
+
+Example live flags (operator fills trusted paths/config):
+
+```sh
+oar review --project group/name --pr-number 128 \
+  --repo /data/oar/cache/group-name --config /etc/oar/config.json \
+  --model deepseek
+oar review --project group/name --pr-number 128 \
+  --repo /data/oar/cache/group-name --config /etc/oar/config.json \
+  --model deepseek --publish
+```
 
 ## Failure handling
 
@@ -103,7 +132,9 @@ Human maintainer on the enterprise host:
 | `--llm live` exit 2 | Doctor live probe still fail-closed until
   verified gateway acceptance (#13); transport adapter exists (OAR-29) |
 | Python 3.6.8 full suite | Required synthetic gate (OAR-29); not syntax-only |
-| `--publish` fails closed | Expected until OAR-09 publisher is configured |
+| Python 3.6.15 (or other 3.6.x) local runs | Compatible for development; **RC/CI gate remains actual 3.6.8** |
+| Synthetic `--publish` refused | Expected (#33); use live mode for OneDev writes |
+| Live missing credentials | Set `OAR_ONEDEV_*` and model `api_key_env` |
 | Package contains `.git` / `.env` | Fail the release; fix builder exclusions |
 
 No formal v0.1.0 until explicit human approval after #13.

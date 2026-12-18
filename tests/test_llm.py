@@ -519,18 +519,20 @@ class DoctorTest(unittest.TestCase):
     def test_cli_doctor_mock_and_live(self):
         stdout = io.StringIO()
         with redirect_stdout(stdout):
-            self.assertEqual(main(["doctor"]), 0)
+            self.assertEqual(main(["doctor", "--llm", "mock"]), 0)
         self.assertIn("mode=mock", stdout.getvalue())
         self.assertIn("not full OneDev/gateway contract acceptance", stdout.getvalue())
         stdout = io.StringIO()
         with redirect_stdout(stdout):
-            self.assertEqual(main(["doctor", "--llm", "live"]), 2)
-        self.assertIn("mode=unverified", stdout.getvalue())
+            self.assertEqual(main(["doctor"]), 2)
+        text = stdout.getvalue()
+        self.assertIn("mode=live", text)
+        self.assertNotIn("mode=mock", text)
 
     def test_cli_doctor_blank_model_is_clean_error_exit_2(self):
         stdout, stderr = io.StringIO(), io.StringIO()
         with redirect_stdout(stdout), redirect_stderr(stderr):
-            self.assertEqual(main(["doctor", "--model", "  "]), 2)
+            self.assertEqual(main(["doctor", "--llm", "mock", "--model", "  "]), 2)
         combined = stdout.getvalue() + stderr.getvalue()
         self.assertIn("--model must not be empty", combined)
         self.assertNotIn("Traceback", combined)

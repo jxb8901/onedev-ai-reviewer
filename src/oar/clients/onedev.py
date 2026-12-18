@@ -1157,20 +1157,63 @@ class OneDevClient:
             for x in value
         ]
 
+    def get_authenticated_user_id(self) -> int:
+        """Resolve the authenticated account id via ``GET /users/me``.
+
+        OneDev 16.5.8 comment create requires a positive ``userId``. Call
+        this only on an explicit publish path (never dry-run). Fail closed
+        when the payload is missing or the id is not a positive integer.
+        """
+        value = self.request("GET", "/users/me", stage="onedev_users_me")
+        if not isinstance(value, dict):
+            raise OneDevError(
+                "Unexpected /users/me payload",
+                stage="onedev_users_me",
+                path="/users/me",
+            )
+        user_id = require_int_id(
+            value.get("id"),
+            stage="onedev_users_me",
+            path="/users/me",
+            field="id",
+        )
+        if user_id <= 0:
+            raise OneDevError(
+                "Malformed id: expected positive int id",
+                stage="onedev_users_me",
+                path="/users/me",
+            )
+        return user_id
+
     def create_pull_request_comment(
         self,
         request_id: int,
         content: str,
         *,
-        user_id: Optional[int] = None,
+        user_id: int,
     ) -> int:
         """Create a PR comment; returns new comment id.
 
-        Body shape is provisional (public help uses requestId/content/userId).
+        OneDev 16.5.8 requires ``requestId``, ``userId``, and ``content``.
+        ``user_id`` must be a positive integer from
+        :meth:`get_authenticated_user_id` (or an equivalent verified
+        identity); never invent or cache it across runs.
         """
-        body: Dict[str, Any] = {"requestId": request_id, "content": content}
-        if user_id is not None:
-            body["userId"] = user_id
+        if (
+            isinstance(user_id, bool)
+            or not isinstance(user_id, int)
+            or user_id <= 0
+        ):
+            raise OneDevError(
+                "Malformed userId: expected positive int id",
+                stage="onedev_pr_comment_create",
+                path="/pull-request-comments",
+            )
+        body: Dict[str, Any] = {
+            "requestId": request_id,
+            "userId": user_id,
+            "content": content,
+        }
         value = self.request(
             "POST",
             "/pull-request-comments",

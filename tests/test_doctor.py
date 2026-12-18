@@ -19,7 +19,7 @@ from oar.doctor import (
 
 class DoctorSuiteTests(unittest.TestCase):
     def test_default_suite_offline_ok(self) -> None:
-        report = run_doctor_suite()
+        report = run_doctor_suite(llm_mode="mock")
         self.assertTrue(report.ok)
         names = [c.name for c in report.checks]
         self.assertEqual(names, ["prereq", "config", "llm", "onedev"])
@@ -29,7 +29,17 @@ class DoctorSuiteTests(unittest.TestCase):
     def test_live_llm_fails_closed(self) -> None:
         report = run_doctor_suite(llm_mode="live", checks=("llm",))
         self.assertFalse(report.ok)
-        self.assertIn("mode=unverified", report.checks[0].detail)
+        detail = report.checks[0].detail
+        self.assertIn("mode=live", detail)
+        self.assertTrue(
+            "credentials/config failed" in detail or "unverified" in detail,
+            detail,
+        )
+
+    def test_suite_defaults_to_live_llm(self) -> None:
+        report = run_doctor_suite(checks=("llm",))
+        self.assertFalse(report.ok)
+        self.assertIn("mode=live", report.checks[0].detail)
 
     def test_prereq_missing_git(self) -> None:
         result = check_prerequisites(git_executable="oar-git-does-not-exist")
@@ -69,7 +79,9 @@ class DoctorSuiteTests(unittest.TestCase):
         self.assertIn("connect requested", result.detail)
 
     def test_check_llm_resolves_config_and_rejects_unknown(self) -> None:
-        report = run_doctor_suite(checks=("llm",), explicit_model="nope")
+        report = run_doctor_suite(
+            checks=("llm",), llm_mode="mock", explicit_model="nope"
+        )
         self.assertFalse(report.ok)
         detail = " ".join(c.detail for c in report.checks)
         self.assertIn("nope", detail)
@@ -90,6 +102,7 @@ class DoctorSuiteTests(unittest.TestCase):
             path.write_text(json.dumps(payload), encoding="utf-8")
             report = run_doctor_suite(
                 checks=("llm",),
+                llm_mode="mock",
                 config_path=str(path),
                 explicit_model="deepseek",
             )
@@ -102,7 +115,9 @@ class DoctorCliSuiteTests(unittest.TestCase):
     def test_check_filter_and_connect_flag(self) -> None:
         out, err = io.StringIO(), io.StringIO()
         with redirect_stdout(out), redirect_stderr(err):
-            code = main(["doctor", "--check", "prereq", "--check", "config"])
+            code = main(
+                ["doctor", "--llm", "mock", "--check", "prereq", "--check", "config"]
+            )
         self.assertEqual(code, 0)
         text = out.getvalue()
         self.assertIn("check prereq:", text)
@@ -123,7 +138,17 @@ class DoctorCliSuiteTests(unittest.TestCase):
             path.write_text(json.dumps(payload), encoding="utf-8")
             out = io.StringIO()
             with redirect_stdout(out):
-                code = main(["doctor", "--config", str(path), "--model", "deepseek"])
+                code = main(
+                    [
+                        "doctor",
+                        "--llm",
+                        "mock",
+                        "--config",
+                        str(path),
+                        "--model",
+                        "deepseek",
+                    ]
+                )
             self.assertEqual(code, 0)
             self.assertIn("alias=deepseek", out.getvalue())
 
@@ -142,14 +167,16 @@ class DoctorCliSuiteTests(unittest.TestCase):
             )
         }
         with redirect_stdout(out), mock.patch.dict(os.environ, env, clear=True):
-            code = main(["doctor", "--connect"])
+            code = main(["doctor", "--llm", "mock", "--connect"])
         self.assertNotEqual(code, 0)
         self.assertIn("connect requested", out.getvalue())
 
     def test_cli_check_llm_unknown_alias_exit_2(self) -> None:
         out = io.StringIO()
         with redirect_stdout(out):
-            code = main(["doctor", "--check", "llm", "--model", "nope"])
+            code = main(
+                ["doctor", "--llm", "mock", "--check", "llm", "--model", "nope"]
+            )
         self.assertEqual(code, 2)
         self.assertIn("nope", out.getvalue())
 
@@ -181,9 +208,18 @@ class DoctorCliSuiteTests(unittest.TestCase):
         self.assertIn("traceback:", result.detail)
 
     def test_doctor_reports_request_max_tokens(self) -> None:
-        report = run_doctor_suite(checks=("llm",))
+        report = run_doctor_suite(checks=("llm",), llm_mode="mock")
         self.assertTrue(report.ok)
         self.assertIn("request_max_tokens=", report.checks[0].detail)
+
+    def test_cli_doctor_default_llm_is_live(self) -> None:
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = main(["doctor", "--check", "llm"])
+        self.assertEqual(code, 2)
+        text = out.getvalue()
+        self.assertIn("mode=live", text)
+        self.assertNotIn("mode=mock", text)
 
 
 if __name__ == "__main__":

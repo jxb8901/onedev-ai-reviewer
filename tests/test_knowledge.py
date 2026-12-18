@@ -554,6 +554,8 @@ class CliKnowledgeTests(unittest.TestCase):
                 code = main(
                     [
                         "review",
+                        "--mode",
+                        "mock",
                         "--project",
                         "group/name",
                         "--pr-number",

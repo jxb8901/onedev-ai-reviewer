@@ -1,10 +1,11 @@
 """Host doctor: prerequisites, config, LLM and optional OneDev checks (OAR-11).
 
-Default checks stay offline (Python/Git, trusted config, mock LLM). Live
-gateway probes remain fail-closed and unverified. Optional OneDev
-connectivity uses the existing OAR-02 client only when credentials are
-explicitly present and ``--connect`` is requested; it never invents API
-contracts beyond the provisional probe surfaces.
+LLM probe defaults to **live** (one real synthetic ping via the configured
+OpenAI-compatible adapter). Offline/CI must pass ``--llm mock``; there is
+no silent fallback to mock. Live gateway protocol remains unverified until
+#13. Optional OneDev connectivity uses the existing OAR-02 client only when
+credentials are present and ``--connect`` is requested; it never invents
+API contracts beyond the provisional probe surfaces.
 
 ``--connect`` with missing credentials fails closed (does not skip).
 Selecting the ``llm`` check always resolves trusted config / model alias
@@ -30,7 +31,7 @@ from oar.clients.onedev import (
 )
 from oar.clients.onedev_probe import ENV_BASE_URL, ENV_TOKEN, ENV_USER
 from oar.config import Config, ConfigError, load_config, resolve_model
-from oar.llm import MockLLMClient, doctor_probe
+from oar.llm import MockLLMClient, build_openai_client, doctor_probe
 
 # Approved baseline: RHEL 8.10 / CPython 3.6.8 (OAR-29 / ADR-018).
 MIN_PYTHON = (3, 6)
@@ -197,48 +198,103 @@ def check_config(
     return CheckResult("config", True, detail), config, selected.alias
 
 
-def check_llm(
-    mode,  # type: str
-    model_alias,  # type: str
-    config=None,  # type: Optional[Config]
-    debug=False,  # type: bool
-):
-    # type: (...) -> CheckResult
-    """LLM doctor check.
-
-    Live mode remains fail-closed on main (#34 owns live CLI wiring).
-    Mock still exercises the model-aware doctor probe budget.
-    """
-    if mode == "live":
-        return CheckResult(
-            "llm",
-            False,
-            "mode=unverified gateway protocol, model IDs and limits are "
-            "not verified; live probe is disabled",
-        )
-    max_out = None  # type: Optional[int]
-    if config is not None:
-        model = config.models.get(model_alias)
-        if model is not None and getattr(model, "max_output_tokens", None):
-            max_out = model.max_output_tokens
-    report = doctor_probe(
-        MockLLMClient(),
-        model=model_alias,
-        max_output_tokens=max_out,
-        debug=debug,
-    )
+def _llm_check_detail(report):
+    # type: (Any) -> str
+    """Format doctor probe fields for the llm check line."""
     bits = [
         "mode={0}".format(report.mode),
         report.detail,
         "request_max_tokens={0}".format(report.request_max_tokens),
     ]
+    if report.actual_model:
+        bits.append("actual_model={0}".format(report.actual_model))
+    if report.request_id:
+        bits.append("request_id={0}".format(report.request_id))
+    if report.http_status is not None:
+        bits.append("http_status={0}".format(report.http_status))
     if report.finish_reason:
         bits.append("finish_reason={0}".format(report.finish_reason))
+    if report.latency_ms is not None:
+        bits.append("latency_ms={0}".format(report.latency_ms))
     if report.usage.total_tokens is not None:
         bits.append("usage_total_tokens={0}".format(report.usage.total_tokens))
+    elif report.mode == "live":
+        bits.append("usage_total_tokens=unavailable")
     if report.trusted_diagnostic and not report.ok:
         bits.append(report.trusted_diagnostic.replace("\n", " | "))
-    return CheckResult("llm", report.ok, " ".join(bits))
+    return " ".join(bits)
+
+
+def check_llm(
+    mode,  # type: str
+    model_alias,  # type: str
+    config=None,  # type: Optional[Config]
+    environ=None,  # type: Optional[Mapping[str, str]]
+    opener=None,  # type: Optional[Any]
+    debug=False,  # type: bool
+):
+    # type: (...) -> CheckResult
+    """LLM doctor check. Live is the default (#33); mock is explicit-only.
+
+    Live performs one real synthetic ping via the configured OpenAI-
+    compatible adapter (independent of OneDev/Git). No silent fallback
+    to mock. CI/offline suites must pass ``mode=\"mock\"``. Doctor probe
+    uses a bounded model-aware ``max_tokens`` budget (#32).
+    """
+    max_out = None  # type: Optional[int]
+    if config is not None:
+        configured = config.models.get(model_alias)
+        if configured is not None and getattr(
+            configured, "max_output_tokens", None
+        ):
+            max_out = configured.max_output_tokens
+
+    if mode == "mock":
+        report = doctor_probe(
+            MockLLMClient(),
+            model=model_alias,
+            max_output_tokens=max_out,
+            debug=debug,
+        )
+        return CheckResult("llm", report.ok, _llm_check_detail(report))
+    if mode != "live":
+        return CheckResult(
+            "llm",
+            False,
+            "unknown llm mode {0!r}; use live or mock".format(mode),
+        )
+    if config is None:
+        return CheckResult(
+            "llm",
+            False,
+            "mode=live requires trusted config for endpoint/credentials",
+        )
+    model = config.models.get(model_alias)
+    if model is None or not model.enabled:
+        return CheckResult(
+            "llm",
+            False,
+            "mode=live model alias {0!r} missing or disabled".format(
+                model_alias
+            ),
+        )
+    try:
+        client = build_openai_client(
+            model, config.tls, environ=environ, opener=opener
+        )
+    except ConfigError as exc:
+        return CheckResult(
+            "llm",
+            False,
+            "mode=live credentials/config failed: {0}".format(exc),
+        )
+    report = doctor_probe(
+        client,
+        model=model_alias,
+        max_output_tokens=max_out,
+        debug=debug,
+    )
+    return CheckResult("llm", report.ok, _llm_check_detail(report))
 
 
 def check_onedev(
@@ -375,10 +431,11 @@ def run_doctor_suite(
     checks=CHECK_NAMES,  # type: Sequence[str]
     config_path=None,  # type: Optional[str]
     explicit_model=None,  # type: Optional[str]
-    llm_mode="mock",  # type: str
+    llm_mode="live",  # type: str
     connect_onedev=False,  # type: bool
     git_executable="git",  # type: str
     environ=None,  # type: Optional[Mapping[str, str]]
+    llm_opener=None,  # type: Optional[Any]
     debug=False,  # type: bool
 ):
     # type: (...) -> DoctorSuiteReport
@@ -432,6 +489,8 @@ def run_doctor_suite(
                 mode=llm_mode,
                 model_alias=model_alias,
                 config=loaded_config,
+                environ=environ,
+                opener=llm_opener,
                 debug=debug,
             )
         )

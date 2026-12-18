@@ -75,7 +75,7 @@ class RecordingPublisher:
         self.calls: List[object]= []
         self.error = error
 
-    def publish(self, report: object) -> PublishReceipt:
+    def publish(self, report: object, user_id=None) -> PublishReceipt:
         self.calls.append(report)
         if self.error is not None:
             raise self.error
@@ -245,6 +245,7 @@ class ReviewCliTests(unittest.TestCase):
     def _args(self, diff_file: Path, *extra: str) -> List[str]:
         return [
             "review",
+            "--mode", "mock",
             "--project", "group/name",
             "--pr-number", "7",
             "--source-sha", SRC,
@@ -353,11 +354,11 @@ class ReviewP1RegressionTests(unittest.TestCase):
 
     def test_malformed_publisher_receipt_normalized(self) -> None:
         class BadReceipt:
-            def publish(self, report):
+            def publish(self, report, user_id=None):
                 return {"receipt": 1}
 
         class BadReceiptId:
-            def publish(self, report):
+            def publish(self, report, user_id=None):
                 return PublishReceipt(receipt_id="bad\nid")
 
         for publisher in (BadReceipt(), BadReceiptId()):
@@ -457,7 +458,7 @@ class ReviewP1RegressionTests(unittest.TestCase):
             diff_file = Path(tmp) / "diff.patch"
             diff_file.write_text(DIFF)
             args = [
-                "review", "--project", "group/name", "--pr-number", "7",
+                "review", "--mode", "mock", "--project", "group/name", "--pr-number", "7",
                 "--source-sha", SRC, "--target-sha", TGT,
                 "--merge-base-sha", BASE, "--diff-file", str(diff_file),
                 "--changed-path", "app.py",
@@ -619,7 +620,7 @@ class ReviewP25RegressionTests(unittest.TestCase):
         llm = MockLLMClient(content=result_json([FINDING]))
 
         class EchoingPublisher:
-            def publish(self, report: object) -> PublishReceipt:
+            def publish(self, report: object, user_id=None) -> PublishReceipt:
                 prompt = llm.requests[0].messages[1].content
                 raise RuntimeError(
                     f"boom secret={secret} prompt={prompt} "
@@ -665,7 +666,7 @@ class ReviewP25RegressionTests(unittest.TestCase):
     def test_empty_publication_receipt_id_rejected(self) -> None:
         for receipt_id in ("", "   "):
             class EmptyReceipt:
-                def publish(self, report: object) -> PublishReceipt:
+                def publish(self, report: object, user_id=None) -> PublishReceipt:
                     return PublishReceipt(receipt_id=receipt_id)
 
             engine = ReviewEngine(
