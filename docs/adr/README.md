@@ -81,7 +81,7 @@ Approved baseline; implementation details and feasibility remain subject to test
 ## ADR-012: Bounded context
 **Status:** Accepted
 
-**Decision:** Model limits, output reserve, mandatory context, manifest, optional evidence-driven chunking; incomplete if coverage insufficient.
+**Decision:** Model limits, output reserve, mandatory context, manifest, optional evidence-driven chunking; incomplete if coverage insufficient. Accepted adaptive per-request budget within trusted configured cap; see detailed policy below.
 
 **Consequence:** Keep the implementation within the approved baseline; verify relevant failure modes and document limitations before release.
 
@@ -136,5 +136,14 @@ Approved baseline; implementation details and feasibility remain subject to test
 
 ## Full-review-first and model budgets
 Full review is the default; add previous findings when memory is available and bounded read-only AI context expansion in 0.4.0. Keep budget/coverage checks; oversized reviews remain INCOMPLETE rather than silently dropping mandatory content. Chunking and incremental review are optional, evidence-driven enhancements, not V1 release prerequisites. Cross-module reasoning remains a full-review goal.
-Generic sample defaults (illustrative, not deployment claims): qwen server_context_limit=262144, context_length=131072; deepseek server_context_limit=1048576, context_length=262144; both max_output_tokens=16000 and safety_margin_ratio=0.15. The DeepSeek working target requires long-input validation; use 131072 or a lower validated budget until then. Reported limits are not verified usable capacity; never auto-increase. Use fictional model IDs and endpoints.
+Generic sample defaults (illustrative, not deployment claims): qwen server_context_limit=262144, context_length=131072; deepseek server_context_limit=1048576, context_length=262144; both max_output_tokens=16000 and safety_margin_ratio=0.15. The DeepSeek working target requires long-input validation; use 131072 or a lower validated budget until then. Reported limits are not verified usable capacity; never automatically increase configured limits. Per-request adaptive budgeting is allowed only within an explicitly configured, operator-validated cap. Use fictional model IDs and endpoints.
 Optional bounded capability probe #30 in 0.1.x; not a 0.1.0 gate.
+
+## Adaptive Context Budget (#29, ADR-012)
+
+- Optional per-model max_context_length defaults to context_length (disabled expansion). Optional server_context_limit is a reported ceiling, not verified usable capacity. Validate positive integer limits, context_length <= max_context_length <= server_context_limit when supplied, finite 0 <= safety_margin_ratio < 1, positive output reserve and positive base input budget. Reject invalid configuration.
+- Generic sample max_context_length: qwen 196608, deepseek 524288. These are illustrative targets; operators must lower or omit the cap until long-input validation permits it. No private deployment identifiers.
+- Before each already-planned LLM call, estimate the complete serialized message context (including mandatory and selected optional content, template overhead allowance). Let P be estimated input, O output/reasoning reserve, r safety margin. Choose the smallest integer C >= context_length satisfying P + O + ceil(C*r) <= C, bounded by max_context_length. Equivalently C=max(context_length, ceil((P+O)/(1-r))) with exact rounding verification. Use consistent decimal/integer rounding at boundaries. No tiered expansion, extra LLM calls, retries for expansion, persistent state, config mutation or model switching. Only max_tokens and normal request fields go to gateway; local context limits are not sent.
+- If the full prompt exceeds the cap, remove only optional context using existing relevance policy, recompute; if mandatory context still exceeds cap, return INCOMPLETE/UNDETERMINED without sending an oversized request. Never silently truncate required diff/knowledge/findings. Existing call/time/token limits still apply. Gateway context rejection is diagnosed, not a trigger for automatic cap changes.
+- Record base, cap, effective context, estimated input, output reserve, margin, expansion flag, omissions and actual usage when available in existing diagnostics/summary; do not add state files. Reasoning accounting remains subject to live verification.
+- Acceptance: Python 3.6.8 stdlib tests for omitted cap/backward compatibility, normal fit, exact boundary, expansion, cap overflow with optional pruning, mandatory overflow/no LLM call, invalid config, no model switch/config write/additional call, safe diagnostics and both sample aliases. Update shipped sample/schema and existing RC acceptance guide; #30 remains optional and does not automatically change caps.
