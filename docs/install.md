@@ -35,9 +35,10 @@ From a clean checkout (no network required by the builder):
 
 ```sh
 SOURCE_COMMIT="$(git rev-parse HEAD)" \
-  python3 packaging/build_offline_tarball.py
-# optional RC stamp once #2–#11 are merged:
-# SOURCE_COMMIT=... python3 packaging/build_offline_tarball.py --version 0.1.0-rc1
+  python3 packaging/build_offline_tarball.py --version 0.1.0-ci
+# designated operator version: VERSION/runtime/changelog/guide must match
+SOURCE_COMMIT="$(git rev-parse HEAD)" \
+  python3 packaging/build_offline_tarball.py --acceptance
 ```
 
 Outputs under `dist/`:
@@ -135,3 +136,5 @@ and [troubleshooting.md](troubleshooting.md).
 
 ## Operator acceptance packages (#40)
 Use the uniquely versioned acceptance archive, not an ambiguous per-PR CI package. Verify SHA256 and installed `oar --version` against `PACKAGE_META.txt`, archive version and the supplied `docs/acceptance/<version>.md`. Follow its upgrade/rollback steps and preserve external config/data/logs. See [release acceptance policy](release-acceptance-policy.md).
+
+A versioned acceptance build refuses a missing/mismatched guide, dirty tracked checkout, missing source commit or existing output. The CI acceptance job validates the package and installed version after the regression jobs pass; only a version-changing push to main uploads an operator artifact. Ordinary PR CI artifacts are not an operator handoff. Retain the exact downloaded archive and checksum locally through acceptance; the designated GitHub artifact is retained for 90 days, subject to repository settings.
