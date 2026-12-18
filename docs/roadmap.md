@@ -35,3 +35,6 @@ V0.1.0 #29 includes optional max_context_length and local adaptive budgeting, wi
 
 ## Mandatory V0.1.0 live review release gate (#33)
 #33 integrates existing OneDev/Git, #29/#31 live adapter and adaptive budget, review engine, validation, SHA recheck and publisher into the actual CLI. Live review by project/PR number, dry-run default and explicit publish; no manual SHA/diff, no mock publication. #33 and blocking fixes including #32 must merge with full automated CLI E2E evidence on Python 3.6.8 and maintained Python before final acceptance RC. Reuse #12 offline packaging/checksum process. #13 remains human-only: verify both live aliases, real comment publication, at least five representative PRs and explicit approval before formal release. #30 remains optional.
+
+## Approved review localization and customization
+V0.1.0 #36: English (default), Simplified Chinese and Traditional Chinese review content and built-in localized Markdown; include a Chinese live publication case in #13. V0.2.0 #37: trusted external instructions, custom Markdown templates and project profiles. #37 is not a V0.1.0 gate. See [review presentation design](review-presentation.md).

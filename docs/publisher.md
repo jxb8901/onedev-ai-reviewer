@@ -124,3 +124,6 @@ classification by HTTP status / timeout type.
 - Publish ordering on the live path: authenticated identity → final
   stale/freshness check → single POST. The publisher itself refuses
   non-completed reports but does not perform identity or SHA reads.
+
+## Planned localization and custom templates
+#36 localizes built-in headings, severity/verdict labels and advisory notice. #37 adds trusted external Markdown templates using finite placeholders. Canonical results, mandatory attribution, marker, escaping, bounds and publication guards remain unchanged. See [review presentation design](review-presentation.md). These options are planned, not implemented by this documentation change.
