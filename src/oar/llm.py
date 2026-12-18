@@ -1,14 +1,14 @@
-"""LLM gateway adapter interface and mock client (OAR-03).
+"""LLM gateway adapter interface, mock, and OpenAI-compatible client.
 
 Model-independent request/response interface (ADR-004, ADR-018). The mock
-client is deterministic and synthetic. There is deliberately **no real
-network transport** in this module: the enterprise gateway protocol, model
-IDs and context limits are unverified, so a caller-supplied boolean must not
-be able to enable live calls or label simulated evidence as live. The
-OpenAI-compatible-shaped parser is exercised only through an injected
-simulated transport (``mode="simulated"``); genuine live mode stays
-unavailable until internal probes verify the contract and a real adapter
-is added in a follow-up change.
+client is deterministic and synthetic. ``SimulatedGatewayClient`` exercises
+the parser through an injected transport. ``OpenAICompatibleClient`` is the
+single non-streaming POST ``chat/completions`` adapter (OAR-29): shared
+urllib transport, independent LLM TLS context, Bearer token from the
+environment per alias, configurable full endpoint or base (no duplicate
+``/v1``). Responses labelled ``mode="live"`` mean the live transport path
+was used; they are **not** a claim that the enterprise gateway contract or
+limits were verified (that remains #13 manual acceptance).
 
 Diagnostics first (ADR-008): errors preserve stage, run ID, requested
 and actual model, gateway request ID, finish reason and HTTP status where
@@ -20,10 +20,11 @@ display-escaped, length-bounded identifiers; that escaping only prevents
 log forging/control characters -- it is not secret redaction, so public
 reports must still not be built from untrusted identifier values.
 Prompt/response content is hidden from dataclass reprs. Credentials are
-never accepted, stored or reported here.
+never accepted into config JSON, never logged, and never forwarded across
+origins (redirects are rejected).
 """
 
-from __future__ import annotations
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import hashlib
 import http.client
@@ -32,9 +33,7 @@ import math
 import re
 import time
 import urllib.error
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
-from typing import Protocol
+from oar.compat import Protocol, dataclass, field
 
 # Configurable aliases (architecture: Models and profiles). Actual gateway
 # model IDs behind these aliases are unknown until internal probes run.
@@ -42,17 +41,22 @@ MODEL_ALIASES = ("qwen", "deepseek")
 
 # Hard bound on a gateway payload; anything larger is rejected, never
 # silently truncated (ADR-006).
-MAX_RESPONSE_BYTES = 1_000_000
+MAX_RESPONSE_BYTES = 1000000
 
-# Success/metadata policy: only an explicit normal stop with complete
-# attribution metadata is a success. Every other finish reason (length,
-# content_filter, tool_calls, unknown values) is an error, and missing
-# actual model / request ID / usage is rejected rather than fabricated.
+# Success/metadata policy: only an explicit normal stop with actual model
+# and request ID is a success. Usage is optional (OAR-29). Every other
+# finish reason (length, content_filter, tool_calls, unknown values) is an
+# error; truncated/empty/malformed results are never success.
 SUCCESS_FINISH_REASONS = frozenset({"stop"})
 
-# Modes a response may carry today. "live" is intentionally absent: no
-# genuine live transport exists yet, so nothing may claim it.
-RESPONSE_MODES = frozenset({"mock", "simulated"})
+# "live" labels the OpenAI-compatible transport path only — not verified
+# enterprise contract evidence (#13).
+RESPONSE_MODES = frozenset({"mock", "simulated", "live"})
+
+# Initial configurable targets (unverified service limits).
+DEFAULT_CONTEXT_LIMIT_TOKENS = 131072
+DEFAULT_MAX_OUTPUT_TOKENS = 16000
+DEFAULT_REASONING_RESERVE_TOKENS = 2048
 
 _IDENTIFIER_UNSAFE = re.compile(r"[^A-Za-z0-9._:/-]")
 
@@ -88,10 +92,10 @@ class ChatRequest:
     """One completion request. ``model`` is an alias or gateway model ID."""
 
     model: str
-    messages: tuple[Message, ...] = field(repr=False)
+    messages: Tuple[Message, ...] = field(repr=False)
     run_id: str = ""
-    max_tokens: int | None = None
-    temperature: float | None = None
+    max_tokens: Optional[int] = None
+    temperature: Optional[float] = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.model, str) or not self.model.strip():
@@ -116,9 +120,9 @@ class ChatRequest:
 
 @dataclass(frozen=True)
 class Usage:
-    prompt_tokens: int | None = None
-    completion_tokens: int | None = None
-    total_tokens: int | None = None
+    prompt_tokens: Optional[int] = None
+    completion_tokens: Optional[int] = None
+    total_tokens: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -130,13 +134,15 @@ class ChatResponse:
     finish_reason: str = ""
     usage: Usage = field(default_factory=Usage)
     request_id: str = ""
-    latency_ms: int | None = None
-    # "mock" or "simulated" only; "live" cannot be claimed yet.
+    latency_ms: Optional[int] = None
+    # mock / simulated / live (transport path label; live != verified).
     mode: str = "simulated"
+    # Provider reasoning text when present; never mixed into content.
+    reasoning: Optional[str] = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         if self.mode not in RESPONSE_MODES:
-            raise ValueError(f"unsupported response mode: {self.mode!r}")
+            raise ValueError("unsupported response mode: {0!r}".format(self.mode))
 
 
 class LLMError(Exception):
@@ -161,7 +167,7 @@ class LLMError(Exception):
         actual_model: str = "",
         request_id: str = "",
         finish_reason: str = "",
-        http_status: int | None = None,
+        http_status: Optional[int] = None,
     ) -> None:
         super().__init__(message)
         self.run_id = run_id if isinstance(run_id, str) else ""
@@ -237,12 +243,12 @@ class MockLLMClient:
         content: str = "Synthetic mock response.",
         *,
         finish_reason: str = "stop",
-        error: LLMError | None = None,
+        error: Optional[LLMError] = None,
     ) -> None:
         self._content = content
         self._finish_reason = finish_reason
         self._error = error
-        self.requests: list[ChatRequest] = []
+        self.requests: List[ChatRequest] = []
 
     def complete(self, request: ChatRequest) -> ChatResponse:
         self.requests.append(request)
@@ -280,11 +286,25 @@ class MockLLMClient:
         )
 
 
-def _required_usage(usage_raw: object, ctx: Mapping[str, object]) -> Usage:
+def _optional_usage(usage_raw: object, ctx: Mapping[str, object]) -> Usage:
+    """Parse usage when present; missing usage is allowed (OAR-29).
+
+    When the object is present, fields that appear must be non-negative
+    ints; incomplete/invalid values are rejected rather than fabricated.
+    """
+    if usage_raw is None:
+        return Usage()
     if not isinstance(usage_raw, Mapping):
-        raise MalformedResponseError("gateway response has no usage metadata", **ctx)
-    values: dict[str, int] = {}
+        raise MalformedResponseError(
+            "gateway usage metadata is incomplete or invalid", **ctx
+        )
+    if not usage_raw:
+        return Usage()
+    values = {}  # type: Dict[str, Optional[int]]
     for name in ("prompt_tokens", "completion_tokens", "total_tokens"):
+        if name not in usage_raw:
+            values[name] = None
+            continue
         value = usage_raw.get(name)
         if isinstance(value, bool) or not isinstance(value, int) or value < 0:
             raise MalformedResponseError(
@@ -294,43 +314,51 @@ def _required_usage(usage_raw: object, ctx: Mapping[str, object]) -> Usage:
     return Usage(**values)
 
 
+def _extract_reasoning(message: Mapping[str, object]) -> Optional[str]:
+    """Separate provider reasoning from assistant content when present."""
+    for key in ("reasoning_content", "reasoning"):
+        value = message.get(key)
+        if isinstance(value, str) and value.strip():
+            return value
+    return None
+
+
 def parse_chat_response(
-    payload: bytes | str | Mapping[str, object],
+    payload: Union[bytes, str, Mapping[str, object]],
     *,
     requested_model: str,
     run_id: str = "",
     mode: str = "simulated",
-    latency_ms: int | None = None,
-    http_status: int | None = None,
+    latency_ms: Optional[int] = None,
+    http_status: Optional[int] = None,
 ) -> ChatResponse:
     """Parse an OpenAI-compatible-shaped chat completion payload.
 
     This shape is an unverified assumption for the enterprise gateway; see
     docs/llm-gateway.md. Success requires finish_reason ``stop``, a
-    non-empty actual model, a request ID and complete non-negative usage;
-    malformed, empty, truncated or otherwise unfinished results raise
+    non-empty actual model and a request ID. Usage is optional; when
+    present it must be valid. Reasoning fields are separated from content.
+    Malformed, empty, truncated or otherwise unfinished results raise
     instead of being treated as success (ADR-006). Attribution metadata is
     never fabricated from the request.
     """
     if mode not in RESPONSE_MODES:
-        raise ValueError(f"unsupported response mode: {mode!r}")
+        raise ValueError("unsupported response mode: {0!r}".format(mode))
     if latency_ms is not None and (
         isinstance(latency_ms, bool) or not isinstance(latency_ms, int) or latency_ms < 0
     ):
         raise ValueError("latency_ms must be a non-negative integer")
-    ctx: dict[str, object] = {
+    ctx = {
         "run_id": run_id,
         "model": requested_model,
         "http_status": http_status,
-    }
+    }  # type: Dict[str, object]
     if isinstance(payload, (bytes, str)):
         if len(payload) > MAX_RESPONSE_BYTES:
             raise MalformedResponseError("gateway response exceeds size limit", **ctx)
         try:
             payload = json.loads(payload)
         except (ValueError, UnicodeDecodeError, RecursionError) as exc:
-            # Fixed public message (parser detail can quote payload content);
-            # chain the cause for trusted local diagnostics.
             raise MalformedResponseError(
                 "gateway response is not valid JSON", **ctx
             ) from exc
@@ -370,7 +398,10 @@ def parse_chat_response(
         raise MalformedResponseError("gateway choice has no message content", **ctx)
     if not content.strip():
         raise EmptyResponseError("gateway response content is empty", **ctx)
-    usage = _required_usage(payload.get("usage"), ctx)
+    reasoning = (
+        _extract_reasoning(message) if isinstance(message, Mapping) else None
+    )
+    usage = _optional_usage(payload.get("usage"), ctx)
     return ChatResponse(
         content=content,
         requested_model=requested_model,
@@ -380,23 +411,20 @@ def parse_chat_response(
         request_id=request_id,
         latency_ms=latency_ms,
         mode=mode,
+        reasoning=reasoning,
     )
 
 
 # Simulated transport seam for tests: (request body, timeout) -> (status,
 # response body). It receives no URL, headers or credentials, and there is
 # no real network implementation in this module.
-SimulatedTransport = Callable[[bytes, float], tuple[int, bytes]]
+SimulatedTransport = Callable[[bytes, float], Tuple[int, bytes]]
 
 
 def _is_timeout(exc: BaseException) -> bool:
-    if isinstance(exc, TimeoutError):  # includes socket.timeout
-        return True
-    if isinstance(exc, urllib.error.URLError):
-        return isinstance(exc.reason, TimeoutError) or "timed out" in str(
-            exc.reason
-        ).lower()
-    return False
+    from oar.http import is_timeout_exception
+
+    return is_timeout_exception(exc)
 
 
 class SimulatedGatewayClient:
@@ -432,7 +460,7 @@ class SimulatedGatewayClient:
 
     def complete(self, request: ChatRequest) -> ChatResponse:
         ctx = {"run_id": request.run_id, "model": request.model}
-        body_obj: dict[str, object] = {
+        body_obj: Dict[str, object] = {
             "model": request.model,
             "messages": [{"role": m.role, "content": m.content} for m in request.messages],
         }
@@ -489,8 +517,216 @@ class SimulatedGatewayClient:
 
 
 @dataclass(frozen=True)
+class OpenAIClientConfig(object):
+    """Trusted settings for the OpenAI-compatible adapter (OAR-29)."""
+
+    endpoint: str
+    api_key: str = field(repr=False)
+    timeout_seconds: float = 60.0
+    model_id: Optional[str] = None
+    max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS
+    context_limit_tokens: int = DEFAULT_CONTEXT_LIMIT_TOKENS
+    verify_tls: bool = True
+    ca_file: Optional[str] = None
+    tls_security_level: Optional[int] = None
+    user_agent: str = "oar-llm-client/0.1"
+    # Optional provider-specific reasoning parameters only after verification.
+    reasoning_params: Optional[Mapping[str, object]] = None
+
+    def __post_init__(self) -> None:
+        from oar.http import join_openai_chat_url, validate_tls_settings
+
+        if not isinstance(self.endpoint, str) or not self.endpoint.strip():
+            raise ValueError("endpoint must be a non-empty https URL")
+        # Validate join early (rejects credentials/query/duplicate traps).
+        object.__setattr__(
+            self, "_chat_url", join_openai_chat_url(self.endpoint.strip())
+        )
+        if not isinstance(self.api_key, str) or not self.api_key:
+            raise ValueError("api_key must be a non-empty string")
+        if (
+            isinstance(self.timeout_seconds, bool)
+            or not isinstance(self.timeout_seconds, (int, float))
+            or not math.isfinite(float(self.timeout_seconds))
+            or float(self.timeout_seconds) <= 0
+        ):
+            raise ValueError("timeout_seconds must be a finite positive number")
+        for name, value in (
+            ("max_output_tokens", self.max_output_tokens),
+            ("context_limit_tokens", self.context_limit_tokens),
+        ):
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, int)
+                or not 1 <= value <= 10000000
+            ):
+                raise ValueError(
+                    "{0} must be a positive integer".format(name)
+                )
+        tls = validate_tls_settings(
+            verify=self.verify_tls,
+            ca_file=self.ca_file,
+            security_level=self.tls_security_level,
+        )
+        object.__setattr__(self, "_tls", tls)
+        if self.reasoning_params is not None and not isinstance(
+            self.reasoning_params, Mapping
+        ):
+            raise ValueError("reasoning_params must be a mapping or null")
+
+    @property
+    def chat_url(self):
+        return self._chat_url
+
+    @property
+    def tls(self):
+        return self._tls
+
+    def redacted_summary(self):
+        # type: () -> Dict[str, object]
+        return {
+            "endpoint": self.endpoint,
+            "chat_url_path": "/chat/completions",
+            "api_key": "<redacted>",
+            "timeout_seconds": self.timeout_seconds,
+            "model_id": self.model_id,
+            "max_output_tokens": self.max_output_tokens,
+            "context_limit_tokens": self.context_limit_tokens,
+            "verify_tls": self.verify_tls,
+            "ca_file": self.ca_file,
+            "tls_security_level": self.tls_security_level,
+            "reasoning_params": (
+                sorted(self.reasoning_params.keys())
+                if isinstance(self.reasoning_params, Mapping)
+                else None
+            ),
+        }
+
+
+class OpenAICompatibleClient(object):
+    """Single non-streaming OpenAI-compatible chat/completions adapter.
+
+    Uses the shared urllib transport with an independent LLM SSL context.
+    Does not call ``/models``. Redirects are rejected so Bearer tokens are
+    never forwarded across origins. ``mode`` on responses is ``live`` for
+    the transport path only — not verified gateway acceptance.
+    """
+
+    mode = "live"
+
+    def __init__(
+        self,
+        config,  # type: OpenAIClientConfig
+        opener=None,  # type: Optional[Any]
+    ):
+        # type: (...) -> None
+        from oar.http import build_opener
+
+        self._config = config
+        self._opener = opener or build_opener(config.tls)
+        self._secrets = (config.api_key,)
+
+    def __repr__(self):
+        # type: () -> str
+        return "OpenAICompatibleClient(timeout_seconds={0!r}, verify_tls={1!r})".format(
+            self._config.timeout_seconds, self._config.verify_tls
+        )
+
+    def complete(self, request):
+        # type: (ChatRequest) -> ChatResponse
+        from oar.http import (
+            HttpError,
+            HttpRedirectError,
+            HttpTimeoutError,
+            request_json,
+        )
+
+        ctx = {"run_id": request.run_id, "model": request.model}
+        model_name = self._config.model_id or request.model
+        max_tokens = request.max_tokens
+        if max_tokens is None:
+            max_tokens = self._config.max_output_tokens
+        body_obj = {
+            "model": model_name,
+            "messages": [
+                {"role": m.role, "content": m.content} for m in request.messages
+            ],
+            "max_tokens": max_tokens,
+            "stream": False,
+        }  # type: Dict[str, object]
+        if request.temperature is not None:
+            body_obj["temperature"] = request.temperature
+        if self._config.reasoning_params:
+            # Only operator-approved keys after verification; still data.
+            for key, value in self._config.reasoning_params.items():
+                if key in body_obj:
+                    continue
+                body_obj[key] = value
+        headers = {
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+            "User-Agent": self._config.user_agent,
+            "Authorization": "Bearer {0}".format(self._config.api_key),
+        }
+        started = time.monotonic()
+        try:
+            # Raw bytes: let parse_chat_response own JSON/malformed handling
+            # so a 200 with bad JSON is MalformedResponseError, not HTTP.
+            raw = request_json(
+                "POST",
+                self._config.chat_url,
+                self._opener,
+                headers=headers,
+                body=body_obj,
+                timeout_s=float(self._config.timeout_seconds),
+                max_response_bytes=MAX_RESPONSE_BYTES,
+                expect_json=False,
+                stage="llm.transport",
+            )
+            status = 200
+        except HttpTimeoutError as exc:
+            raise LLMTimeoutError("gateway request timed out", **ctx) from exc
+        except HttpRedirectError as exc:
+            raise LLMHttpError(
+                "gateway returned a non-success HTTP status",
+                http_status=exc.http_status,
+                **ctx,
+            ) from exc
+        except HttpError as exc:
+            if exc.http_status is not None:
+                raise LLMHttpError(
+                    "gateway returned a non-success HTTP status",
+                    http_status=exc.http_status,
+                    **ctx,
+                ) from exc
+            if _is_timeout(exc) or (
+                getattr(exc, "__cause__", None) is not None
+                and _is_timeout(exc.__cause__)
+            ):
+                raise LLMTimeoutError("gateway request timed out", **ctx) from exc
+            raise LLMTransportError("gateway transport failed", **ctx) from exc
+        except Exception as exc:
+            if _is_timeout(exc):
+                raise LLMTimeoutError("gateway request timed out", **ctx) from exc
+            if isinstance(exc, http.client.HTTPException):
+                raise LLMTransportError(
+                    "gateway HTTP transport failed", **ctx
+                ) from exc
+            raise LLMTransportError("gateway transport failed", **ctx) from exc
+        latency_ms = int((time.monotonic() - started) * 1000)
+        return parse_chat_response(
+            raw,
+            requested_model=request.model,
+            run_id=request.run_id,
+            mode="live",
+            latency_ms=latency_ms,
+            http_status=status,
+        )
+
+
+@dataclass(frozen=True)
 class DoctorReport:
-    mode: str  # "mock", "simulated" or "unverified"
+    mode: str  # "mock", "simulated", "live" or "unverified"
     ok: bool
     detail: str
     actual_model: str = ""
@@ -500,20 +736,39 @@ class DoctorReport:
 
     def render(self) -> str:
         lines = [
-            f"llm doctor: mode={self.mode} ok={str(self.ok).lower()}",
-            f"detail: {self.detail}",
+            "llm doctor: mode={0} ok={1}".format(
+                self.mode, str(self.ok).lower()
+            ),
+            "detail: {0}".format(self.detail),
         ]
         if self.actual_model:
-            lines.append(f"actual_model: {_display_identifier(self.actual_model)}")
+            lines.append(
+                "actual_model: {0}".format(_display_identifier(self.actual_model))
+            )
         if self.finish_reason:
-            lines.append(f"finish_reason: {_display_identifier(self.finish_reason)}")
+            lines.append(
+                "finish_reason: {0}".format(
+                    _display_identifier(self.finish_reason)
+                )
+            )
         if self.request_id:
-            lines.append(f"request_id: {_display_identifier(self.request_id)}")
+            lines.append(
+                "request_id: {0}".format(_display_identifier(self.request_id))
+            )
         if self.usage.total_tokens is not None:
-            lines.append(f"usage_total_tokens: {self.usage.total_tokens}")
+            lines.append(
+                "usage_total_tokens: {0}".format(self.usage.total_tokens)
+            )
         if self.mode in ("mock", "simulated"):
             lines.append(
-                f"note: {self.mode} evidence only; no gateway was contacted"
+                "note: {0} evidence only; no gateway was contacted".format(
+                    self.mode
+                )
+            )
+        elif self.mode == "live":
+            lines.append(
+                "note: live transport path used; enterprise gateway "
+                "contract and limits remain unverified (#13)"
             )
         return "\n".join(lines)
 

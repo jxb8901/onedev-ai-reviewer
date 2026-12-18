@@ -4,7 +4,6 @@ Offline only: no OneDev, no gateway, no real credentials or prompts in
 assertions beyond intentional redaction fixtures.
 """
 
-from __future__ import annotations
 
 import io
 import json

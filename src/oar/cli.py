@@ -13,13 +13,13 @@ with prerequisites, config and optional OneDev checks plus offline
 packaging.
 """
 
-from __future__ import annotations
+
+from typing import List, Optional, Sequence, Tuple
 
 import argparse
 import json
 import os
 import sys
-from collections.abc import Sequence
 from pathlib import Path
 
 from oar import __version__
@@ -520,11 +520,11 @@ def build_parser() -> argparse.ArgumentParser:
 def _merge_knowledge_config(
     config: Config,
     *,
-    root: Path | None,
-    mandatory: list[str],
-    optional: list[str],
-    output_reserve_tokens: int | None = None,
-    safety_margin_tokens: int | None = None,
+    root: Optional[Path],
+    mandatory: List[str],
+    optional: List[str],
+    output_reserve_tokens: Optional[int] = None,
+    safety_margin_tokens: Optional[int] = None,
 ) -> KnowledgeConfig:
     """CLI overrides layered on trusted config knowledge section."""
     base = config.knowledge
@@ -558,9 +558,9 @@ def _merge_knowledge_config(
 def _build_knowledge_provider(
     knowledge: KnowledgeConfig,
     *,
-    context_limit_tokens: int | None,
+    context_limit_tokens: Optional[int],
     already_used_bytes: int = 0,
-) -> FileKnowledgeProvider | None:
+) -> Optional[FileKnowledgeProvider]:
     if knowledge.root is None:
         return None
     if not knowledge.mandatory and not knowledge.optional:
@@ -842,7 +842,7 @@ def _run_review(args: argparse.Namespace) -> int:
     # Known credential value (if configured and present) is passed
     # only so diagnostics can redact it; the mock review needs no
     # secret and a missing variable is not an error here.
-    known_secrets: tuple[str, ...] = ()
+    known_secrets: Tuple[str, ...] = ()
     if selected.model.api_key_env:
         value = os.environ.get(selected.model.api_key_env, "")
         if value:
@@ -948,7 +948,7 @@ def _run_validate_result(args: argparse.Namespace) -> int:
     return 0
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     if args.command is None:

@@ -7,7 +7,7 @@ name = "onedev-ai-reviewer"
 dynamic = ["version"]
 description = "Lightweight, memory-aware and knowledge-aware AI code reviewer for self-hosted OneDev."
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.6.8"
 license = { text = "Apache-2.0" }
 # No runtime dependencies: standard library only (see AGENTS.md).
 # Adding one requires justification and approval.

@@ -13,19 +13,16 @@ Stdlib only. Synthetic fixtures in tests; never log raw prompts or
 credentials by default.
 """
 
-from __future__ import annotations
 
 import json
 import re
 import secrets
 import time
 import traceback
-import uuid
-from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from oar.compat import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Any
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 # ---------------------------------------------------------------------------
 # Execution status (architecture) — not a review verdict
@@ -44,7 +41,7 @@ class ExecutionStatus(str, Enum):
 # Process exit codes for automation. COMPLETED is the only success.
 # Incomplete coverage, hard failure and stale identity stay distinct so
 # trusted CI can branch without parsing log text.
-EXIT_CODE: dict[ExecutionStatus, int] = {
+EXIT_CODE: Dict[ExecutionStatus, int] = {
     ExecutionStatus.COMPLETED: 0,
     ExecutionStatus.INCOMPLETE: 1,
     ExecutionStatus.FAILED: 2,
@@ -52,7 +49,7 @@ EXIT_CODE: dict[ExecutionStatus, int] = {
 }
 
 # Monotonic severity: higher wins; explicit finalize status cannot promote.
-_SEVERITY: dict[ExecutionStatus, int] = {
+_SEVERITY: Dict[ExecutionStatus, int] = {
     ExecutionStatus.COMPLETED: 0,
     ExecutionStatus.INCOMPLETE: 1,
     ExecutionStatus.STALE: 2,
@@ -60,7 +57,7 @@ _SEVERITY: dict[ExecutionStatus, int] = {
 }
 
 
-def exit_code_for(status: ExecutionStatus | str) -> int:
+def exit_code_for(status: Union[ExecutionStatus, str]) -> int:
     """Map an execution status to a process exit code."""
     if isinstance(status, str):
         try:
@@ -139,7 +136,7 @@ _MAX_TRUSTED_CAUSE = 12_000
 _IDENTIFIER_UNSAFE = re.compile(r"[^A-Za-z0-9._:/-]")
 _KEY_SAFE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
-_SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
+_SECRET_PATTERNS = (
     re.compile(r"(?i)(authorization\s*:\s*bearer\s+)\S+"),
     re.compile(r"(?i)(authorization\s*:\s*)\S+"),
     re.compile(r"(?i)((?:api[_-]?key|token|password|secret|passwd)\s*[=:]\s*)\S+"),
@@ -149,7 +146,7 @@ _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
 
 def new_run_id() -> str:
     """Return an opaque run correlation id (not a secret)."""
-    return f"oar-{uuid.uuid4().hex[:12]}-{secrets.token_hex(4)}"
+    return "oar-{0}-{1}".format(secrets.token_hex(6), secrets.token_hex(4))
 
 
 def display_identifier(value: object, *, limit: int = 64) -> str:
@@ -162,7 +159,7 @@ def display_identifier(value: object, *, limit: int = 64) -> str:
     return _IDENTIFIER_UNSAFE.sub("?", value)[:limit]
 
 
-def redact_secrets(text: str, secrets_list: Sequence[str] | None = None) -> str:
+def redact_secrets(text: str, secrets_list: Optional[Sequence[str]] = None) -> str:
     """Replace known secret substrings, then apply credential heuristics."""
     if not isinstance(text, str):
         return ""
@@ -179,7 +176,7 @@ def redact_secrets(text: str, secrets_list: Sequence[str] | None = None) -> str:
     return redacted
 
 
-def redact_prompt_content(text: str, prompts: Sequence[str] | None = None) -> str:
+def redact_prompt_content(text: str, prompts: Optional[Sequence[str]] = None) -> str:
     """Remove known raw prompt / response bodies from diagnostic text."""
     if not isinstance(text, str):
         return ""
@@ -198,8 +195,8 @@ def redact_prompt_content(text: str, prompts: Sequence[str] | None = None) -> st
 def redact_known(
     text: object,
     *,
-    secrets_list: Sequence[str] | None = None,
-    prompts: Sequence[str] | None = None,
+    secrets_list: Optional[Sequence[str]] = None,
+    prompts: Optional[Sequence[str]] = None,
 ) -> str:
     """Apply prompt then secret redaction (before display escaping)."""
     if text is None:
@@ -211,8 +208,8 @@ def redact_known(
 def safe_message(
     message: object,
     *,
-    secrets_list: Sequence[str] | None = None,
-    prompts: Sequence[str] | None = None,
+    secrets_list: Optional[Sequence[str]] = None,
+    prompts: Optional[Sequence[str]] = None,
     limit: int = _MAX_PUBLIC_MESSAGE,
 ) -> str:
     """Bound and redact a message for public / default logs (single-line)."""
@@ -226,8 +223,8 @@ def safe_message(
 def trusted_text(
     message: object,
     *,
-    secrets_list: Sequence[str] | None = None,
-    prompts: Sequence[str] | None = None,
+    secrets_list: Optional[Sequence[str]] = None,
+    prompts: Optional[Sequence[str]] = None,
     limit: int = _MAX_TRUSTED_CAUSE,
 ) -> str:
     """Redact secrets/prompts but preserve legitimate multiline content.
@@ -248,8 +245,8 @@ def trusted_text(
 def public_identifier(
     value: object,
     *,
-    secrets_list: Sequence[str] | None = None,
-    prompts: Sequence[str] | None = None,
+    secrets_list: Optional[Sequence[str]] = None,
+    prompts: Optional[Sequence[str]] = None,
     limit: int = 64,
 ) -> str:
     """Redact known secrets/prompts, then display-escape for public logs."""
@@ -262,8 +259,8 @@ def public_identifier(
 def trusted_identifier(
     value: object,
     *,
-    secrets_list: Sequence[str] | None = None,
-    prompts: Sequence[str] | None = None,
+    secrets_list: Optional[Sequence[str]] = None,
+    prompts: Optional[Sequence[str]] = None,
 ) -> str:
     """Keep exact legitimate identifiers; strip only known secrets/prompts."""
     if not isinstance(value, str):
@@ -271,7 +268,7 @@ def trusted_identifier(
     return redact_known(value, secrets_list=secrets_list, prompts=prompts)
 
 
-def _sanitize_key(key: object) -> str | None:
+def _sanitize_key(key: object) -> Optional[str]:
     if not isinstance(key, str) or not _KEY_SAFE.fullmatch(key):
         return None
     return key
@@ -280,8 +277,8 @@ def _sanitize_key(key: object) -> str | None:
 def _scrub_extra_value(
     value: Any,
     *,
-    secrets_list: Sequence[str] | None,
-    prompts: Sequence[str] | None,
+    secrets_list: Optional[Sequence[str]],
+    prompts: Optional[Sequence[str]],
     trusted: bool,
 ) -> Any:
     if isinstance(value, str):
@@ -333,17 +330,17 @@ def _scrub_extra_value(
 
 
 def filter_extra(
-    extra: Mapping[str, Any] | None,
+    extra: Optional[Mapping[str, Any]],
     *,
-    secrets_list: Sequence[str] | None = None,
-    prompts: Sequence[str] | None = None,
+    secrets_list: Optional[Sequence[str]] = None,
+    prompts: Optional[Sequence[str]] = None,
     trusted: bool = False,
-) -> dict[str, Any]:
+) -> Dict[str, Any]:
     """Emit allowlisted extra keys only; redact string values."""
     if not extra:
         return {}
     allow = EXTRA_TRUSTED_KEYS if trusted else EXTRA_PUBLIC_KEYS
-    out: dict[str, Any] = {}
+    out: Dict[str, Any] = {}
     for raw_key, value in extra.items():
         key = _sanitize_key(raw_key)
         if key is None or key not in allow:
@@ -354,13 +351,13 @@ def filter_extra(
     return out
 
 
-def format_cause_chain(exc: BaseException | None) -> str:
+def format_cause_chain(exc: Optional[BaseException]) -> str:
     """Full exception chain with traceback; cycle-safe."""
     if exc is None:
         return ""
-    parts: list[str] = []
-    seen: set[int] = set()
-    current: BaseException | None = exc
+    parts: List[str] = []
+    seen: Set[int] = set()
+    current: Optional[BaseException] = exc
     depth = 0
     while current is not None and depth < 32:
         if id(current) in seen:
@@ -401,9 +398,9 @@ class CommitIdentity:
     def public_dict(
         self,
         *,
-        secrets_list: Sequence[str] | None = None,
-        prompts: Sequence[str] | None = None,
-    ) -> dict[str, Any]:
+        secrets_list: Optional[Sequence[str]] = None,
+        prompts: Optional[Sequence[str]] = None,
+    ) -> Dict[str, Any]:
         """Allowlisted lengths / prefixes only — not full SHAs.
 
         Redact known secrets/prompts before prefix truncation so a secret
@@ -429,9 +426,9 @@ class CommitIdentity:
     def trusted_dict(
         self,
         *,
-        secrets_list: Sequence[str] | None = None,
-        prompts: Sequence[str] | None = None,
-    ) -> dict[str, Any]:
+        secrets_list: Optional[Sequence[str]] = None,
+        prompts: Optional[Sequence[str]] = None,
+    ) -> Dict[str, Any]:
         """Full SHAs for trusted operators; secrets/prompts still stripped."""
         return {
             "source_sha": trusted_identifier(
@@ -455,8 +452,8 @@ def _sha_prefix(sha: str, *, n: int = 7) -> str:
 def _redacted_sha_prefix(
     sha: str,
     *,
-    secrets_list: Sequence[str] | None = None,
-    prompts: Sequence[str] | None = None,
+    secrets_list: Optional[Sequence[str]] = None,
+    prompts: Optional[Sequence[str]] = None,
     n: int = 7,
 ) -> str:
     cleaned = redact_known(sha, secrets_list=secrets_list, prompts=prompts)
@@ -474,15 +471,15 @@ class CoverageInfo:
 
     mandatory_complete: bool = False
     truncated: bool = False
-    omitted: tuple[str, ...] = ()
+    omitted: Tuple[str, ...] = ()
     detail: str = ""
 
     def public_dict(
         self,
         *,
-        secrets_list: Sequence[str] | None = None,
-        prompts: Sequence[str] | None = None,
-    ) -> dict[str, Any]:
+        secrets_list: Optional[Sequence[str]] = None,
+        prompts: Optional[Sequence[str]] = None,
+    ) -> Dict[str, Any]:
         return {
             "mandatory_complete": self.mandatory_complete,
             "truncated": self.truncated,
@@ -515,23 +512,23 @@ class StageRecord:
     stage: str
     status: ExecutionStatus
     message: str = ""
-    http_status: int | None = None
+    http_status: Optional[int] = None
     request_id: str = ""
     model: str = ""
     actual_model: str = ""
-    duration_ms: int | None = None
-    cause_type: str | None = None
+    duration_ms: Optional[int] = None
+    cause_type: Optional[str] = None
     _cause_text: str = field(default="", repr=False)
-    extra: dict[str, Any] = field(default_factory=dict)
-    _adapter_trusted: dict[str, Any] = field(default_factory=dict, repr=False)
+    extra: Dict[str, Any] = field(default_factory=dict)
+    _adapter_trusted: Dict[str, Any] = field(default_factory=dict, repr=False)
 
     def public_dict(
         self,
         *,
-        secrets_list: Sequence[str] | None = None,
-        prompts: Sequence[str] | None = None,
-    ) -> dict[str, Any]:
-        out: dict[str, Any] = {
+        secrets_list: Optional[Sequence[str]] = None,
+        prompts: Optional[Sequence[str]] = None,
+    ) -> Dict[str, Any]:
+        out: Dict[str, Any] = {
             "stage": public_identifier(
                 self.stage, secrets_list=secrets_list, prompts=prompts, limit=64
             ),
@@ -568,9 +565,9 @@ class StageRecord:
     def trusted_dict(
         self,
         *,
-        secrets_list: Sequence[str] | None = None,
-        prompts: Sequence[str] | None = None,
-    ) -> dict[str, Any]:
+        secrets_list: Optional[Sequence[str]] = None,
+        prompts: Optional[Sequence[str]] = None,
+    ) -> Dict[str, Any]:
         out = self.public_dict(secrets_list=secrets_list, prompts=prompts)
         # Exact legitimate identifiers (secret/prompt substrings still removed).
         out["stage"] = trusted_identifier(
@@ -618,13 +615,13 @@ class DiagnosticReport:
     actual_model: str = ""
     request_id: str = ""
     coverage: CoverageInfo = field(default_factory=CoverageInfo)
-    stages: list[StageRecord] = field(default_factory=list)
-    duration_ms: int | None = None
-    notes: list[str] = field(default_factory=list)
-    _secrets: tuple[str, ...] = field(default=(), repr=False)
-    _prompts: tuple[str, ...] = field(default=(), repr=False)
+    stages: List[StageRecord] = field(default_factory=list)
+    duration_ms: Optional[int] = None
+    notes: List[str] = field(default_factory=list)
+    _secrets: Tuple[str, ...] = field(default=(), repr=False)
+    _prompts: Tuple[str, ...] = field(default=(), repr=False)
 
-    def public_dict(self) -> dict[str, Any]:
+    def public_dict(self) -> Dict[str, Any]:
         secrets_list = self._secrets
         prompts = self._prompts
         return {
@@ -659,7 +656,7 @@ class DiagnosticReport:
             ],
         }
 
-    def trusted_dict(self) -> dict[str, Any]:
+    def trusted_dict(self) -> Dict[str, Any]:
         secrets_list = self._secrets
         prompts = self._prompts
         out = self.public_dict()
@@ -717,7 +714,7 @@ class DiagnosticReport:
                 parts.append(f"cause_type={last['cause_type']}")
         return " ".join(parts)
 
-    def to_json(self, *, trusted: bool = False, indent: int | None = 2) -> str:
+    def to_json(self, *, trusted: bool = False, indent: Optional[int] = 2) -> str:
         payload = self.trusted_dict() if trusted else self.public_dict()
         return json.dumps(payload, indent=indent, sort_keys=True) + "\n"
 
@@ -751,11 +748,11 @@ class DiagnosticSession:
     def __init__(
         self,
         *,
-        run_id: str | None = None,
-        identity: CommitIdentity | None = None,
+        run_id: Optional[str] = None,
+        identity: Optional[CommitIdentity] = None,
         model: str = "",
-        secrets_list: Sequence[str] | None = None,
-        prompts: Sequence[str] | None = None,
+        secrets_list: Optional[Sequence[str]] = None,
+        prompts: Optional[Sequence[str]] = None,
     ) -> None:
         self.run_id = run_id or new_run_id()
         self.identity = identity or CommitIdentity()
@@ -763,8 +760,8 @@ class DiagnosticSession:
         self.actual_model = ""
         self.request_id = ""
         self.coverage = CoverageInfo()
-        self.stages: list[StageRecord] = []
-        self.notes: list[str] = []
+        self.stages: List[StageRecord] = []
+        self.notes: List[str] = []
         self._secrets = tuple(s for s in (secrets_list or ()) if s)
         self._prompts = tuple(p for p in (prompts or ()) if p)
         self._started_mono = time.monotonic()
@@ -775,9 +772,9 @@ class DiagnosticSession:
     def set_model(
         self,
         *,
-        model: str | None = None,
-        actual_model: str | None = None,
-        request_id: str | None = None,
+        model: Optional[str] = None,
+        actual_model: Optional[str] = None,
+        request_id: Optional[str] = None,
     ) -> None:
         if model is not None:
             self.model = model
@@ -795,8 +792,8 @@ class DiagnosticSession:
     def add_redaction_context(
         self,
         *,
-        secrets_list: Sequence[str] | None = None,
-        prompts: Sequence[str] | None = None,
+        secrets_list: Optional[Sequence[str]] = None,
+        prompts: Optional[Sequence[str]] = None,
     ) -> None:
         """Register known secret/prompt/response values for redaction.
 
@@ -828,20 +825,20 @@ class DiagnosticSession:
         status: ExecutionStatus,
         *,
         message: str = "",
-        http_status: int | None = None,
+        http_status: Optional[int] = None,
         request_id: str = "",
         model: str = "",
         actual_model: str = "",
-        duration_ms: int | None = None,
-        cause: BaseException | None = None,
-        extra: Mapping[str, Any] | None = None,
-        adapter_trusted: Mapping[str, Any] | None = None,
+        duration_ms: Optional[int] = None,
+        cause: Optional[BaseException] = None,
+        extra: Optional[Mapping[str, Any]] = None,
+        adapter_trusted: Optional[Mapping[str, Any]] = None,
     ) -> StageRecord:
         if not isinstance(stage, str) or not stage.strip():
             raise ValueError("stage must be a non-empty string")
         if not isinstance(status, ExecutionStatus):
             raise ValueError("status must be an ExecutionStatus")
-        cause_type: str | None = None
+        cause_type: Optional[str] = None
         cause_text = ""
         if cause is not None:
             cause_type = type(cause).__name__
@@ -870,8 +867,8 @@ class DiagnosticSession:
         *,
         message: str = "",
         status: ExecutionStatus = ExecutionStatus.FAILED,
-        duration_ms: int | None = None,
-        extra: Mapping[str, Any] | None = None,
+        duration_ms: Optional[int] = None,
+        extra: Optional[Mapping[str, Any]] = None,
     ) -> StageRecord:
         """Normalize a client / adapter exception into a stage record.
 
@@ -898,7 +895,7 @@ class DiagnosticSession:
         public_msg = message or safe_message(
             str(exc), secrets_list=self._secrets, prompts=self._prompts
         )
-        adapter_extra: dict[str, Any] = {}
+        adapter_extra: Dict[str, Any] = {}
         public_dict = getattr(exc, "public_dict", None)
         if callable(public_dict):
             try:
@@ -909,7 +906,7 @@ class DiagnosticSession:
                             adapter_extra[key] = raw[key]
             except Exception:  # noqa: BLE001
                 pass
-        adapter_trusted: dict[str, Any] = {}
+        adapter_trusted: Dict[str, Any] = {}
         trusted_dict = getattr(exc, "trusted_dict", None)
         if callable(trusted_dict):
             try:
@@ -942,7 +939,7 @@ class DiagnosticSession:
     def finalize(
         self,
         *,
-        status: ExecutionStatus | None = None,
+        status: Optional[ExecutionStatus] = None,
     ) -> DiagnosticReport:
         """Seal the report.
 
@@ -984,7 +981,7 @@ class DiagnosticSession:
 
 
 def format_log_line(
-    report: DiagnosticReport | Mapping[str, Any],
+    report: Union[DiagnosticReport, Mapping[str, Any]],
     *,
     level: str = "INFO",
 ) -> str:
@@ -1096,9 +1093,9 @@ def build_scenario(
 
 def merge_public_dicts(
     *parts: Mapping[str, Any],
-) -> dict[str, Any]:
+) -> Dict[str, Any]:
     """Shallow-merge allowlisted public dicts (later keys win)."""
-    out: dict[str, Any] = {}
+    out: Dict[str, Any] = {}
     for part in parts:
         out.update(dict(part))
     return out

@@ -13,7 +13,7 @@ Usage (from repository root)::
     python3 packaging/build_offline_tarball.py --version 0.1.0-rc1
 """
 
-from __future__ import annotations
+from typing import FrozenSet, List, Optional, Set, Tuple
 
 import argparse
 import hashlib
@@ -29,7 +29,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 # Relative path prefixes / exact files that may appear in the archive.
 # Staging still flattens packaging/*.sh to the archive root.
-INCLUDE_PREFIXES: tuple[str, ...] = (
+INCLUDE_PREFIXES: Tuple[str, ...]= (
     "AGENTS.md",
     "CHANGELOG.md",
     "LICENSE",
@@ -44,7 +44,7 @@ INCLUDE_PREFIXES: tuple[str, ...] = (
     "src/",
 )
 
-EXCLUDE_NAME_FRAGMENTS: frozenset[str] = frozenset(
+EXCLUDE_NAME_FRAGMENTS: FrozenSet[str]= frozenset(
     {
         ".git",
         ".github",
@@ -56,7 +56,7 @@ EXCLUDE_NAME_FRAGMENTS: frozenset[str] = frozenset(
 )
 
 
-def _read_version(override: str | None) -> str:
+def _read_version(override: Optional[str]) -> str:
     if override:
         value = override.strip()
         if not value or any(ch.isspace() for ch in value):
@@ -80,11 +80,11 @@ def _read_runtime_version() -> str:
     raise SystemExit("could not read __version__ from src/oar/__init__.py")
 
 
-def _git_tracked_files() -> list[str]:
+def _git_tracked_files() -> List[str]:
     try:
         completed = subprocess.run(
             ["git", "-C", str(REPO_ROOT), "ls-files", "-z"],
-            capture_output=True,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             check=True,
             timeout=60,
         )
@@ -122,7 +122,7 @@ def _assert_dirty_override_allowed(version: str) -> None:
         )
 
 
-def _assert_verified_tracked_commit(version: str) -> tuple[str, bool]:
+def _assert_verified_tracked_commit(version: str) -> Tuple[str, bool]:
     """Require HEAD and a clean index/worktree for tracked files.
 
     Untracked files are ignored here (they are already excluded by
@@ -135,9 +135,8 @@ def _assert_verified_tracked_commit(version: str) -> tuple[str, bool]:
     try:
         head = subprocess.run(
             ["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD"],
-            capture_output=True,
-            check=True,
-            text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            check=True, universal_newlines=True,
             timeout=30,
         ).stdout.strip()
     except (OSError, subprocess.SubprocessError) as exc:
@@ -170,7 +169,7 @@ def _assert_verified_tracked_commit(version: str) -> tuple[str, bool]:
                 "-uno",
                 "-z",
             ],
-            capture_output=True,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             check=True,
             timeout=60,
         )
@@ -178,7 +177,7 @@ def _assert_verified_tracked_commit(version: str) -> tuple[str, bool]:
         raise SystemExit(f"git status failed: {exc}") from exc
     dirty = [p for p in porcelain.stdout.decode("utf-8").split("\0") if p]
     # Only fail when a dirty tracked path is allowlisted for the archive.
-    offending: list[str] = []
+    offending: List[str]= []
     for entry in dirty:
         # porcelain -z entries look like " M path" or "M  path" (XY + space).
         path = entry[3:] if len(entry) > 3 else entry
@@ -222,8 +221,8 @@ def _assert_regular_file(path: Path, rel: str) -> None:
         raise SystemExit(f"refusing non-regular file mode for {rel}")
 
 
-def _selected_tracked_files() -> list[str]:
-    selected: list[str] = []
+def _selected_tracked_files() -> List[str]:
+    selected: List[str]= []
     for rel in _git_tracked_files():
         if not _is_allowlisted(rel):
             continue
@@ -235,6 +234,8 @@ def _selected_tracked_files() -> list[str]:
     required = (
         "src/oar/__init__.py",
         "src/oar/cli.py",
+        "src/oar/http.py",
+        "src/oar/compat.py",
         "packaging/install.sh",
         "packaging/uninstall.sh",
         "VERSION",
@@ -331,7 +332,7 @@ def _add_to_tar(tar: tarfile.TarFile, path: Path, arcname: str) -> None:
             _add_to_tar(tar, child, f"{arcname}/{child.name}")
 
 
-def _tar_filter(tarinfo: tarfile.TarInfo) -> tarfile.TarInfo | None:
+def _tar_filter(tarinfo: tarfile.TarInfo) -> Optional[tarfile.TarInfo]:
     if tarinfo.issym() or tarinfo.islnk():
         raise SystemExit(f"refusing to archive link: {tarinfo.name}")
     if not (tarinfo.isfile() or tarinfo.isdir()):
@@ -366,7 +367,7 @@ def build(version: str, dist_dir: Path) -> Path:
     return archive_path
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: Optional[List[str]]= None) -> int:
     parser = argparse.ArgumentParser(
         description="Build the OAR offline Linux tar.gz (git-tracked only)."
     )

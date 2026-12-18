@@ -1,6 +1,5 @@
 """OAR-11 offline package build / install / exclusion tests."""
 
-from __future__ import annotations
 
 import hashlib
 import os
@@ -29,8 +28,7 @@ class OfflineTarballTests(unittest.TestCase):
                     "--dist-dir",
                     str(Path(tmp) / "dist"),
                 ],
-                capture_output=True,
-                text=True,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True,
                 cwd=str(REPO_ROOT),
                 env=env,
                 timeout=60,
@@ -58,8 +56,7 @@ class OfflineTarballTests(unittest.TestCase):
                 # Verified builds require SOURCE_COMMIT to match HEAD when set.
                 head = subprocess.run(
                     ["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD"],
-                    capture_output=True,
-                    text=True,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True,
                     check=True,
                     timeout=30,
                 ).stdout.strip()
@@ -73,8 +70,7 @@ class OfflineTarballTests(unittest.TestCase):
                         "--dist-dir",
                         str(dist),
                     ],
-                    capture_output=True,
-                    text=True,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True,
                     cwd=str(REPO_ROOT),
                     env=env,
                     timeout=60,
@@ -138,8 +134,7 @@ class OfflineTarballTests(unittest.TestCase):
                     "--dist-dir",
                     str(Path(tmp) / "dist-ci"),
                 ],
-                capture_output=True,
-                text=True,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True,
                 cwd=str(REPO_ROOT),
                 env=env,
                 timeout=60,
@@ -152,8 +147,7 @@ class OfflineTarballTests(unittest.TestCase):
             # with a test version token.
             head = subprocess.run(
                 ["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD"],
-                capture_output=True,
-                text=True,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True,
                 check=True,
                 timeout=30,
             ).stdout.strip()
@@ -168,8 +162,7 @@ class OfflineTarballTests(unittest.TestCase):
                     "--dist-dir",
                     str(Path(tmp) / "dist-commit"),
                 ],
-                capture_output=True,
-                text=True,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True,
                 cwd=str(REPO_ROOT),
                 env=env_with_commit,
                 timeout=60,
@@ -191,8 +184,7 @@ class OfflineTarballTests(unittest.TestCase):
                     "--dist-dir",
                     str(Path(tmp) / "dist-ok"),
                 ],
-                capture_output=True,
-                text=True,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True,
                 cwd=str(REPO_ROOT),
                 env=env_test,
                 timeout=60,
@@ -221,8 +213,7 @@ class OfflineTarballTests(unittest.TestCase):
                 ],
                 check=True,
                 cwd=str(REPO_ROOT),
-                capture_output=True,
-                text=True,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True,
                 timeout=60,
             )
             archive = root / "dist" / "oar-0.1.0-test-linux.tar.gz"
@@ -255,8 +246,7 @@ class OfflineTarballTests(unittest.TestCase):
                     "--bin-dir",
                     str(bin_dir),
                 ],
-                capture_output=True,
-                text=True,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True,
                 timeout=60,
                 check=False,
             )
@@ -279,8 +269,7 @@ class OfflineTarballTests(unittest.TestCase):
                     "--bin-dir",
                     str(bin_dir),
                 ],
-                capture_output=True,
-                text=True,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True,
                 timeout=60,
                 check=False,
             )
@@ -305,8 +294,7 @@ class OfflineTarballTests(unittest.TestCase):
 
             smoke = subprocess.run(
                 [str(bin_dir / "oar"), "--version"],
-                capture_output=True,
-                text=True,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True,
                 timeout=30,
                 check=False,
             )
@@ -334,8 +322,7 @@ class OfflineTarballTests(unittest.TestCase):
                     "--bin-dir",
                     str(alien_bin),
                 ],
-                capture_output=True,
-                text=True,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True,
                 timeout=60,
                 check=False,
             )
@@ -359,8 +346,7 @@ class OfflineTarballTests(unittest.TestCase):
                     "--bin-dir",
                     str(bin_dir),
                 ],
-                capture_output=True,
-                text=True,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True,
                 timeout=60,
                 check=False,
             )
@@ -389,8 +375,7 @@ class OfflineTarballTests(unittest.TestCase):
                     "--log-dir",
                     str(log_dir),
                 ],
-                capture_output=True,
-                text=True,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True,
                 timeout=60,
                 check=False,
             )
@@ -420,8 +405,7 @@ class OfflineTarballTests(unittest.TestCase):
                     "--bin-dir",
                     str(bin_dir),
                 ],
-                capture_output=True,
-                text=True,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True,
                 timeout=60,
                 check=False,
             )
@@ -445,8 +429,7 @@ class OfflineTarballTests(unittest.TestCase):
                     str(log_dir),
                     "--purge",
                 ],
-                capture_output=True,
-                text=True,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True,
                 timeout=60,
                 check=False,
             )
@@ -473,8 +456,7 @@ class OfflineTarballTests(unittest.TestCase):
                     str(log_dir),
                     "--purge",
                 ],
-                capture_output=True,
-                text=True,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True,
                 timeout=60,
                 check=False,
             )
@@ -503,8 +485,7 @@ class OfflineTarballTests(unittest.TestCase):
                     str(log_dir),
                     "--purge",
                 ],
-                capture_output=True,
-                text=True,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True,
                 timeout=60,
                 check=False,
             )
@@ -543,8 +524,7 @@ class OfflineTarballTests(unittest.TestCase):
                     "--bin-dir",
                     str(bin2),
                 ],
-                capture_output=True,
-                text=True,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True,
                 timeout=60,
                 check=False,
             )
@@ -576,8 +556,7 @@ class OfflineTarballTests(unittest.TestCase):
                     str(log2),
                     "--purge",
                 ],
-                capture_output=True,
-                text=True,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True,
                 timeout=60,
                 check=False,
             )

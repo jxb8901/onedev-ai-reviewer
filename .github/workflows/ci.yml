@@ -6,12 +6,42 @@ on:
 permissions:
   contents: read
 jobs:
+  # Approved baseline gate (OAR-29): full synthetic suite on CPython 3.6.
+  # Isolated CI container only — target hosts do not require Docker.
+  # Image tag is 3.6.15 (closest maintained 3.6 image); local acceptance
+  # also records evidence on exact 3.6.8. Fail this job rather than
+  # substituting a syntax-only check.
+  test-python36:
+    name: Python 3.6 synthetic suite
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run full synthetic suite in Python 3.6 container
+        run: |
+          docker run --rm \
+            -v "$PWD":/src:ro \
+            -w /src \
+            -e PYTHONPATH=src \
+            python:3.6.15-buster \
+            bash -lc '
+              set -euo pipefail
+              python --version
+              python -c "import sys; v=sys.version_info; assert v[:2]==(3,6) and v[2]>=8"
+              output=$(python -m unittest discover -s tests -v 2>&1)
+              echo "$output"
+              echo "$output" | grep -Eq "^Ran [1-9][0-9]* tests? "
+              echo "$output" | grep -Eq "OK$"
+              python -m oar --help
+              python -m oar --version
+              python -m oar doctor --check prereq --check config --check llm
+            '
+
   test:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        # Python 3.10+ is provisional pending deployment checks (AGENTS.md).
+        # Maintained Python versions alongside the 3.6.8 legacy gate.
         python-version: ["3.10", "3.11", "3.12", "3.13"]
     steps:
       - uses: actions/checkout@v4
@@ -43,6 +73,8 @@ jobs:
           test -s packaging/uninstall.sh
           test -s VERSION
           test -s CHANGELOG.md
+          test -s src/oar/http.py
+          test -s src/oar/compat.py
       # Offline, synthetic tests only; no runtime dependencies to install.
       - name: Run unit tests
         run: |

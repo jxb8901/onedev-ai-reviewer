@@ -11,7 +11,7 @@ Documented; **not** downloaded by the installer:
 | Requirement | Notes |
 |---|---|
 | Linux | Initial target for the offline tar.gz |
-| Python 3.10+ | Provisional pending deployment checks (`AGENTS.md`) |
+| Python 3.6.8+ | Approved baseline RHEL 8.10 / CPython 3.6.8 (`AGENTS.md`, #29) |
 | Git on `PATH` | Used for merge-base diffs (OAR-04); never checks out reviewed commits |
 | TLS trust store | HTTPS to OneDev/gateway when those are configured |
 

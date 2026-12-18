@@ -5,15 +5,13 @@ prints or writes comment bodies, PR titles/descriptions, issue text, tokens,
 hosts, full SHAs, raw version strings, or other enterprise content.
 """
 
-from __future__ import annotations
 
 import json
 import os
-from collections.abc import Mapping
-from dataclasses import dataclass
+from oar.compat import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from oar.clients.onedev import (
     OneDevClient,
@@ -44,9 +42,9 @@ class ProbeTargets:
 
 def credentials_from_env(
     *,
-    environ: Mapping[str, str] | None = None,
-    base_url: str | None = None,
-) -> tuple[str, OneDevCredentials]:
+    environ: Optional[Mapping[str, str]] = None,
+    base_url: Optional[str] = None,
+) -> Tuple[str, OneDevCredentials]:
     env = environ if environ is not None else os.environ
     url = base_url or env.get(ENV_BASE_URL, "").strip()
     user = env.get(ENV_USER, "").strip()
@@ -68,7 +66,7 @@ def credentials_from_env(
     return url, OneDevCredentials(username=user, token=token)
 
 
-def _step(name: str, ok: bool, **detail: Any) -> dict[str, Any]:
+def _step(name: str, ok: bool, **detail: Any) -> Dict[str, Any]:
     allowed = {
         "http_status",
         "path",
@@ -93,7 +91,7 @@ def _step(name: str, ok: bool, **detail: Any) -> dict[str, Any]:
         "coverage",
         "matches_target",
     }
-    row: dict[str, Any] = {"step": name, "ok": ok}
+    row: Dict[str, Any] = {"step": name, "ok": ok}
     for key, value in detail.items():
         if key in allowed:
             row[key] = value
@@ -104,8 +102,8 @@ def run_probe(
     targets: ProbeTargets,
     credentials: OneDevCredentials,
     *,
-    client: OneDevClient | None = None,
-) -> dict[str, Any]:
+    client: Optional[OneDevClient] = None,
+) -> Dict[str, Any]:
     """Execute read probe (optional write) and return a sanitized report."""
     try:
         config = OneDevClientConfig(
@@ -144,8 +142,8 @@ def run_probe(
         }
 
     od = client or OneDevClient(config)
-    steps: list[dict[str, Any]] = []
-    report: dict[str, Any] = {
+    steps: List[Dict[str, Any]] = []
+    report: Dict[str, Any] = {
         "probe": "onedev",
         "status": "INCOMPLETE",
         "contract_status": "UNVERIFIED_UNTIL_INTERNAL_PROBE",

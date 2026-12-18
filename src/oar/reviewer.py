@@ -25,16 +25,16 @@ never silently truncated. Every failure is UNDETERMINED -- an error
 is never reported as "no findings".
 """
 
-from __future__ import annotations
 
 import hashlib
 import json
 import re
+import secrets
 import time
-import uuid
-from dataclasses import dataclass, field
+from oar.compat import dataclass, field
 from enum import Enum
-from typing import Any, Protocol
+from oar.compat import Protocol
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 from oar.diagnostics import (
     CommitIdentity,
@@ -140,13 +140,13 @@ class ReviewInput:
     target_sha: str = ""
     merge_base_sha: str = ""
     diff: str = field(default="", repr=False)
-    changed_paths: tuple[str, ...] = ()
+    changed_paths: Tuple[str, ...] = ()
     requirements: str = field(default="", repr=False)
     # OAR-04 completeness/truncation/identity evidence.
     diff_complete: bool = False
     diff_truncated: bool = False
     diff_empty: bool = False
-    diff_byte_length: int | None = None
+    diff_byte_length: Optional[int] = None
     diff_evidence_source: str = ""
 
     def __post_init__(self) -> None:
@@ -237,14 +237,14 @@ class KnowledgeItem:
 class KnowledgeProvider(Protocol):
     """OAR-10 (#11) seam: selected external knowledge for one review."""
 
-    def load(self, review: ReviewInput) -> tuple[KnowledgeItem, ...]:
+    def load(self, review: ReviewInput) -> Tuple[KnowledgeItem, ...]:
         ...
 
 
 class EmptyKnowledgeProvider:
     """Default when no knowledge root/selection is configured (OAR-10)."""
 
-    def load(self, review: ReviewInput) -> tuple[KnowledgeItem, ...]:
+    def load(self, review: ReviewInput) -> Tuple[KnowledgeItem, ...]:
         return ()
 
 
@@ -252,7 +252,7 @@ class EmptyKnowledgeProvider:
 class Finding:
     severity: str
     path: str
-    line: int | None
+    line: Optional[int]
     message: str = field(repr=False)
     evidence: str = field(repr=False)
 
@@ -260,7 +260,7 @@ class Finding:
 @dataclass(frozen=True)
 class ValidatedResult:
     summary: str = field(repr=False)
-    findings: tuple[Finding, ...] = ()
+    findings: Tuple[Finding, ...] = ()
     coverage: str = "complete"
 
 
@@ -281,7 +281,7 @@ class ReviewError(Exception):
         stage: str,
         status: ExecutionStatus = ExecutionStatus.FAILED,
         finish_reason: str = "",
-        http_status: int | None = None,
+        http_status: Optional[int] = None,
         actual_model: str = "",
         request_id: str = "",
         model: str = "",
@@ -301,8 +301,8 @@ class ReviewError(Exception):
         self.model = model if isinstance(model, str) else ""
 
 
-def _no_duplicates(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    obj: dict[str, object] = {}
+def _no_duplicates(pairs: List[Tuple[str, object]]) -> Dict[str, object]:
+    obj: Dict[str, object] = {}
     for key, value in pairs:
         if key in obj:
             raise ValueError(f"duplicate key: {key}")
@@ -356,7 +356,7 @@ class BasicStructuralValidator:
         findings_raw = raw["findings"]
         if not isinstance(findings_raw, list) or len(findings_raw) > MAX_FINDINGS:
             raise fail("model output findings must be a bounded list")
-        findings: list[Finding] = []
+        findings: List[Finding] = []
         for item in findings_raw:
             if not isinstance(item, dict) or set(item) != _FINDING_KEYS:
                 raise fail("each finding needs severity/path/line/message/evidence")
@@ -399,7 +399,7 @@ class Publisher(Protocol):
 class ShaProvider(Protocol):
     """Re-read current source/target SHAs immediately before publish."""
 
-    def current_shas(self, review: ReviewInput) -> tuple[str, str]:
+    def current_shas(self, review: ReviewInput) -> Tuple[str, str]:
         ...
 
 
@@ -420,12 +420,12 @@ class ReviewReport:
     finish_reason: str = ""
     usage: Usage = field(default_factory=Usage)
     summary: str = field(default="", repr=False)
-    findings: tuple[Finding, ...] = ()
+    findings: Tuple[Finding, ...] = ()
     coverage: str = ""
-    knowledge_names: tuple[str, ...] = ()
+    knowledge_names: Tuple[str, ...] = ()
     knowledge_digest: str = ""
-    knowledge_skipped: tuple[str, ...] = ()
-    knowledge_estimates: tuple[str, ...] = ()
+    knowledge_skipped: Tuple[str, ...] = ()
+    knowledge_estimates: Tuple[str, ...] = ()
     diff_evidence_source: str = ""
     published: bool = False
     publish_receipt_id: str = ""
@@ -433,11 +433,11 @@ class ReviewReport:
     error_stage: str = ""
     error_message: str = ""
     # OAR-06 structured diagnostics for this run.
-    diagnostics: DiagnosticReport | None = field(
+    diagnostics: Optional[DiagnosticReport] = field(
         default=None, repr=False, compare=False
     )
     # Chained cause for trusted local diagnostics.
-    error: ReviewError | None = field(default=None, repr=False, compare=False)
+    error: Optional[ReviewError] = field(default=None, repr=False, compare=False)
 
     @property
     def exit_code(self) -> int:
@@ -514,7 +514,7 @@ _SYSTEM_PROMPT = (
 
 def measure_prompt_bytes(
     review: ReviewInput,
-    knowledge: tuple[KnowledgeItem, ...] = (),
+    knowledge: Tuple[KnowledgeItem, ...] = (),
 ) -> int:
     """UTF-8 size of system prompt + serialized user JSON (no tokenizer)."""
     payload = {
@@ -544,7 +544,7 @@ def measure_prompt_bytes(
 
 def prompt_fits_context(
     prompt_bytes: int,
-    context_limit_tokens: int | None,
+    context_limit_tokens: Optional[int],
     *,
     output_reserve_tokens: int = CONTEXT_OUTPUT_RESERVE_TOKENS,
     safety_margin_tokens: int = CONTEXT_SAFETY_MARGIN_TOKENS,
@@ -566,7 +566,7 @@ def prompt_fits_context(
     )
 
 
-def digest_knowledge(knowledge: tuple[KnowledgeItem, ...]) -> str:
+def digest_knowledge(knowledge: Tuple[KnowledgeItem, ...]) -> str:
     """SHA-256 of name+content+mandatory flag (OAR-10 unified digest)."""
     h = hashlib.sha256()
     for item in knowledge:
@@ -579,7 +579,7 @@ def digest_knowledge(knowledge: tuple[KnowledgeItem, ...]) -> str:
     return h.hexdigest()
 
 
-def _verdict(findings: tuple[Finding, ...]) -> Verdict:
+def _verdict(findings: Tuple[Finding, ...]) -> Verdict:
     if any(f.severity in ("critical", "major") for f in findings):
         return Verdict.CHANGES_REQUIRED
     if findings:
@@ -594,11 +594,11 @@ class ReviewEngine:
         self,
         llm: LLMClient,
         *,
-        knowledge: KnowledgeProvider | None = None,
-        validator: ResultValidator | None = None,
-        publisher: Publisher | None = None,
-        sha_provider: ShaProvider | None = None,
-        context_limit_tokens: int | None = None,
+        knowledge: Optional[KnowledgeProvider] = None,
+        validator: Optional[ResultValidator] = None,
+        publisher: Optional[Publisher] = None,
+        sha_provider: Optional[ShaProvider] = None,
+        context_limit_tokens: Optional[int] = None,
         output_reserve_tokens: int = CONTEXT_OUTPUT_RESERVE_TOKENS,
         safety_margin_tokens: int = CONTEXT_SAFETY_MARGIN_TOKENS,
         known_secrets: Any = (),
@@ -640,9 +640,9 @@ class ReviewEngine:
         model: str,
         run_id: str = "",
         publish: bool = False,
-        context_limit_tokens: int | None = None,
+        context_limit_tokens: Optional[int] = None,
     ) -> ReviewReport:
-        run_id = run_id or uuid.uuid4().hex
+        run_id = run_id or secrets.token_hex(16)
         started = time.monotonic()
         limit = (
             self._context_limit_tokens
@@ -679,13 +679,13 @@ class ReviewEngine:
             requested_model=model,
             diff_evidence_source=review.diff_evidence_source,
         )
-        attribution: dict[str, Any] = {}
+        attribution: Dict[str, Any] = {}
 
         def finish(
             status: ExecutionStatus,
             verdict: Verdict,
             *,
-            error: ReviewError | None = None,
+            error: Optional[ReviewError] = None,
             **extra: Any,
         ) -> ReviewReport:
             diagnostics = session.finalize(status=status)
@@ -811,8 +811,7 @@ class ReviewEngine:
     def _record_failure(
         session: DiagnosticSession,
         exc: ReviewError,
-        attribution: dict[str, Any],
-    ) -> None:
+        attribution: Dict[str, Any]) -> None:
         """Record via adapter-aware record_exception, preserving status.
 
         HTTP status / finish reason / model / request ID come from the
@@ -828,7 +827,7 @@ class ReviewEngine:
             request_id=str(attribution.get("request_id", "") or exc.request_id),
         )
         cause = exc.__cause__ or exc
-        extra: dict[str, Any] = {}
+        extra: Dict[str, Any] = {}
         finish_reason = exc.finish_reason or str(
             attribution.get("finish_reason", "")
         )
@@ -857,7 +856,7 @@ class ReviewEngine:
         model: str,
         prompt: str,
         run_id: str,
-        attribution: dict[str, Any],
+        attribution: Dict[str, Any],
         session: DiagnosticSession,
     ) -> Any:
         try:
@@ -1180,7 +1179,7 @@ class ReviewEngine:
         if paths_bytes > MAX_PROMPT_BYTES // 2:
             raise incomplete("changed paths exceed the aggregate review bound")
 
-    def _load_knowledge(self, review: ReviewInput) -> tuple[KnowledgeItem, ...]:
+    def _load_knowledge(self, review: ReviewInput) -> Tuple[KnowledgeItem, ...]:
         try:
             raw = self._knowledge.load(review)
             items = tuple(raw)
@@ -1241,11 +1240,10 @@ class ReviewEngine:
         return items
 
     def _knowledge_skip_attribution(
-        self, extra_skips: tuple[str, ...]
-    ) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        self, extra_skips: Tuple[str, ...]) -> Tuple[Tuple[str, ...], Tuple[str, ...]]:
         """Merge provider manifest skips with engine trim skips."""
-        skipped: list[str] = list(extra_skips)
-        estimates: list[str] = []
+        skipped: List[str] = list(extra_skips)
+        estimates: List[str] = []
         manifest = getattr(self._knowledge, "last_manifest", None)
         if manifest is not None:
             skip_fn = getattr(manifest, "skip_summaries", None)
@@ -1266,16 +1264,15 @@ class ReviewEngine:
     def _fit_optional_knowledge(
         self,
         review: ReviewInput,
-        knowledge: tuple[KnowledgeItem, ...],
-        context_limit_tokens: int | None,
-    ) -> tuple[tuple[KnowledgeItem, ...], tuple[str, ...]]:
+        knowledge: Tuple[KnowledgeItem, ...],
+        context_limit_tokens: Union[int, None,]) -> Tuple[Tuple[KnowledgeItem, ...], Tuple[str, ...]]:
         """Drop trailing optional items until the serialized prompt fits.
 
         Defense in depth when a provider selected by raw size alone; the
         OAR-10 file provider already measures the same framing.
         """
         items = list(knowledge)
-        trimmed: list[str] = []
+        trimmed: List[str] = []
         while items:
             try:
                 size = measure_prompt_bytes(review, tuple(items))
@@ -1311,9 +1308,8 @@ class ReviewEngine:
     def _build_prompt(
         self,
         review: ReviewInput,
-        knowledge: tuple[KnowledgeItem, ...],
-        context_limit_tokens: int | None,
-    ) -> str:
+        knowledge: Tuple[KnowledgeItem, ...],
+        context_limit_tokens: Union[int, None,]) -> str:
         try:
             prompt_bytes = measure_prompt_bytes(review, knowledge)
             # Rebuild text once for the LLM call (measure already validated

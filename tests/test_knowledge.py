@@ -1,6 +1,7 @@
 """OAR-10 knowledge loader & context budget — synthetic fixtures only."""
 
-from __future__ import annotations
+
+from typing import Dict, Optional
 
 import io
 import json
@@ -99,7 +100,7 @@ class PathValidationTests(unittest.TestCase):
 
 
 class LoaderTests(unittest.TestCase):
-    def _root(self, files: dict[str, str]) -> tempfile.TemporaryDirectory:
+    def _root(self, files: Dict[str, str]) -> tempfile.TemporaryDirectory:
         tmp = tempfile.TemporaryDirectory()
         root = Path(tmp.name)
         for rel, body in files.items():

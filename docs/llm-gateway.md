@@ -1,11 +1,11 @@
 # LLM gateway adapter (OAR-03)
 
-Status: interface, mock and simulated parser implemented. The enterprise
-gateway protocol, model IDs and context limits are **unverified**; no live
-contract is claimed until internal probes run (ADR-004). There is
-deliberately **no real network transport** yet: a caller-supplied flag must
-not enable live calls, and simulated evidence must never be labelled live.
-All examples here are synthetic.
+Status: interface, mock, simulated parser, and a single OpenAI-compatible
+non-streaming `chat/completions` adapter (OAR-29) are implemented. The
+enterprise gateway protocol, model IDs and context limits remain
+**unverified**; `mode=live` labels the transport path only and is **not**
+verified contract evidence (ADR-004 / #13). Simulated evidence must never
+be labelled live. All public examples are synthetic.
 
 ## Interface
 
@@ -15,9 +15,10 @@ All examples here are synthetic.
   `max_tokens` (positive integer) / `temperature` (finite number).
   Prompt content is hidden from reprs.
 - `ChatResponse`: content (hidden from reprs), requested model, **actual
-  model**, **usage** (prompt/completion/total tokens), **finish reason**,
-  **request ID**, latency, and `mode` (`mock` or `simulated`; `live`
-  cannot be claimed until a genuine verified adapter exists).
+  model**, optional **usage** (prompt/completion/total tokens), **finish
+  reason**, **request ID**, latency, optional separated **reasoning**,
+  and `mode` (`mock`, `simulated`, or `live` for the OpenAI-compatible
+  transport path — not verified enterprise acceptance).
 - `LLMClient` protocol: `complete(request) -> ChatResponse`.
 - Errors preserve stage, run ID, requested/actual model, request ID,
   finish reason and HTTP status where available, with identifier values
@@ -42,8 +43,8 @@ A response is a success only when **all** of these hold:
 - content is non-empty;
 - the actual model and request ID are present — they are never
   fabricated from the request;
-- usage is complete with non-negative integer prompt/completion/total
-  tokens;
+- usage is optional; when present, fields that appear must be
+  non-negative integers (never fabricated);
 - the payload is within the size bound (oversized is rejected, never
   silently truncated).
 
@@ -73,20 +74,33 @@ timeout — no URL, headers or credentials. Its responses are labelled
 
 The parser accepts an OpenAI-compatible-shaped chat completion
 (`choices[0].message.content`, `choices[0].finish_reason`, `model`,
-`usage`, `id`). This shape is an assumption to be confirmed or replaced
-by internal gateway probes. A genuine live adapter is a follow-up change
-that must first verify the contract, including trusted endpoint
-destination, HTTPS and redirect rejection, before any real transport is
-enabled. Endpoint and credentials will come from trusted configuration
-(later issue), never from PR content.
+optional `usage`, `id`). Provider reasoning fields
+(`reasoning_content` / `reasoning`) are separated from content. This
+shape is an assumption to be confirmed or replaced by internal gateway
+probes.
+
+## OpenAI-compatible adapter (OAR-29)
+
+`OpenAICompatibleClient` performs one non-streaming POST to
+`chat/completions` via the shared `urllib` transport with an
+**independent** LLM TLS context (verify on by default, custom CA,
+explicit `verify=false` / security level only when approved, warnings in
+doctor/logs, no auto-downgrade, redirects rejected so Bearer tokens never
+cross origins). Configure a complete endpoint or an API base (no
+duplicate `/v1`). Bearer token comes from the per-alias environment
+variable; there is no `/models` dependency. Initial configurable targets
+are context **131072** and max output **16000** (unverified). Optional
+provider reasoning parameters are accepted only from trusted config after
+operator verification. Live Python completion against the enterprise
+gateway and PR comment write remain #13 manual acceptance.
 
 ## Models and limits
 
 - Aliases: `qwen`, `deepseek` (architecture: Models and profiles).
   Actual gateway model IDs behind the aliases are **unknown**.
-- Context limits, output reserves and rate limits are **unknown**; they
-  must be recorded here, sanitized, after internal probes, and enforced
-  through trusted configuration before production use.
+- Initial configurable context/output targets above are **not** measured
+  service limits; conservative output/reasoning reserves apply in
+  knowledge budgeting. Record sanitized actual limits after probes.
 - Explicit unavailable model fails; any fallback must be disclosed and
   the actual model recorded (ADR-018).
 

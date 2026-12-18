@@ -15,7 +15,6 @@ Bare-cache layout is declared for a later phase; this module does not
 fetch, mirror, or populate a cache.
 """
 
-from __future__ import annotations
 
 import math
 import os
@@ -23,10 +22,9 @@ import re
 import selectors
 import subprocess
 import time
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from oar.compat import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 # Git object id (sha-1 or sha-256 hex). Matches OneDev client convention.
 _SHA_RE = re.compile(r"^[0-9a-fA-F]{40}([0-9a-fA-F]{24})?$")
@@ -121,7 +119,7 @@ class CommitIdentity:
     target_sha: str
     merge_base_sha: str
 
-    def public_dict(self) -> dict[str, Any]:
+    def public_dict(self) -> Dict[str, Any]:
         """Allowlisted identity diagnostics (SHA lengths only, not full SHAs)."""
         return {
             "source_sha_len": len(self.source_sha),
@@ -139,11 +137,11 @@ class FileChange:
 
     status: str
     path: str
-    old_path: str | None = None
-    score: int | None = None
+    old_path: Optional[str] = None
+    score: Optional[int] = None
     binary: bool = False
 
-    def public_dict(self) -> dict[str, Any]:
+    def public_dict(self) -> Dict[str, Any]:
         return {
             "status": self.status,
             "path": self.path,
@@ -158,13 +156,13 @@ class DiffResult:
     """Merge-base-to-source diff with coverage / truncation diagnostics."""
 
     identity: CommitIdentity
-    changes: tuple[FileChange, ...]
+    changes: Tuple[FileChange, ...]
     unified_diff: str
     truncated: bool
     empty: bool
     byte_length: int
 
-    def public_dict(self) -> dict[str, Any]:
+    def public_dict(self) -> Dict[str, Any]:
         return {
             "identity": self.identity.public_dict(),
             "change_count": len(self.changes),
@@ -185,12 +183,12 @@ class GitError(Exception):
         message: str,
         *,
         stage: str,
-        git_exit_code: int | None = None,
-        cause: BaseException | None = None,
-        partial_stdout: bytes | None = None,
-        argv: Sequence[str] | None = None,
-        repo_path: str | None = None,
-        stderr: bytes | None = None,
+        git_exit_code: Optional[int] = None,
+        cause: Optional[BaseException] = None,
+        partial_stdout: Optional[bytes] = None,
+        argv: Optional[Sequence[str]] = None,
+        repo_path: Optional[str] = None,
+        stderr: Optional[bytes] = None,
         terminated_for_budget: bool = False,
     ) -> None:
         super().__init__(message)
@@ -203,7 +201,7 @@ class GitError(Exception):
         self.terminated_for_budget = terminated_for_budget
         self.__cause__ = cause
 
-    def public_dict(self) -> dict[str, Any]:
+    def public_dict(self) -> Dict[str, Any]:
         """Allowlisted diagnostics only (no argv, paths, stderr, or secrets)."""
         return {
             "error": self.__class__.__name__,
@@ -217,7 +215,7 @@ class GitError(Exception):
             "stderr_bytes": len(self.stderr) if self.stderr is not None else None,
         }
 
-    def trusted_dict(self) -> dict[str, Any]:
+    def trusted_dict(self) -> Dict[str, Any]:
         """Full local diagnostics for trusted operators (not public fixtures)."""
         return {
             "error": self.__class__.__name__,
@@ -296,7 +294,7 @@ def _sanitize_project_key(project_key: str) -> str:
     parts = [p for p in text.split("/") if p]
     if not parts or any(p in (".", "..") for p in parts):
         raise GitError("project_key must not contain traversal segments", stage="bare_cache")
-    safe: list[str] = []
+    safe: List[str] = []
     for part in parts:
         cleaned = re.sub(r"[^A-Za-z0-9._@+-]+", "_", part)
         if not cleaned or cleaned in (".", ".."):
@@ -566,7 +564,7 @@ class GitRepository:
 
     def _ls_tree_entry(
         self, commit: str, rel_path: str
-    ) -> tuple[str, str, str] | None:
+    ) -> Optional[Tuple[str, str, str]]:
         # Literal pathspec so glob/magic characters cannot widen the match.
         pathspec = f":(literal){rel_path}"
         out = self._run(
@@ -618,7 +616,7 @@ class GitRepository:
         source: str,
         *,
         rename_detection: bool,
-    ) -> list[dict[str, Any]]:
+    ) -> List[Dict[str, Any]]:
         args = self._diff_command(
             [
                 "--name-status",
@@ -641,7 +639,7 @@ class GitRepository:
         source: str,
         *,
         rename_detection: bool,
-    ) -> set[str]:
+    ) -> Set[str]:
         """Detect binary paths via ``git diff --numstat`` (``-`` placeholders)."""
         args = self._diff_command(
             [
@@ -665,7 +663,7 @@ class GitRepository:
         source: str,
         *,
         rename_detection: bool,
-    ) -> tuple[str, bool, int]:
+    ) -> Tuple[str, bool, int]:
         args = self._diff_command(
             [
                 "--binary",
@@ -700,7 +698,7 @@ class GitRepository:
         data = out.stdout_bytes
         return data.decode("utf-8", errors="replace"), False, len(data)
 
-    def _diff_command(self, tail: Sequence[str]) -> list[str]:
+    def _diff_command(self, tail: Sequence[str]) -> List[str]:
         return [
             "-c",
             "diff.external=",
@@ -724,7 +722,7 @@ class GitRepository:
         *,
         stage: str,
         check: bool = True,
-        max_stdout_bytes: int | None = None,
+        max_stdout_bytes: Optional[int] = None,
     ) -> "_GitCommandResult":
         git = self._config.git_executable
         argv = [git, "-c", "core.hooksPath=/dev/null", *args]
@@ -840,7 +838,7 @@ class _ProcessTimeout(Exception):
         self.stderr = stderr
 
 
-def _close_pipes(proc: subprocess.Popen[bytes]) -> None:
+def _close_pipes(proc: subprocess.Popen) -> None:
     for stream in (proc.stdout, proc.stderr, proc.stdin):
         if stream is not None:
             try:
@@ -849,7 +847,7 @@ def _close_pipes(proc: subprocess.Popen[bytes]) -> None:
                 pass
 
 
-def _terminate_and_reap(proc: subprocess.Popen[bytes]) -> int:
+def _terminate_and_reap(proc: subprocess.Popen) -> int:
     if proc.poll() is None:
         try:
             proc.terminate()
@@ -866,8 +864,8 @@ def _terminate_and_reap(proc: subprocess.Popen[bytes]) -> int:
 
 
 def _budget_stop(
-    proc: subprocess.Popen[bytes],
-) -> tuple[int, bool]:
+    proc: subprocess.Popen,
+) -> Tuple[int, bool]:
     """Stop reading on budget overflow.
 
     Returns ``(returncode, terminated_for_budget)``. Only True when we
@@ -882,12 +880,12 @@ def _budget_stop(
 
 
 def _communicate_bounded(
-    proc: subprocess.Popen[bytes],
+    proc: subprocess.Popen,
     *,
     timeout_s: float,
-    max_stdout_bytes: int | None,
+    max_stdout_bytes: Optional[int],
     max_stderr_bytes: int,
-) -> tuple[bytes, bytes, int, bool, bool, bool]:
+) -> Tuple[bytes, bytes, int, bool, bool, bool]:
     """Read stdout/stderr concurrently under a whole-command deadline.
 
     Uses nonblocking ``os.read`` on the pipe FDs so a short prefix followed
@@ -903,8 +901,8 @@ def _communicate_bounded(
     os.set_blocking(stderr_fd, False)
 
     deadline = time.monotonic() + timeout_s
-    stdout_chunks: list[bytes] = []
-    stderr_chunks: list[bytes] = []
+    stdout_chunks: List[bytes] = []
+    stderr_chunks: List[bytes] = []
     stdout_size = 0
     stderr_size = 0
     hit_stdout_budget = False
@@ -1017,7 +1015,7 @@ def _communicate_bounded(
             _close_pipes(proc)
 
 
-def _scrubbed_git_env() -> dict[str, str]:
+def _scrubbed_git_env() -> Dict[str, str]:
     """Minimal env for git: keep PATH/lang, drop hook and external-diff vars."""
     keep = ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "SYSTEMROOT", "WINDIR")
     env = {k: v for k, v in os.environ.items() if k in keep}
@@ -1075,7 +1073,7 @@ def _valid_numstat_count(value: str) -> bool:
     return value == "-" or value.isdigit()
 
 
-def _parse_name_status_z(data: bytes) -> list[dict[str, Any]]:
+def _parse_name_status_z(data: bytes) -> List[Dict[str, Any]]:
     """Parse ``git diff --name-status -z``; fail closed on malformed records."""
     if not data:
         return []
@@ -1083,7 +1081,7 @@ def _parse_name_status_z(data: bytes) -> list[dict[str, Any]]:
     parts = data.split(b"\0")
     if parts and parts[-1] == b"":
         parts.pop()
-    results: list[dict[str, Any]] = []
+    results: List[Dict[str, Any]] = []
     i = 0
     while i < len(parts):
         status_raw = parts[i].decode("utf-8", errors="surrogateescape")
@@ -1094,7 +1092,7 @@ def _parse_name_status_z(data: bytes) -> list[dict[str, Any]]:
                 stage="name_status",
             )
         status = status_raw[0]
-        score: int | None = None
+        score: Optional[int] = None
         if len(status_raw) > 1:
             rest = status_raw[1:]
             if not rest.isdigit():
@@ -1144,7 +1142,7 @@ def _parse_name_status_z(data: bytes) -> list[dict[str, Any]]:
     return results
 
 
-def _parse_binary_paths_numstat_z(data: bytes) -> set[str]:
+def _parse_binary_paths_numstat_z(data: bytes) -> Set[str]:
     """Parse ``git diff --numstat -z`` with the exact Git NUL grammar.
 
     Non-rename: ``added TAB deleted TAB path NUL``
@@ -1159,7 +1157,7 @@ def _parse_binary_paths_numstat_z(data: bytes) -> set[str]:
     parts = data.split(b"\0")
     if parts and parts[-1] == b"":
         parts.pop()
-    binary: set[str] = set()
+    binary: Set[str] = set()
     i = 0
     while i < len(parts):
         record = parts[i]

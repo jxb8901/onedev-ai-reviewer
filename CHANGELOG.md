@@ -6,7 +6,7 @@ gateway contracts remain unverified until internal probes succeed.
 
 ## [0.1.0.dev0] — unreleased
 
-Foundation work toward v0.1.0-rc1 (issue #12 / OAR-11).
+Foundation work toward v0.1.0-rc1 (issues #12 / OAR-11, #29 runtime baseline).
 
 ### Added
 
@@ -17,6 +17,9 @@ Foundation work toward v0.1.0-rc1 (issue #12 / OAR-11).
   LLM mock probe, optional OneDev connectivity when credentials are set.
 - Automated synthetic acceptance suite and package-exclusion checks.
 - INSTALL, ACCEPTANCE and TROUBLESHOOTING guides; sample prompts/schemas.
+- Shared `urllib` HTTP/TLS helpers, independent OneDev/LLM SSL contexts,
+  OpenAI-compatible non-streaming `chat/completions` adapter, Python
+  3.6.8 syntax/API floor, and CI synthetic gate on CPython 3.6 (OAR-29).
 
 ### Notes
 
@@ -24,3 +27,4 @@ Foundation work toward v0.1.0-rc1 (issue #12 / OAR-11).
   maintainer publishes the asset (OAR-09 publisher is on main). Mock
   evidence alone is not a production release.
 - Live gateway protocol and OneDev REST contracts are **unverified**.
+  Live Python completion / PR comment write remain #13 manual acceptance.

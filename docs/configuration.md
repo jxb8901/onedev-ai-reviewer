@@ -32,8 +32,22 @@ non-empty `models` object. Each model entry may set:
   whitespace/control characters, no userinfo — even empty — and no
   query or fragment, including bare `?`/`#` delimiters)
 - `api_key_env` (environment variable **name** or `null`)
-- `context_limit_tokens` (positive integer or `null`)
+- `context_limit_tokens` (positive integer or `null`; default `131072`,
+  unverified)
+- `max_output_tokens` (positive integer or `null`; default `16000`,
+  unverified)
 - `timeout_seconds` (finite, in `(0, 600]`, default 60)
+
+Optional top-level `tls` object with independent `onedev` / `llm`
+objects (OAR-29):
+
+- `verify` (boolean, default `true`)
+- `ca_file` (path string or `null`; rejected when combined with
+  `verify=false`)
+- `security_level` (integer `0..5` or `null`; per-context OpenSSL cipher
+  `@SECLEVEL` only — never a global policy change)
+
+Doctor warns when verification is disabled or a security level is set.
 
 Optional `knowledge` object (when present):
 

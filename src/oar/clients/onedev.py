@@ -8,7 +8,6 @@ treat this module as a verified contract.
 Stdlib only: ``urllib``, ``json``, ``ssl``, ``base64``, ``re``.
 """
 
-from __future__ import annotations
 
 import base64
 import http.client
@@ -19,9 +18,8 @@ import ssl
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Mapping, MutableMapping, Sequence
-from dataclasses import dataclass
-from typing import Any, Callable
+from oar.compat import dataclass
+from typing import Any, Callable, Dict, List, Mapping, MutableMapping, Optional, Sequence, Set, Tuple, Type, Union
 from urllib.request import Request
 
 # Public help / 16.5.8 source: API prefix is ``/~api`` (since OneDev 7.8.0).
@@ -97,6 +95,8 @@ class OneDevClientConfig:
     credentials: OneDevCredentials
     timeout_s: float = 30.0
     verify_tls: bool = True
+    ca_file: Optional[str] = None
+    tls_security_level: Optional[int] = None
     allow_http: bool = False
     user_agent: str = "oar-onedev-client/0.1"
     max_response_bytes: int = MAX_RESPONSE_BYTES
@@ -115,6 +115,25 @@ class OneDevClientConfig:
         ):
             raise ValueError("max_response_bytes must be a positive int")
         validate_base_url(self.base_url, allow_http=self.allow_http)
+        # Validate TLS combination early (independent of LLM TLS).
+        from oar.http import TlsConfigError, validate_tls_settings
+
+        try:
+            object.__setattr__(
+                self,
+                "_tls",
+                validate_tls_settings(
+                    verify=self.verify_tls,
+                    ca_file=self.ca_file,
+                    security_level=self.tls_security_level,
+                ),
+            )
+        except TlsConfigError as exc:
+            raise ValueError("OneDev TLS settings invalid: {0}".format(exc)) from exc
+
+    @property
+    def tls(self):
+        return self._tls
 
 
 class OneDevError(Exception):
@@ -125,10 +144,10 @@ class OneDevError(Exception):
         message: str,
         *,
         stage: str,
-        http_status: int | None = None,
-        method: str | None = None,
-        path: str | None = None,
-        cause: BaseException | None = None,
+        http_status: Optional[int] = None,
+        method: Optional[str] = None,
+        path: Optional[str] = None,
+        cause: Optional[BaseException] = None,
     ) -> None:
         super().__init__(message)
         self.stage = stage
@@ -137,7 +156,7 @@ class OneDevError(Exception):
         self.path = path
         self.__cause__ = cause
 
-    def public_dict(self) -> dict[str, Any]:
+    def public_dict(self) -> Dict[str, Any]:
         """Allowlisted diagnostics only (no bodies, hosts, or secrets)."""
         return {
             "error": self.__class__.__name__,
@@ -240,7 +259,7 @@ def require_int_id(value: Any, *, stage: str, path: str, field: str) -> int:
 
 
 def _read_bounded(stream: Any, limit: int) -> bytes:
-    chunks: list[bytes] = []
+    chunks: List[bytes] = []
     total = 0
     while True:
         chunk = stream.read(min(65536, limit - total + 1))
@@ -256,30 +275,18 @@ def _read_bounded(stream: Any, limit: int) -> bytes:
     return b"".join(chunks)
 
 
-UrlOpener = Callable[[Request, float | None], Any]
+UrlOpener = Callable[[Request, Optional[float]], Any]
 
 
-class _RejectRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Never follow redirects: Authorization must not leave the request URL."""
+def _default_opener(verify_tls: bool = True, tls=None) -> UrlOpener:
+    """Build an opener with an independent OneDev SSL context (OAR-29)."""
+    from oar.http import TlsSettings, build_opener, validate_tls_settings
 
-    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
-        # Returning None keeps the original HTTPError (3xx) for the caller.
-        return None
-
-
-def _default_opener(verify_tls: bool) -> UrlOpener:
-    context = (
-        ssl.create_default_context()
-        if verify_tls
-        else ssl._create_unverified_context()  # noqa: SLF001 — explicit opt-out
-    )
-    https_handler = urllib.request.HTTPSHandler(context=context)
-    opener = urllib.request.build_opener(https_handler, _RejectRedirectHandler)
-
-    def open_url(request: Request, timeout: float | None) -> Any:
-        return opener.open(request, timeout=timeout)
-
-    return open_url
+    if tls is None:
+        tls = validate_tls_settings(verify=verify_tls)
+    elif not isinstance(tls, TlsSettings):
+        raise TypeError("tls must be a TlsSettings instance")
+    return build_opener(tls)
 
 
 class OneDevClient:
@@ -289,10 +296,12 @@ class OneDevClient:
         self,
         config: OneDevClientConfig,
         *,
-        opener: UrlOpener | None = None,
+        opener: Optional[UrlOpener] = None,
     ) -> None:
         self._config = config
-        self._opener = opener or _default_opener(config.verify_tls)
+        self._opener = opener or _default_opener(
+            verify_tls=config.verify_tls, tls=config.tls
+        )
         self._secrets = (config.credentials.token, config.credentials.username)
 
     @property
@@ -309,8 +318,8 @@ class OneDevClient:
         method: str,
         path: str,
         *,
-        query: Mapping[str, str | int] | None = None,
-        body: Any | None = None,
+        query: Optional[Mapping[str, Union[str, int]]] = None,
+        body: Optional[Any] = None,
         expect_json: bool = True,
         allow_empty: bool = False,
         stage: str = "onedev_http",
@@ -330,7 +339,7 @@ class OneDevClient:
             "User-Agent": self._config.user_agent,
             "Authorization": self._auth_header(),
         }
-        data: bytes | None = None
+        data: Optional[bytes] = None
         if body is not None:
             data = json.dumps(body).encode("utf-8")
             headers["Content-Type"] = "application/json"
@@ -499,13 +508,13 @@ class OneDevClient:
             path=VERSION_PATH_16_5,
         )
 
-    def probe_version_endpoints(self) -> dict[str, Any]:
+    def probe_version_endpoints(self) -> Dict[str, Any]:
         """Try 16.5.8 and 17.x version paths; record allowlisted outcomes.
 
         ``matches_target`` compares the actual returned version string to the
         16.5.x goal family locally. Raw version values are never included.
         """
-        results: dict[str, Any] = {}
+        results: Dict[str, Any] = {}
         for label, path in (
             ("16.5.x", VERSION_PATH_16_5),
             ("17.x", VERSION_PATH_17),
@@ -544,7 +553,7 @@ class OneDevClient:
             value, stage="onedev_project_id", path="/projects/ids/{path}", field="project_id"
         )
 
-    def get_project(self, project_id: int) -> dict[str, Any]:
+    def get_project(self, project_id: int) -> Dict[str, Any]:
         path = f"/projects/{project_id}"
         value = self.request("GET", path, stage="onedev_project")
         if not isinstance(value, dict):
@@ -569,7 +578,7 @@ class OneDevClient:
         *,
         offset: int = 0,
         count: int = 100,
-    ) -> list[dict[str, Any]]:
+    ) -> List[Dict[str, Any]]:
         value = self.request(
             "GET",
             "/pulls",
@@ -582,7 +591,7 @@ class OneDevClient:
                 stage="onedev_pr_query",
                 path="/pulls",
             )
-        rows: list[dict[str, Any]] = []
+        rows: List[Dict[str, Any]] = []
         for item in value:
             if not isinstance(item, dict):
                 raise OneDevError(
@@ -598,8 +607,8 @@ class OneDevClient:
         project_path: str,
         number: int,
         *,
-        expected_project_id: int | None = None,
-    ) -> dict[str, Any]:
+        expected_project_id: Optional[int] = None,
+    ) -> Dict[str, Any]:
         """Resolve UI PR number to internal id via Number query.
 
         Validates returned ``number`` and optional ``targetProjectId`` before
@@ -659,7 +668,7 @@ class OneDevClient:
         row["number"] = row_number
         return row
 
-    def get_pull_request(self, request_id: int) -> dict[str, Any]:
+    def get_pull_request(self, request_id: int) -> Dict[str, Any]:
         value = self.request(
             "GET", f"/pulls/{request_id}", stage="onedev_pr_get"
         )
@@ -683,7 +692,7 @@ class OneDevClient:
             )
         return value
 
-    def get_pull_request_updates(self, request_id: int) -> list[dict[str, Any]]:
+    def get_pull_request_updates(self, request_id: int) -> List[Dict[str, Any]]:
         value = self.request(
             "GET", f"/pulls/{request_id}/updates", stage="onedev_pr_updates"
         )
@@ -693,7 +702,7 @@ class OneDevClient:
                 stage="onedev_pr_updates",
                 path="/pulls/{requestId}/updates",
             )
-        rows: list[dict[str, Any]] = []
+        rows: List[Dict[str, Any]] = []
         for item in value:
             if not isinstance(item, dict):
                 raise OneDevError(
@@ -704,7 +713,7 @@ class OneDevClient:
             rows.append(item)
         return rows
 
-    def get_merge_preview(self, request_id: int) -> dict[str, Any] | None:
+    def get_merge_preview(self, request_id: int) -> Optional[Dict[str, Any]]:
         value = self.request(
             "GET",
             f"/pulls/{request_id}/merge-preview",
@@ -721,7 +730,7 @@ class OneDevClient:
             )
         return value
 
-    def get_pull_request_comments(self, request_id: int) -> list[dict[str, Any]]:
+    def get_pull_request_comments(self, request_id: int) -> List[Dict[str, Any]]:
         value = self.request(
             "GET", f"/pulls/{request_id}/comments", stage="onedev_pr_comments"
         )
@@ -731,7 +740,7 @@ class OneDevClient:
                 stage="onedev_pr_comments",
                 path="/pulls/{requestId}/comments",
             )
-        rows: list[dict[str, Any]] = []
+        rows: List[Dict[str, Any]] = []
         for item in value:
             if not isinstance(item, dict):
                 raise OneDevError(
@@ -742,7 +751,7 @@ class OneDevClient:
             rows.append(item)
         return rows
 
-    def get_fixed_issue_ids(self, request_id: int) -> list[int]:
+    def get_fixed_issue_ids(self, request_id: int) -> List[int]:
         value = self.request(
             "GET",
             f"/pulls/{request_id}/fixed-issue-ids",
@@ -769,13 +778,13 @@ class OneDevClient:
         request_id: int,
         content: str,
         *,
-        user_id: int | None = None,
+        user_id: Optional[int] = None,
     ) -> int:
         """Create a PR comment; returns new comment id.
 
         Body shape is provisional (public help uses requestId/content/userId).
         """
-        body: dict[str, Any] = {"requestId": request_id, "content": content}
+        body: Dict[str, Any] = {"requestId": request_id, "content": content}
         if user_id is not None:
             body["userId"] = user_id
         value = self.request(
@@ -808,7 +817,7 @@ class OneDevClient:
                 path="/pull-request-comments/{commentId}",
             )
 
-    def get_pull_request_comment(self, comment_id: int) -> dict[str, Any]:
+    def get_pull_request_comment(self, comment_id: int) -> Dict[str, Any]:
         value = self.request(
             "GET",
             f"/pull-request-comments/{comment_id}",
@@ -836,7 +845,7 @@ class OneDevClient:
 
     # --- Issues (linked / fixed) ------------------------------------------
 
-    def get_issue(self, issue_id: int) -> dict[str, Any]:
+    def get_issue(self, issue_id: int) -> Dict[str, Any]:
         value = self.request("GET", f"/issues/{issue_id}", stage="onedev_issue")
         if not isinstance(value, dict):
             raise OneDevError(
@@ -846,7 +855,7 @@ class OneDevClient:
             )
         return value
 
-    def get_issue_pull_requests(self, issue_id: int) -> list[Any]:
+    def get_issue_pull_requests(self, issue_id: int) -> List[Any]:
         value = self.request(
             "GET", f"/issues/{issue_id}/pulls", stage="onedev_issue_pulls"
         )
@@ -858,7 +867,7 @@ class OneDevClient:
             )
         return value
 
-    def get_issue_links(self, issue_id: int) -> list[Any]:
+    def get_issue_links(self, issue_id: int) -> List[Any]:
         value = self.request(
             "GET", f"/issues/{issue_id}/links", stage="onedev_issue_links"
         )
@@ -875,8 +884,8 @@ def extract_commit_identity(
     pr: Mapping[str, Any],
     updates: Sequence[Mapping[str, Any]],
     *,
-    expected_request_id: int | None = None,
-) -> dict[str, Any]:
+    expected_request_id: Optional[int] = None,
+) -> Dict[str, Any]:
     """Extract provisional historical SHA *candidates* from OneDev fields.
 
     These values are **not** established as the current target HEAD or the
@@ -900,8 +909,8 @@ def extract_commit_identity(
             path="/pulls/{requestId}/updates",
         )
 
-    seen_ids: set[int] = set()
-    normalized: list[tuple[int, Mapping[str, Any]]] = []
+    seen_ids: Set[int] = set()
+    normalized: List[Tuple[int, Mapping[str, Any]]] = []
     for update in updates:
         if not isinstance(update, Mapping):
             raise OneDevError(
@@ -973,7 +982,7 @@ def sanitize_keys_only(payload: Any, *, max_depth: int = 4) -> Any:
         if depth <= 0:
             return type(node).__name__
         if isinstance(node, dict):
-            out: dict[str, Any] = {}
+            out: Dict[str, Any] = {}
             for key, value in node.items():
                 key_s = str(key)
                 if key_s in _SHAPE_KEY_ALLOWLIST:

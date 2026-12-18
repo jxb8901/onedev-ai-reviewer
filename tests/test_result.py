@@ -4,7 +4,6 @@ Offline only: no OneDev, no gateway, no real review content beyond
 synthetic fixture strings.
 """
 
-from __future__ import annotations
 
 import copy
 import io
