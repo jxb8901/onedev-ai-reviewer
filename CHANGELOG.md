@@ -13,12 +13,15 @@ Foundation work toward v0.1.0-rc1 (issues #12 / OAR-11, #29 runtime baseline).
 - Fixed Traditional Chinese + English bilingual review text (#36):
   one trusted locale instruction and one bilingual Markdown catalog
   for every review (Chinese first, English next in the same
-  summary/finding string fields; one finding per issue). No language
-  config, `--language`, or locale selection. Canonical JSON
-  enums/paths/SHAs/marker and CLI machine-readable status stay
-  English. Prompt budget measures the exact serialized prompt
-  including the instruction; stderr discloses higher output-token
-  use. Live bilingual OneDev publication deferred to #13/#40.
+  summary/finding string fields; one finding per issue). Renderer
+  preserves a controlled paragraph break between language parts
+  (escape each part independently); coverage/omission/truncation
+  explanatory labels are bilingual. No language config, `--language`,
+  or locale selection. Canonical JSON enums/paths/SHAs/marker and CLI
+  machine-readable status stay English. Prompt budget measures the
+  exact serialized prompt including the instruction; stderr discloses
+  higher output-token use. Live bilingual OneDev publication deferred
+  to #13/#40.
 - Offline Linux package build (`packaging/build_offline_tarball.py`),
   install/uninstall scripts, and host layout defaults
   (`/opt/oar`, `/etc/oar`, `/data/oar`, `/var/log/oar`).

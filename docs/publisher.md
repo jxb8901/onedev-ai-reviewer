@@ -43,18 +43,24 @@ CLI subcommand yet (see Limitations), and no built-in live transport.
   aliases, paths, SHAs, summary, findings) is untrusted: known secrets
   passed via `known_secrets` are redacted (plus OAR-06
   credential-pattern redaction), control characters and newlines are
-  collapsed, and Markdown/HTML structure characters (`\` `` ` `` `* _`
-  `[ ] ( ) # | < > @ ~ : . &` etc.) are backslash-escaped, neutralising
-  headings, tables, links, images, code fences, mentions, and
-  autolinks.
+  collapsed for single-line fields, and Markdown/HTML structure
+  characters (`\` `` ` `` `* _` `[ ] ( ) # | < > @ ~ : . &` etc.) are
+  backslash-escaped, neutralising headings, tables, links, images,
+  code fences, mentions, and autolinks. Summary / finding message /
+  evidence use `escape_bilingual_markdown`: each language part is
+  escaped independently, then rejoined with one renderer-owned
+  paragraph break so the trusted Chinese-then-English separation is
+  preserved without reopening Markdown injection.
 - **Bounded size.** Default bound 12,000 chars and 50 findings
   (configurable). Complete mandatory attribution and the marker are
   reserved first; optional rows/sections/findings are added whole or
   dropped whole — never hard-cut, so the table and escapes cannot be
-  split. If the minimum cannot fit, rendering refuses. Truncation
-  carries an explicit note listing shown/total findings and any
-  omitted optional rows/Summary (Usage, Knowledge, …); note budget is
-  reserved while packing so those omissions cannot be silent.
+  split. If the minimum cannot fit, rendering refuses.   Truncation
+  carries an explicit bilingual note listing shown/total findings and
+  any omitted optional rows/Summary (Usage, Knowledge, …); note budget
+  is reserved while packing so those omissions cannot be silent.
+  Coverage/omission/truncation explanatory labels are bilingual;
+  canonical status tokens, identifiers and the marker stay English.
 - **Dry-run default.** `CommentPublisher(transport)` defaults to
   `dry_run=True`: it renders `last_preview` and returns a receipt
   with explicit `published=False` status without touching the

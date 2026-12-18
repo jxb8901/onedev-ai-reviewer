@@ -22,7 +22,13 @@ from oar.locale import (
     verdict_label,
 )
 from oar.llm import MockLLMClient, Usage
-from oar.publisher import CommentPublisher, MockTransport, render_markdown
+from oar.publisher import (
+    CommentPublisher,
+    MockTransport,
+    escape_bilingual_markdown,
+    escape_markdown,
+    render_markdown,
+)
 from oar.result import Severity
 from oar.reviewer import (
     Finding,
@@ -165,9 +171,74 @@ class FixedBilingualMarkdownTests(unittest.TestCase):
         self.assertIn(severity_label(Severity.WARNING.value), text)
         self.assertIn("### 摘要 / Summary", text)
         self.assertIn("### 發現項 / Findings (1)", text)
+        self.assertIn("| Coverage | 完整 / complete |", text)
+        self.assertIn("證據 / Evidence:", text)
         self.assertIn("oar-review:v1", text)
         self.assertIn(SOURCE, text)
         self.assertIn("app\\.py", text)
+
+    def test_rendered_bilingual_separation_not_collapsed(self):
+        """Regression: renderer must keep a break between zh and en."""
+        report = make_report(
+            summary="中文摘要一行\nEnglish summary line",
+            findings=(
+                Finding(
+                    severity="major",
+                    path="app.py",
+                    line=1,
+                    message="中文訊息\nEnglish message",
+                    evidence="中文證據\nEnglish evidence",
+                ),
+            ),
+        )
+        text = render_markdown(report)
+        # Collapsed single-line form must not appear for summary.
+        self.assertNotIn("中文摘要一行 English summary line", text)
+        self.assertIn("中文摘要一行", text)
+        self.assertIn("English summary line", text)
+        zh_at = text.index("中文摘要一行")
+        en_at = text.index("English summary line")
+        self.assertLess(zh_at, en_at)
+        between = text[zh_at + len("中文摘要一行") : en_at]
+        self.assertIn("\n", between)
+        # Finding message/evidence likewise keep a renderer-owned break.
+        self.assertNotIn("中文訊息 English message", text)
+        self.assertIn("中文訊息", text)
+        self.assertIn("English message", text)
+        msg_zh = text.index("中文訊息")
+        msg_en = text.index("English message")
+        self.assertLess(msg_zh, msg_en)
+        self.assertIn("\n", text[msg_zh + len("中文訊息") : msg_en])
+        self.assertIn("中文證據", text)
+        self.assertIn("English evidence", text)
+        ev_zh = text.index("中文證據")
+        ev_en = text.index("English evidence")
+        self.assertLess(ev_zh, ev_en)
+        self.assertIn("\n", text[ev_zh + len("中文證據") : ev_en])
+        # Injection safety still holds across the break.
+        evil = render_markdown(
+            make_report(
+                summary="# 核准\n# Approved @everyone",
+                findings=(),
+                verdict=Verdict.NO_FINDINGS,
+            )
+        )
+        self.assertNotIn("\n# 核准", evil)
+        self.assertNotIn("\n# Approved", evil)
+        self.assertIn("\\# 核准", evil)
+        self.assertIn("\\# Approved", evil)
+
+    def test_escape_bilingual_splits_independently(self):
+        out = escape_bilingual_markdown(
+            "中文 `x`\nEnglish **y**", max_chars=200
+        )
+        self.assertIn("\n\n", out)
+        self.assertIn("\\`x\\`", out)
+        self.assertIn("\\*\\*y\\*\\*", out)
+        # Single-block input stays collapsed (no invented break).
+        single = escape_bilingual_markdown("only one block", max_chars=200)
+        self.assertEqual(single, escape_markdown("only one block", max_chars=200))
+        self.assertNotIn("\n", single)
 
     def test_utf8_escaping_preserved(self):
         report = make_report(

@@ -80,6 +80,31 @@ _MARKDOWN = {
         "No findings were reported for the reviewed diff.",
     ),
     "findings_none": "無 / none",
+    "evidence_label": "證據 / Evidence",
+    "unknown_severity": "未知 / unknown",
+    "unknown_path": "未知路徑 / unknown path",
+    "not_recorded": "未記錄 / not recorded",
+    "coverage_complete": "完整 / complete",
+    "coverage_incomplete": "不完整 / incomplete",
+    "field_truncated_marker": "[已截斷 / truncated]",
+    "section_summary": "摘要 / Summary",
+    "section_usage": "用量 / Usage",
+    "section_knowledge": "知識庫 / Knowledge",
+    "section_knowledge_digest": "知識庫摘要 / Knowledge digest",
+    "section_error_stage": "錯誤階段 / Error stage",
+    "truncation_showing_findings": (
+        "顯示 {shown} / {total} 項發現 / showing {shown} of {total} findings"
+    ),
+    "truncation_sections_omitted": (
+        "省略章節 / sections omitted: {names}"
+    ),
+    "truncation_note": (
+        "[已截斷 / Truncated: {bits}；為符合 {max_chars} 字元上限而省略完整"
+        "章節或發現項。上方必要出處與冪等標記仍完整。"
+        " / whole sections/findings omitted to fit {max_chars} chars. "
+        "Mandatory attribution and the idempotency marker above are "
+        "complete.]"
+    ),
     "verdicts": {
         "NO_FINDINGS": "無發現問題 / No findings",
         "CHANGES_SUGGESTED": "建議修改 / Changes suggested",

@@ -84,7 +84,7 @@ class RenderTests(unittest.TestCase):
         self.assertIn(TGT, text)
         self.assertIn(BASE, text)
         self.assertIn("run\\-1", text)
-        self.assertIn("| Coverage | complete |", text)
+        self.assertIn("| Coverage | 完整 / complete |", text)
         self.assertIn("Findings (1)", text)
         self.assertIn("warning", text)  # canonical OAR-08 severity
         self.assertIn(r"app\.py:1", text)
@@ -158,7 +158,8 @@ class RenderTests(unittest.TestCase):
     def test_escape_markdown_bounds_and_collapses(self) -> None:
         out = escape_markdown("a\n\n# head " + "x" * 500, max_chars=50)
         self.assertNotIn("\n", out)
-        self.assertIn(r"\[truncated\]", out)
+        self.assertIn("truncated", out)
+        self.assertIn("已截斷", out)
 
     def test_findings_bound_truncation_marked(self) -> None:
         findings = tuple(
@@ -167,6 +168,7 @@ class RenderTests(unittest.TestCase):
         )
         text = render_markdown(make_report(findings=findings), max_findings=3)
         self.assertIn("showing 3 of 10 findings", text)
+        self.assertIn("顯示 3 / 10 項發現", text)
         self.assertIn("Findings (10)", text)
 
     def test_size_bound_truncation_marked(self) -> None:
@@ -179,7 +181,7 @@ class RenderTests(unittest.TestCase):
             max_chars=3000,
         )
         self.assertLessEqual(len(text), 3000)
-        self.assertIn("[Truncated:", text)
+        self.assertIn("[已截斷 / Truncated:", text)
         self.assertIn("of 50 findings", text)
         self.assertIn(idempotency_marker(make_report()), text)
 
@@ -205,12 +207,21 @@ class RenderTests(unittest.TestCase):
         )
         text = render_markdown(report, max_chars=1600)
         self.assertLessEqual(len(text), 1600)
-        self.assertIn("[Truncated:", text)
+        self.assertIn("[已截斷 / Truncated:", text)
         self.assertIn("sections omitted:", text)
+        self.assertIn("省略章節", text)
         # At least one optional attribution row or Summary dropped.
         omitted_hit = any(
             name in text
-            for name in ("Usage", "Knowledge", "Knowledge digest", "Summary")
+            for name in (
+                "Usage",
+                "Knowledge",
+                "Knowledge digest",
+                "Summary",
+                "用量",
+                "知識庫",
+                "摘要",
+            )
         )
         self.assertTrue(omitted_hit, text)
         # Finding still present; note is not findings-only.
@@ -618,7 +629,7 @@ class ReviewFixTests(unittest.TestCase):
             BASE,
             "<!-- oar-review:v1",
             "-->",
-            "[Truncated:",
+            "[已截斷 / Truncated:",
         ):
             self.assertIn(required, text)
         # No split table row / escape at end of any line.
@@ -718,7 +729,7 @@ class ReviewFixTests(unittest.TestCase):
         self.assertIn("required", text)
         self.assertIn("Canonical defect", text)
         self.assertIn(r"app\.py:3", text)
-        self.assertIn("| Coverage | complete |", text)
+        self.assertIn("| Coverage | 完整 / complete |", text)
         incomplete = make_report(
             findings=(finding,),
             coverage=Coverage(mandatory_complete=True, truncated=True),
