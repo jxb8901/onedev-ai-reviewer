@@ -45,7 +45,7 @@ class GitFixtureTestCase(unittest.TestCase):
     def tearDown(self) -> None:
         self._tmpdir.cleanup()
 
-    def git(self, repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+    def git(self, repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess:
         env = {
             "PATH": os.environ.get("PATH", ""),
             "GIT_PAGER": "cat",
