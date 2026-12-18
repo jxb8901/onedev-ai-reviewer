@@ -46,11 +46,14 @@ CLI subcommand yet (see Limitations), and no built-in live transport.
   collapsed for single-line fields, and Markdown/HTML structure
   characters (`\` `` ` `` `* _` `[ ] ( ) # | < > @ ~ : . &` etc.) are
   backslash-escaped, neutralising headings, tables, links, images,
-  code fences, mentions, and autolinks. Summary / finding message /
+  code fences, mentions, and autolinks.   Summary / finding message /
   evidence use `escape_bilingual_markdown`: each language part is
   escaped independently, then rejoined with one renderer-owned
-  paragraph break so the trusted Chinese-then-English separation is
-  preserved without reopening Markdown injection.
+  paragraph break (`\\n\\n`) so Chinese and English render on distinct
+  visual lines without reopening Markdown injection. Finding
+  message/evidence emit that blank line as separate paragraphs (not a
+  soft break). The full escaped pair is kept when it fits the field
+  bound; only then is budget split/truncated with an explicit marker.
 - **Bounded size.** Default bound 12,000 chars and 50 findings
   (configurable). Complete mandatory attribution and the marker are
   reserved first; optional rows/sections/findings are added whole or

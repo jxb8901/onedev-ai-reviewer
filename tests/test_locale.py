@@ -178,7 +178,7 @@ class FixedBilingualMarkdownTests(unittest.TestCase):
         self.assertIn("app\\.py", text)
 
     def test_rendered_bilingual_separation_not_collapsed(self):
-        """Regression: renderer must keep a break between zh and en."""
+        """Regression: hard paragraph break between zh and en, not soft."""
         report = make_report(
             summary="中文摘要一行\nEnglish summary line",
             findings=(
@@ -200,21 +200,24 @@ class FixedBilingualMarkdownTests(unittest.TestCase):
         en_at = text.index("English summary line")
         self.assertLess(zh_at, en_at)
         between = text[zh_at + len("中文摘要一行") : en_at]
-        self.assertIn("\n", between)
-        # Finding message/evidence likewise keep a renderer-owned break.
+        # Guaranteed rendered paragraph break (blank line), not a soft
+        # break from a single newline + indent.
+        self.assertIn("\n\n", between)
+        self.assertNotRegex(between, r"^[ \t]+\S")
+        # Finding message/evidence likewise use separate paragraphs.
         self.assertNotIn("中文訊息 English message", text)
-        self.assertIn("中文訊息", text)
-        self.assertIn("English message", text)
         msg_zh = text.index("中文訊息")
         msg_en = text.index("English message")
         self.assertLess(msg_zh, msg_en)
-        self.assertIn("\n", text[msg_zh + len("中文訊息") : msg_en])
-        self.assertIn("中文證據", text)
-        self.assertIn("English evidence", text)
+        msg_between = text[msg_zh + len("中文訊息") : msg_en]
+        self.assertIn("\n\n", msg_between)
+        self.assertNotIn("\n   English message", text)
         ev_zh = text.index("中文證據")
         ev_en = text.index("English evidence")
         self.assertLess(ev_zh, ev_en)
-        self.assertIn("\n", text[ev_zh + len("中文證據") : ev_en])
+        ev_between = text[ev_zh + len("中文證據") : ev_en]
+        self.assertIn("\n\n", ev_between)
+        self.assertNotIn("\n   English evidence", text)
         # Injection safety still holds across the break.
         evil = render_markdown(
             make_report(
@@ -239,6 +242,27 @@ class FixedBilingualMarkdownTests(unittest.TestCase):
         single = escape_bilingual_markdown("only one block", max_chars=200)
         self.assertEqual(single, escape_markdown("only one block", max_chars=200))
         self.assertNotIn("\n", single)
+
+    def test_escape_bilingual_keeps_full_pair_when_fit(self):
+        """Asymmetric pair must not be 50/50-truncated when it fits."""
+        zh = "短"
+        en = "English detail " + ("word " * 20)
+        raw = zh + "\n" + en
+        # Bound large enough for the full escaped pair.
+        out = escape_bilingual_markdown(raw, max_chars=500)
+        self.assertIn(zh, out)
+        # Full English retained (no truncation marker).
+        self.assertIn("word word word", out)
+        self.assertNotIn("truncated", out)
+        self.assertNotIn("已截斷", out)
+        # When combined exceeds the bound, truncate with explicit notice.
+        tight = escape_bilingual_markdown(raw, max_chars=40)
+        self.assertIn("\n\n", tight)
+        self.assertLessEqual(len(tight), 40)
+        self.assertTrue(
+            ("truncated" in tight) or ("已截斷" in tight),
+            tight,
+        )
 
     def test_utf8_escaping_preserved(self):
         report = make_report(

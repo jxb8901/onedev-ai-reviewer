@@ -340,15 +340,30 @@ def escape_bilingual_markdown(
         )
     zh_raw, en_raw = parts[0], parts[1]
     join = _BILINGUAL_BREAK
+    # Prefer the full escaped pair when it already fits the field bound.
+    # Only allocate/truncate when the combined text exceeds max_chars
+    # (avoid needless 50/50 cuts on asymmetric valid pairs).
+    zh_full = escape_markdown(
+        zh_raw, known_secrets=known_secrets, max_chars=max_chars
+    )
+    en_full = escape_markdown(
+        en_raw, known_secrets=known_secrets, max_chars=max_chars
+    )
+    if not zh_full:
+        return en_full
+    if not en_full:
+        return zh_full
+    combined = zh_full + join + en_full
+    if len(combined) <= max_chars:
+        return combined
     available = max(0, max_chars - len(join))
-    # Prefer keeping both parts visible when the budget is tight.
-    zh_budget = available // 2
-    en_budget = available - zh_budget
+    zh_budget = max(1, available // 2)
+    en_budget = max(1, available - zh_budget)
     zh_esc = escape_markdown(
-        zh_raw, known_secrets=known_secrets, max_chars=max(1, zh_budget)
+        zh_raw, known_secrets=known_secrets, max_chars=zh_budget
     )
     en_esc = escape_markdown(
-        en_raw, known_secrets=known_secrets, max_chars=max(1, en_budget)
+        en_raw, known_secrets=known_secrets, max_chars=en_budget
     )
     if not zh_esc:
         return en_esc
@@ -667,14 +682,19 @@ def render_markdown(
 
     def _bilingual_block_lines(prefix, body):
         # type: (str, str) -> List[str]
-        """Attach escaped bilingual body under a list/prefix line."""
+        """Attach escaped bilingual body as separate paragraphs.
+
+        A blank line between language parts is a renderer-owned hard
+        paragraph break (not a Markdown soft break from a single
+        newline + indent), so OneDev shows Chinese and English on
+        distinct visual lines while each part stays escaped.
+        """
         if not body:
             return [prefix] if prefix else []
         parts = body.split(_BILINGUAL_BREAK)
         if len(parts) == 1:
             return [prefix + parts[0]] if prefix else [parts[0]]
-        lines_out = [prefix + parts[0], "   " + parts[1]]
-        return lines_out
+        return [prefix + parts[0], "", parts[1]]
 
     # Each finding is one whole block (never split, evidence never
     # orphaned). Canonical OAR-08 field names (summary/start_line)
