@@ -45,7 +45,7 @@ from oar.config import (
     load_config,
     resolve_model,
 )
-from oar.locale import LanguageError, resolve_language
+from oar.locale import LanguageError, is_bilingual, resolve_language
 from oar.diagnostics import (
     SCENARIO_NAMES,
     build_scenario,
@@ -513,8 +513,9 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "review language for model summary/findings and built-in "
-            "Markdown labels: en (default), zh-CN, or zh-TW "
-            "(CLI overrides config review.language)"
+            "Markdown labels: zh-TW-en (default bilingual), zh-CN-en, "
+            "en, zh-CN, or zh-TW (CLI overrides config review.language; "
+            "bilingual modes use more output tokens)"
         ),
     )
     review.add_argument("--config", default=None, help="trusted JSON config path")
@@ -926,6 +927,18 @@ def _emit_review_side_channel(
     sys.stderr.write(
         "review_mode: {0}\n".format(display_identifier(mode_label))
     )
+    language = getattr(report, "language", "") or ""
+    if language:
+        bilingual_note = (
+            " (bilingual; expect higher output tokens)"
+            if is_bilingual(language)
+            else ""
+        )
+        sys.stderr.write(
+            "review_language: {0}{1}\n".format(
+                display_identifier(language), bilingual_note
+            )
+        )
     sys.stderr.write(
         "dry_run: {0}\n".format("false" if publish else "true")
     )

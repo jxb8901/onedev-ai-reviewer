@@ -2,22 +2,54 @@
 
 Locales are operator-controlled (config ``review.language`` or
 ``oar review --language``). PR content never selects a language.
+
+Default is bilingual ``zh-TW-en`` (Traditional Chinese + English). Also
+supported: ``zh-CN-en``, and monolingual ``en`` / ``zh-CN`` / ``zh-TW``.
 Canonical JSON schema keys/enums, paths, SHAs, evidence structure and
-the publication marker stay English/unchanged; only model-facing locale
-instructions and built-in Markdown headings / verdict / severity labels
-/ advisory notice are localized.
+the publication marker stay English/unchanged. Bilingual modes put
+Chinese first and English immediately after in the same summary and
+finding string fields (one finding per issue; no translation call).
 """
 
-from typing import Dict, Mapping, Optional
+from typing import Dict, Mapping, Optional, Tuple
 
-DEFAULT_LANGUAGE = "en"
-SUPPORTED_LANGUAGES = ("en", "zh-CN", "zh-TW")
+DEFAULT_LANGUAGE = "zh-TW-en"
+SUPPORTED_LANGUAGES = (
+    "zh-TW-en",
+    "zh-CN-en",
+    "en",
+    "zh-CN",
+    "zh-TW",
+)
 SUPPORTED_LANGUAGE_SET = frozenset(SUPPORTED_LANGUAGES)
+BILINGUAL_LANGUAGES = frozenset({"zh-TW-en", "zh-CN-en"})
 
-# English system prompt is owned by oar.reviewer; non-English locales append
-# this trusted instruction (never PR-controlled) so summary/finding text is
-# written in the selected language while keys/enums stay English.
+# Trusted locale instructions appended to the reviewer system prompt
+# (never PR-controlled). Empty for ``en`` so explicit English stays
+# byte-identical to the base system prompt.
 _LOCALE_INSTRUCTIONS = {
+    "zh-TW-en": (
+        "Write the JSON summary and each finding message and evidence as "
+        "paired bilingual text in the same string fields: Traditional "
+        "Chinese (zh-TW) first, then a single newline, then the English "
+        "text immediately after. Do not emit two findings, locations, "
+        "IDs, or severities for one issue; do not add a translation "
+        "request or second pass. Keep every JSON key, severity enum "
+        "value (critical|major|minor|info), coverage enum value, path, "
+        "line, and identifier exactly as specified in English. Bilingual "
+        "output uses more completion tokens than English-only."
+    ),
+    "zh-CN-en": (
+        "Write the JSON summary and each finding message and evidence as "
+        "paired bilingual text in the same string fields: Simplified "
+        "Chinese (zh-CN) first, then a single newline, then the English "
+        "text immediately after. Do not emit two findings, locations, "
+        "IDs, or severities for one issue; do not add a translation "
+        "request or second pass. Keep every JSON key, severity enum "
+        "value (critical|major|minor|info), coverage enum value, path, "
+        "line, and identifier exactly as specified in English. Bilingual "
+        "output uses more completion tokens than English-only."
+    ),
     "zh-CN": (
         "Write the JSON summary and each finding message and evidence in "
         "Simplified Chinese (zh-CN). Keep every JSON key, severity enum "
@@ -40,8 +72,8 @@ class LanguageError(ValueError):
 def normalize_language(value: object) -> str:
     """Return a supported language tag or raise :class:`LanguageError`.
 
-    Exact tags only: ``en``, ``zh-CN``, ``zh-TW``. Rejects blank, wrong
-    case, underscores, and unknown values before any network call.
+    Exact tags only. Rejects blank, wrong case, underscores, and unknown
+    values before any network call.
     """
     if not isinstance(value, str):
         raise LanguageError(
@@ -66,7 +98,7 @@ def resolve_language(
     explicit=None,  # type: Optional[str]
 ):
     # type: (...) -> str
-    """CLI explicit > config > ``en``. Invalid values fail closed."""
+    """CLI explicit > config > ``zh-TW-en``. Invalid values fail closed."""
     if explicit is not None:
         return normalize_language(explicit)
     if config_language is None or config_language == "":
@@ -74,10 +106,14 @@ def resolve_language(
     return normalize_language(config_language)
 
 
+def is_bilingual(language: str) -> bool:
+    return normalize_language(language) in BILINGUAL_LANGUAGES
+
+
 def locale_instruction(language: str) -> str:
     """Trusted locale instruction appended for non-English locales.
 
-    Empty for ``en`` so the serialized English prompt stays byte-identical.
+    Empty for ``en`` so explicit English prompts stay byte-identical.
     """
     lang = normalize_language(language)
     return _LOCALE_INSTRUCTIONS.get(lang, "")
@@ -92,10 +128,18 @@ def system_prompt_for(base_system_prompt: str, language: str = DEFAULT_LANGUAGE)
     return base_system_prompt + " " + extra
 
 
+def _pair(zh: str, en: str) -> str:
+    return "{0} / {1}".format(zh, en)
+
+
+def _pair_block(zh: str, en: str) -> str:
+    return "{0}\n{1}".format(zh, en)
+
+
 # Built-in Markdown catalogs (headings, advisory notice, verdict/severity).
 # Attribution field names, truncation/ops footer and markers stay English.
-# Verdict keys are ReviewReport.Verdict.value strings; severity keys are
-# canonical OAR-08 Severity.value strings.
+# Bilingual catalogs are understandable in both languages; technical IDs
+# stay canonical.
 _MARKDOWN = {
     "en": {
         "heading_current": "## Advisory AI review",
@@ -125,7 +169,6 @@ _MARKDOWN = {
             "CHANGES_REQUIRED": "Changes required",
             "UNDETERMINED": "Undetermined",
         },
-        # English keeps canonical enum values for compatibility.
         "severities": {
             "info": "info",
             "suggestion": "suggestion",
@@ -198,6 +241,75 @@ _MARKDOWN = {
 }  # type: Dict[str, Dict[str, object]]
 
 
+def _strip_md_heading(text: str, level: int) -> str:
+    prefix = "#" * level + " "
+    if text.startswith(prefix):
+        return text[len(prefix) :]
+    return text
+
+
+def _bilingual_catalog(zh_key: str) -> Dict[str, object]:
+    """Merge Chinese + English catalogs for bilingual Markdown chrome."""
+    zh = _MARKDOWN[zh_key]
+    en = _MARKDOWN["en"]
+    return {
+        "heading_current": "## {0}".format(
+            _pair(
+                _strip_md_heading(str(zh["heading_current"]), 2),
+                _strip_md_heading(str(en["heading_current"]), 2),
+            )
+        ),
+        "heading_not_current": "## {0}".format(
+            _pair(
+                _strip_md_heading(str(zh["heading_not_current"]), 2),
+                _strip_md_heading(str(en["heading_not_current"]), 2),
+            )
+        ),
+        "not_current_body": _pair_block(
+            str(zh["not_current_body"]), str(en["not_current_body"])
+        ),
+        "advisory_notice": _pair_block(
+            str(zh["advisory_notice"]), str(en["advisory_notice"])
+        ),
+        "verdict_current": _pair_block(
+            str(zh["verdict_current"]), str(en["verdict_current"])
+        ),
+        "verdict_not_current": _pair_block(
+            str(zh["verdict_not_current"]), str(en["verdict_not_current"])
+        ),
+        "summary_heading": "### {0}".format(
+            _pair(
+                _strip_md_heading(str(zh["summary_heading"]), 3),
+                _strip_md_heading(str(en["summary_heading"]), 3),
+            )
+        ),
+        # Single {count} placeholder — Chinese label / English label (N).
+        "findings_heading": "### {0} / Findings ({{count}})".format(
+            "發現項" if zh_key == "zh-TW" else "发现项"
+        ),
+        "no_summary": _pair(str(zh["no_summary"]), str(en["no_summary"])),
+        "no_findings": _pair_block(str(zh["no_findings"]), str(en["no_findings"])),
+        "findings_none": _pair(str(zh["findings_none"]), str(en["findings_none"])),
+        "verdicts": {
+            key: _pair(str(zh["verdicts"][key]), str(en["verdicts"][key]))  # type: ignore[index]
+            for key in (
+                "NO_FINDINGS",
+                "CHANGES_SUGGESTED",
+                "CHANGES_REQUIRED",
+                "UNDETERMINED",
+            )
+        },
+        "severities": {
+            key: _pair(str(zh["severities"][key]), str(en["severities"][key]))  # type: ignore[index]
+            for key in ("info", "suggestion", "warning", "required")
+        },
+    }
+
+
+_MARKDOWN["zh-TW-en"] = _bilingual_catalog("zh-TW")
+_MARKDOWN["zh-CN-en"] = _bilingual_catalog("zh-CN")
+
+
 def markdown_catalog(language: str = DEFAULT_LANGUAGE) -> Mapping[str, object]:
     """Return the built-in Markdown string catalog for ``language``."""
     lang = normalize_language(language)
@@ -222,10 +334,12 @@ def severity_label(severity_value: str, language: str = DEFAULT_LANGUAGE) -> str
 
 
 __all__ = [
+    "BILINGUAL_LANGUAGES",
     "DEFAULT_LANGUAGE",
     "SUPPORTED_LANGUAGES",
     "SUPPORTED_LANGUAGE_SET",
     "LanguageError",
+    "is_bilingual",
     "locale_instruction",
     "markdown_catalog",
     "normalize_language",

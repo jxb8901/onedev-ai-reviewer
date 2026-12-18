@@ -303,7 +303,7 @@ class RepositoryConfig:
 class ReviewConfig:
     """Trusted review presentation settings (#36)."""
 
-    language: str = "en"
+    language: str = "zh-TW-en"
 
     def redacted_summary(self) -> Dict[str, object]:
         return {"language": self.language}
@@ -740,10 +740,10 @@ def _parse_review(raw: object) -> ReviewConfig:
     if not isinstance(raw, dict):
         raise ConfigError("{0}: must be an object or null".format(where))
     _check_unknown(set(raw), _REVIEW_KEYS, where)
-    from oar.locale import LanguageError, normalize_language
+    from oar.locale import DEFAULT_LANGUAGE, LanguageError, normalize_language
 
     if "language" not in raw or raw.get("language") is None:
-        language = "en"
+        language = DEFAULT_LANGUAGE
     else:
         try:
             language = normalize_language(raw.get("language"))

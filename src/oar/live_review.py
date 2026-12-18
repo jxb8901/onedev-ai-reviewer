@@ -555,7 +555,7 @@ def resolve_verified_review_input(
     pr,  # type: Mapping[str, Any]
     allow_fetch=False,  # type: bool
     network_env=None,  # type: Optional[Mapping[str, str]]
-    language="en",  # type: str
+    language="zh-TW-en",  # type: str
 ):
     # type: (...) -> ReviewInput
     """Verify PR identity once, then resolve authoritative ls-remote tips."""
@@ -697,7 +697,7 @@ def run_live_review(
     environ=None,  # type: Optional[Mapping[str, str]]
     adapters=None,  # type: Optional[LiveReviewAdapters]
     run_id="",  # type: str
-    language="en",  # type: str
+    language="zh-TW-en",  # type: str
 ):
     # type: (...) -> ReviewReport
     """Run one live advisory review. Dry-run unless ``publish`` is True."""

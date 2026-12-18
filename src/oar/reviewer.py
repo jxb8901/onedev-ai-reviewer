@@ -149,7 +149,8 @@ class ReviewInput:
     diff_byte_length: Optional[int] = None
     diff_evidence_source: str = ""
     # Trusted operator locale (#36); never taken from PR content.
-    language: str = "en"
+    # Default bilingual zh-TW-en; explicit en remains available.
+    language: str = "zh-TW-en"
 
     def __post_init__(self) -> None:
         if (
@@ -205,7 +206,7 @@ class ReviewInput:
         title: str,
         description: str,
         requirements: str = "",
-        language: str = "en",
+        language: str = "zh-TW-en",
     ) -> "ReviewInput":
         """Build from an OAR-04 ``DiffResult``, carrying its evidence.
 
@@ -464,7 +465,7 @@ class ReviewReport:
     # Chained cause for trusted local diagnostics.
     error: Optional[ReviewError] = field(default=None, repr=False, compare=False)
     # Trusted operator locale used for prompt + Markdown (#36).
-    language: str = "en"
+    language: str = "zh-TW-en"
 
     @property
     def exit_code(self) -> int:
@@ -543,7 +544,12 @@ def _system_prompt_for_review(review: ReviewInput) -> str:
     """Exact system prompt for this review language (budget + LLM)."""
     from oar.locale import system_prompt_for
 
-    return system_prompt_for(_SYSTEM_PROMPT, getattr(review, "language", "en") or "en")
+    from oar.locale import DEFAULT_LANGUAGE
+
+    return system_prompt_for(
+        _SYSTEM_PROMPT,
+        getattr(review, "language", None) or DEFAULT_LANGUAGE,
+    )
 
 
 def measure_prompt_bytes(
@@ -768,7 +774,7 @@ class ReviewEngine:
             merge_base_sha=review.merge_base_sha,
             requested_model=model,
             diff_evidence_source=review.diff_evidence_source,
-            language=getattr(review, "language", "en") or "en",
+            language=getattr(review, "language", None) or "zh-TW-en",  # DEFAULT_LANGUAGE
         )
         attribution: Dict[str, Any] = {}
 

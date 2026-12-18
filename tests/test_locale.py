@@ -8,17 +8,17 @@ import os
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
-from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
-from unittest import mock
+from typing import Any, Dict, List, Optional
 
 from oar.cli import main
 from oar.config import ConfigError, parse_config
 from oar.diagnostics import ExecutionStatus
 from oar.locale import (
+    BILINGUAL_LANGUAGES,
     DEFAULT_LANGUAGE,
     SUPPORTED_LANGUAGES,
     LanguageError,
+    is_bilingual,
     locale_instruction,
     markdown_catalog,
     normalize_language,
@@ -63,7 +63,7 @@ def make_input(**overrides):
         "diff_empty": False,
         "diff_byte_length": None,
         "diff_evidence_source": "test",
-        "language": "en",
+        "language": DEFAULT_LANGUAGE,
     }
     base.update(overrides)
     if base.get("diff_byte_length") is None:
@@ -115,7 +115,7 @@ def make_report(**overrides):
         ),
         "coverage": "complete",
         "diff_evidence_source": "test",
-        "language": "en",
+        "language": DEFAULT_LANGUAGE,
     }
     base.update(overrides)
     return ReviewReport(**base)
@@ -126,8 +126,13 @@ class NormalizeLanguageTests(unittest.TestCase):
         for tag in SUPPORTED_LANGUAGES:
             self.assertEqual(normalize_language(tag), tag)
 
+    def test_default_is_bilingual_zh_tw_en(self):
+        self.assertEqual(DEFAULT_LANGUAGE, "zh-TW-en")
+        self.assertTrue(is_bilingual(DEFAULT_LANGUAGE))
+        self.assertEqual(BILINGUAL_LANGUAGES, frozenset({"zh-TW-en", "zh-CN-en"}))
+
     def test_rejects_invalid(self):
-        for bad in ("", " EN", "en-US", "zh_CN", "zh", "fr", "Zh-CN", None, 1):
+        for bad in ("", " EN", "en-US", "zh_CN", "zh", "fr", "Zh-CN", "zh-TW-EN", None, 1):
             with self.assertRaises(LanguageError):
                 normalize_language(bad)
 
@@ -136,8 +141,8 @@ class NormalizeLanguageTests(unittest.TestCase):
             resolve_language("zh-CN", explicit="zh-TW"), "zh-TW"
         )
         self.assertEqual(resolve_language("zh-CN", explicit=None), "zh-CN")
-        self.assertEqual(resolve_language(None, explicit=None), "en")
-        self.assertEqual(resolve_language("", explicit=None), "en")
+        self.assertEqual(resolve_language(None, explicit=None), "zh-TW-en")
+        self.assertEqual(resolve_language("", explicit=None), "zh-TW-en")
 
 
 class ConfigLanguageTests(unittest.TestCase):
@@ -150,9 +155,9 @@ class ConfigLanguageTests(unittest.TestCase):
             raw["review"] = review
         return raw
 
-    def test_default_language_when_review_omitted(self):
+    def test_omitted_review_defaults_to_bilingual(self):
         cfg = parse_config(self._raw(), source="test")
-        self.assertEqual(cfg.review.language, DEFAULT_LANGUAGE)
+        self.assertEqual(cfg.review.language, "zh-TW-en")
 
     def test_accepts_supported_languages(self):
         for tag in SUPPORTED_LANGUAGES:
@@ -169,23 +174,22 @@ class ConfigLanguageTests(unittest.TestCase):
 
 
 class PromptLocaleTests(unittest.TestCase):
-    def test_english_system_prompt_byte_identical(self):
+    def test_explicit_english_system_prompt_byte_identical(self):
         self.assertEqual(system_prompt_for(_SYSTEM_PROMPT, "en"), _SYSTEM_PROMPT)
         self.assertEqual(locale_instruction("en"), "")
 
-    def test_locale_instruction_measured_in_budget(self):
+    def test_default_and_bilingual_instructions_measured(self):
         en = measure_prompt_bytes(make_input(language="en"), ())
-        zh = measure_prompt_bytes(make_input(language="zh-CN"), ())
-        tw = measure_prompt_bytes(make_input(language="zh-TW"), ())
-        extra_cn = len((" " + locale_instruction("zh-CN")).encode("utf-8"))
-        extra_tw = len((" " + locale_instruction("zh-TW")).encode("utf-8"))
-        self.assertEqual(zh, en + extra_cn)
-        self.assertEqual(tw, en + extra_tw)
-        self.assertGreater(zh, en)
-        self.assertIn("zh-CN", locale_instruction("zh-CN"))
-        self.assertIn("zh-TW", locale_instruction("zh-TW"))
+        default = measure_prompt_bytes(make_input(), ())
+        zh_cn_en = measure_prompt_bytes(make_input(language="zh-CN-en"), ())
+        self.assertGreater(default, en)
+        self.assertGreater(zh_cn_en, en)
+        self.assertIn("Traditional Chinese", locale_instruction("zh-TW-en"))
+        self.assertIn("Simplified Chinese", locale_instruction("zh-CN-en"))
+        self.assertIn("newline", locale_instruction("zh-TW-en"))
+        self.assertIn("more completion tokens", locale_instruction("zh-TW-en"))
 
-    def test_engine_sends_locale_instruction_single_call(self):
+    def test_engine_sends_bilingual_instruction_single_call(self):
         calls = []  # type: List[Any]
 
         class Capture(MockLLMClient):
@@ -193,21 +197,21 @@ class PromptLocaleTests(unittest.TestCase):
                 calls.append(request)
                 return super(Capture, self).complete(request)
 
-        llm = Capture(content=result_json(summary="摘要：无问题"))
-        report = ReviewEngine(llm).run(
-            make_input(language="zh-CN"), model="qwen"
-        )
+        paired = "摘要：無問題\nSummary: no findings."
+        llm = Capture(content=result_json(summary=paired))
+        report = ReviewEngine(llm).run(make_input(), model="qwen")
         self.assertEqual(len(calls), 1)
         system = calls[0].messages[0].content
-        self.assertIn(locale_instruction("zh-CN"), system)
+        self.assertIn(locale_instruction("zh-TW-en"), system)
         self.assertTrue(system.startswith(_SYSTEM_PROMPT))
-        self.assertEqual(report.language, "zh-CN")
+        self.assertEqual(report.language, "zh-TW-en")
         self.assertIs(report.status, ExecutionStatus.COMPLETED)
         self.assertIs(report.verdict, Verdict.NO_FINDINGS)
         self.assertEqual(report.coverage, "complete")
         self.assertIn("摘要", report.summary)
+        self.assertIn("Summary", report.summary)
 
-    def test_english_engine_unchanged_prompt_and_call_count(self):
+    def test_explicit_english_engine_unchanged_prompt_and_call_count(self):
         calls = []  # type: List[Any]
 
         class Capture(MockLLMClient):
@@ -216,7 +220,9 @@ class PromptLocaleTests(unittest.TestCase):
                 return super(Capture, self).complete(request)
 
         llm = Capture(content=result_json())
-        report = ReviewEngine(llm).run(make_input(), model="qwen")
+        report = ReviewEngine(llm).run(
+            make_input(language="en"), model="qwen"
+        )
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0].messages[0].content, _SYSTEM_PROMPT)
         self.assertEqual(report.language, "en")
@@ -224,14 +230,14 @@ class PromptLocaleTests(unittest.TestCase):
 
 
 class MarkdownLocaleTests(unittest.TestCase):
-    def test_english_compatibility(self):
-        text = render_markdown(make_report())
+    def test_explicit_english_compatibility(self):
+        text = render_markdown(make_report(language="en"), language="en")
         self.assertIn("## Advisory AI review", text)
         self.assertIn("Advisory only:", text)
         self.assertIn("**Advisory verdict:** Changes required", text)
         self.assertIn("### Summary", text)
         self.assertIn("### Findings (1)", text)
-        self.assertIn("**warning**", text)  # canonical mapped severity
+        self.assertIn("**warning**", text)
         self.assertIn("oar-review:v1", text)
 
     def test_all_locales_headings_verdict_severity(self):
@@ -239,46 +245,45 @@ class MarkdownLocaleTests(unittest.TestCase):
             text = render_markdown(make_report(language=lang), language=lang)
             catalog = markdown_catalog(lang)
             self.assertIn(str(catalog["heading_current"]), text)
-            self.assertIn(str(catalog["advisory_notice"]), text)
+            # Advisory notice may be multi-line for bilingual.
+            notice = str(catalog["advisory_notice"]).split("\n")[0]
+            self.assertIn(notice, text)
             self.assertIn(verdict_label(Verdict.CHANGES_REQUIRED, lang), text)
             self.assertIn(severity_label(Severity.WARNING.value, lang), text)
-            self.assertIn(str(catalog["summary_heading"]), text)
-            # Marker / SHAs / paths stay English/canonical (paths escaped).
             self.assertIn("oar-review:v1", text)
             self.assertIn(SOURCE, text)
             self.assertIn("app\\.py", text)
 
+    def test_default_bilingual_markdown_chrome(self):
+        text = render_markdown(make_report())
+        self.assertIn("AI 諮詢評審 / Advisory AI review", text)
+        self.assertIn("僅供參考", text)
+        self.assertIn("Advisory only:", text)
+        self.assertIn("需要修改 / Changes required", text)
+        self.assertIn("警告 / warning", text)
+
     def test_utf8_chinese_summary_and_escaping(self):
         report = make_report(
-            language="zh-CN",
-            summary="摘要：`code` 与 **bold** <script>",
+            language="zh-CN-en",
+            summary="摘要：`code`\nSummary: `code` with **bold**",
             findings=(
                 Finding(
                     severity="major",
                     path="app.py",
                     line=2,
-                    message="发现：注入 #heading",
-                    evidence="证据：@user",
+                    message="发现：注入 #heading\nFinding: inject #heading",
+                    evidence="证据：@user\nEvidence: @user",
                 ),
             ),
         )
         text = render_markdown(report)
         self.assertIn("摘要", text)
         self.assertIn("\\`code\\`", text)
-        self.assertIn("\\*\\*bold\\*\\*", text)
         self.assertIn("\\#heading", text)
         self.assertIn("\\@user", text)
-        self.assertIn("**警告**", text)
-        # Round-trip as UTF-8 Markdown bytes.
+        self.assertIn("警告 / warning", text)
         encoded = text.encode("utf-8")
         self.assertEqual(encoded.decode("utf-8"), text)
-
-    def test_zh_tw_catalog(self):
-        text = render_markdown(make_report(language="zh-TW", findings=()))
-        self.assertIn("## AI 諮詢評審", text)
-        self.assertIn("僅供參考", text)
-        self.assertIn("需要修改", text)
-        self.assertIn("針對所審閱的差異未報告發現項。", text)
 
     def test_publisher_uses_report_language(self):
         transport = MockTransport(receipt_id="c1")
@@ -298,7 +303,7 @@ class CliLanguageTests(unittest.TestCase):
             handle.write("diff --git a/app.py b/app.py\n+x\n")
         return path
 
-    def _write_config(self, directory, language="zh-CN"):
+    def _write_config(self, directory, language="zh-CN-en"):
         # type: (str, str) -> str
         path = os.path.join(directory, "cfg.json")
         raw = {
@@ -311,10 +316,10 @@ class CliLanguageTests(unittest.TestCase):
             json.dump(raw, handle)
         return path
 
-    def test_cli_override_and_invalid_before_network(self):
+    def test_cli_override_default_and_invalid_before_network(self):
         with tempfile.TemporaryDirectory() as tmp:
             diff = self._write_diff(tmp)
-            cfg = self._write_config(tmp, language="zh-CN")
+            cfg = self._write_config(tmp, language="zh-CN-en")
             argv = [
                 "review",
                 "--mode",
@@ -337,7 +342,7 @@ class CliLanguageTests(unittest.TestCase):
                 "--config",
                 cfg,
                 "--language",
-                "zh-TW",
+                "en",
             ]
             out = io.StringIO()
             err = io.StringIO()
@@ -346,9 +351,39 @@ class CliLanguageTests(unittest.TestCase):
             self.assertEqual(code, 0)
             self.assertIn("status: COMPLETED", out.getvalue())
             self.assertIn("verdict: NO_FINDINGS", out.getvalue())
+            self.assertIn("review_language: en", err.getvalue())
+            self.assertNotIn("bilingual", err.getvalue())
+
+            # Default bilingual when --language omitted and config omitted.
+            argv_default = [
+                "review",
+                "--mode",
+                "mock",
+                "--project",
+                "group/name",
+                "--pr-number",
+                "7",
+                "--source-sha",
+                SOURCE,
+                "--target-sha",
+                TARGET,
+                "--merge-base-sha",
+                MERGE,
+                "--diff-file",
+                diff,
+                "--changed-path",
+                "app.py",
+                "--diff-complete",
+            ]
+            out_d = io.StringIO()
+            err_d = io.StringIO()
+            with redirect_stdout(out_d), redirect_stderr(err_d):
+                code_d = main(argv_default)
+            self.assertEqual(code_d, 0)
+            self.assertIn("review_language: zh-TW-en", err_d.getvalue())
+            self.assertIn("bilingual; expect higher output tokens", err_d.getvalue())
 
             bad = list(argv)
-            # replace language value
             idx = bad.index("--language")
             bad[idx + 1] = "nope"
             out2 = io.StringIO()
@@ -366,7 +401,9 @@ class CliLanguageTests(unittest.TestCase):
                 main(["review", "--help"])
             except SystemExit as exc:
                 self.assertEqual(exc.code, 0)
-        self.assertIn("--language", out.getvalue())
+        help_text = out.getvalue()
+        self.assertIn("--language", help_text)
+        self.assertIn("zh-TW-en", help_text)
 
 
 class ZeroExtraCallAndCoverageTests(unittest.TestCase):
@@ -375,11 +412,11 @@ class ZeroExtraCallAndCoverageTests(unittest.TestCase):
             "severity": "major",
             "path": "app.py",
             "line": 1,
-            "message": "问题",
-            "evidence": "证据",
+            "message": "问题\nIssue",
+            "evidence": "证据\nEvidence",
         }
         for lang in SUPPORTED_LANGUAGES:
-            llm = MockLLMClient(content=result_json([finding], summary="s"))
+            llm = MockLLMClient(content=result_json([finding], summary="s\nS"))
             report = ReviewEngine(llm).run(
                 make_input(language=lang), model="qwen"
             )

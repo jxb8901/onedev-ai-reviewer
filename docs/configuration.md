@@ -97,17 +97,25 @@ Optional `knowledge` object (when present):
 
 Optional `review` object (#36 language selection):
 
-- `language` (string; default `en`). Supported exact tags: `en`,
-  `zh-CN`, `zh-TW`. Invalid values are hard errors. CLI
-  `oar review --language` overrides config; otherwise config; otherwise
-  `en`. Locale is trusted operator input (never PR-controlled). It
-  localizes the model-facing locale instruction inside the existing
-  single LLM request (summary/finding text) and built-in Markdown
-  headings, verdict/severity labels and advisory notice. Canonical JSON
-  schema keys/enums, paths, SHAs, evidence structure, publication
-  marker and CLI machine-readable status stay English/unchanged. No
-  translation call, retry, new dependency or state. External templates
-  / instructions / profiles are deferred to V0.2.0.
+- `language` (string; default `zh-TW-en`). Supported exact tags:
+  `zh-TW-en` (Traditional Chinese + English, default), `zh-CN-en`
+  (Simplified Chinese + English), `en`, `zh-CN`, `zh-TW`. Omitted
+  `review` / `language` defaults to bilingual `zh-TW-en` (intentional).
+  Invalid values are hard errors. CLI `oar review --language` overrides
+  config; otherwise config; otherwise `zh-TW-en`. Locale is trusted
+  operator input (never PR-controlled). Bilingual modes write Chinese
+  first and English immediately after in the same summary/finding
+  string fields (one finding per issue; no duplicate locations or
+  translation call) and use more completion tokens than English-only —
+  disclosed on stderr as `review_language: … (bilingual; expect higher
+  output tokens)`. Built-in Markdown headings, labels and advisory
+  notice are bilingual for `*-en` modes. Explicit `en` keeps English-
+  only model text and byte-identical system prompt (no locale
+  instruction). Canonical JSON schema keys/enums, paths, SHAs,
+  evidence structure, publication marker and CLI machine-readable
+  status stay English/unchanged. No translation call, retry, new
+  dependency or state. External templates / instructions / profiles
+  are deferred to V0.2.0.
 
 Unknown keys at any level are rejected, as are duplicate JSON keys and
 nonstandard JSON constants (`NaN`, `Infinity`). `version` must be the

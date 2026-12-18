@@ -65,6 +65,9 @@ def make_report(**overrides: object) -> ReviewReport:
         knowledge_names=("synthetic-rules",),
         knowledge_digest="d" * 64,
         diff_evidence_source="synthetic-test-evidence",
+        # Explicit English: OAR-09 publisher chrome tests stay English;
+        # bilingual default coverage lives in tests.test_locale (#36).
+        language="en",
     )
     values.update(overrides)
     return ReviewReport(**values)  # type: ignore[arg-type]
