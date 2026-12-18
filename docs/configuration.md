@@ -24,7 +24,8 @@ from unset — it does not fall back to built-in defaults.
 See [`config.example.json`](../config.example.json) (mock/fictional).
 Top level: `version` (must be `1`), optional `default_model`, optional
 `knowledge` (OAR-10; see [knowledge.md](knowledge.md)), optional
-`repository` (#33 live Git mapping), and a non-empty `models` object.
+`repository` (#33 live Git mapping), optional `review` (#36 language),
+and a non-empty `models` object.
 Each model entry may set:
 
 - `enabled` (boolean, default `true`)
@@ -93,6 +94,20 @@ Optional `knowledge` object (when present):
   when a model `max_output_tokens` is set, CLI/engine use the unified
   reserve `max_output_tokens + reasoning_reserve_tokens` instead)
 - `reasoning_reserve_tokens` (non-negative int; default `2048`)
+
+Optional `review` object (#36 language selection):
+
+- `language` (string; default `en`). Supported exact tags: `en`,
+  `zh-CN`, `zh-TW`. Invalid values are hard errors. CLI
+  `oar review --language` overrides config; otherwise config; otherwise
+  `en`. Locale is trusted operator input (never PR-controlled). It
+  localizes the model-facing locale instruction inside the existing
+  single LLM request (summary/finding text) and built-in Markdown
+  headings, verdict/severity labels and advisory notice. Canonical JSON
+  schema keys/enums, paths, SHAs, evidence structure, publication
+  marker and CLI machine-readable status stay English/unchanged. No
+  translation call, retry, new dependency or state. External templates
+  / instructions / profiles are deferred to V0.2.0.
 
 Unknown keys at any level are rejected, as are duplicate JSON keys and
 nonstandard JSON constants (`NaN`, `Infinity`). `version` must be the

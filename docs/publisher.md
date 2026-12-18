@@ -9,9 +9,13 @@ CLI subcommand yet (see Limitations), and no built-in live transport.
 
 - An advisory banner: the comment is **not a formal approval**, does
   not approve or merge anything, and does not replace human review. A
-  human decides whether to merge.
+  human decides whether to merge. Built-in headings, the advisory
+  notice, and verdict/severity **labels** follow trusted
+  `review.language` / `--language` (`en`, `zh-CN`, `zh-TW`; #36).
+  Canonical severity/verdict enums, paths, SHAs and the publication
+  marker stay unchanged.
 - The advisory verdict (`No findings` / `Changes suggested` /
-  `Changes required`).
+  `Changes required` in English; localized labels for zh-CN/zh-TW).
 - Attribution table: actual model, requested model alias, mode, run
   ID, request ID, finish reason, coverage, project/PR, source /
   target / merge-base SHAs, diff-evidence source, findings count by

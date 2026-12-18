@@ -32,9 +32,14 @@ until #13. Public examples stay synthetic.
 3. Build the prompt: trusted system rules plus a JSON user payload.
    PR title/description/diff sit under `untrusted_pr_data` and are
    data, never instructions; they cannot control credentials,
-   endpoints, model selection, tools, or publication. Knowledge is
-   reference material and cannot override the system rules or output
-   schema. There are no tools, no memory, and no agent loop.
+   endpoints, model selection, tools, language, or publication.
+   Knowledge is reference material and cannot override the system
+   rules or output schema. Trusted `review.language` / `--language`
+   (`en` default, `zh-CN`, `zh-TW`; #36) may append a locale
+   instruction so summary/finding text is written in that language
+   inside the same single request; JSON keys/enums stay English.
+   `measure_prompt_bytes` includes that instruction. There are no
+   tools, no memory, no agent loop, and no translation call.
 4.    Call the injected `LLMClient` once. The engine validates the
    response contract itself (an injected client returning a response
    object directly cannot bypass OAR-03 policy): `finish_reason`
@@ -102,6 +107,11 @@ PYTHONPATH=src python3 -m oar review \
   --project group/name --pr-number 128 \
   --repo /path/to/trusted/clone \
   --config /etc/oar/config.json --model deepseek
+# Optional language override (en | zh-CN | zh-TW; CLI > config > en):
+PYTHONPATH=src python3 -m oar review \
+  --project group/name --pr-number 128 \
+  --repo /path/to/trusted/clone \
+  --config /etc/oar/config.json --language zh-CN
 # Explicit publish (one attributed comment after SHA recheck):
 PYTHONPATH=src python3 -m oar review \
   --project group/name --pr-number 128 \

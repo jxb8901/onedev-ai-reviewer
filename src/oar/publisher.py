@@ -86,12 +86,6 @@ _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 _ESCAPE_RE = re.compile(r"([\\`*_{}\[\]()#+\-.!|<>@~:&])")
 _MARKER_SAFE_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
-_VERDICT_LABELS = {
-    Verdict.NO_FINDINGS: "No findings",
-    Verdict.CHANGES_SUGGESTED: "Changes suggested",
-    Verdict.CHANGES_REQUIRED: "Changes required",
-    Verdict.UNDETERMINED: "Undetermined",
-}
 # Canonical severities are OAR-08 (oar.result.Severity); legacy OAR-07
 # engine names map onto them instead of duplicating a validator.
 _LEGACY_SEVERITY = {
@@ -101,6 +95,13 @@ _LEGACY_SEVERITY = {
     "info": Severity.INFO,
 }
 _SEVERITIES = tuple(sev.value for sev in Severity)
+_PUBLISHABLE_VERDICTS = frozenset(
+    {
+        Verdict.NO_FINDINGS,
+        Verdict.CHANGES_SUGGESTED,
+        Verdict.CHANGES_REQUIRED,
+    }
+)
 
 
 def _canonical_severity(value: object) -> Optional[Severity]:
@@ -372,7 +373,7 @@ def _check_publishable(report: ReviewReport) -> None:
                 marker=idempotency_marker(report),
             )
     verdict = getattr(report, "verdict", None)
-    if verdict not in _VERDICT_LABELS or verdict is Verdict.UNDETERMINED:
+    if verdict not in _PUBLISHABLE_VERDICTS:
         raise PublishRefusedError(
             "refusing to publish: verdict is undetermined",
             marker=idempotency_marker(report),
@@ -435,6 +436,7 @@ def render_markdown(
     max_chars: int = DEFAULT_MAX_CHARS,
     max_findings: int = DEFAULT_MAX_FINDINGS,
     allow_noncurrent: bool = False,
+    language: Optional[str] = None,
 ) -> str:
     """Render the advisory comment body for ``report``.
 
@@ -443,6 +445,10 @@ def render_markdown(
     stating the result is not current and labels the verdict as the
     verdict at review time only. The result never exceeds
     ``max_chars``; any truncation is explicitly marked with counts.
+
+    Built-in headings, advisory notice, and verdict/severity labels follow
+    ``language`` (or ``report.language``, default ``en``). Canonical
+    schema enums, paths, SHAs and the publication marker stay unchanged.
     """
     if (
         isinstance(max_chars, bool)
@@ -456,6 +462,24 @@ def render_markdown(
         or max_findings < 0
     ):
         raise ValueError("max_findings must be a non-negative integer")
+    from oar.locale import (
+        DEFAULT_LANGUAGE,
+        LanguageError,
+        markdown_catalog,
+        normalize_language,
+        severity_label,
+        verdict_label as localized_verdict,
+    )
+
+    chosen_language = language
+    if chosen_language is None:
+        chosen_language = getattr(report, "language", None) or DEFAULT_LANGUAGE
+    try:
+        chosen_language = normalize_language(chosen_language)
+    except LanguageError as exc:
+        raise ValueError(str(exc)) from exc
+    catalog = markdown_catalog(chosen_language)
+
     status = _status_of(report)
     current = status is ExecutionStatus.COMPLETED
     if not current and not allow_noncurrent:
@@ -471,7 +495,7 @@ def render_markdown(
     findings = tuple(getattr(report, "findings", ()) or ())
     marker = idempotency_marker(report)
     verdict = getattr(report, "verdict", Verdict.UNDETERMINED)
-    verdict_label = _VERDICT_LABELS.get(verdict, "Undetermined")
+    verdict_text = localized_verdict(verdict, chosen_language)
     counts = {
         sev: sum(
             1
@@ -482,33 +506,30 @@ def render_markdown(
         for sev in _SEVERITIES
     }
     counts_text = ", ".join(
-        f"{sev}={counts[sev]}" for sev in _SEVERITIES if counts[sev]
-    ) or "none"
+        "{0}={1}".format(severity_label(sev, chosen_language), counts[sev])
+        for sev in _SEVERITIES
+        if counts[sev]
+    ) or str(catalog["findings_none"])
 
     lines: List[str] = []
     if current:
-        lines.append("## Advisory AI review")
+        lines.append(str(catalog["heading_current"]))
     else:
-        lines.append("## Advisory AI review (NOT CURRENT)")
+        lines.append(str(catalog["heading_not_current"]))
         lines.append("")
         lines.append(
-            f"**This result is not current** (status: "
-            f"{esc(status.value if status else 'unknown')}). It must not "
-            "be read as a verdict on the current source/target. "
-            "Re-run the review for a current result."
+            str(catalog["not_current_body"]).format(
+                status=esc(status.value if status else "unknown")
+            )
         )
     lines.append("")
-    lines.append(
-        "Advisory only: this comment is not a formal approval, does "
-        "not approve or merge anything, and does not replace human "
-        "review. A human decides whether to merge."
-    )
+    lines.append(str(catalog["advisory_notice"]))
     lines.append("")
     if current:
-        lines.append(f"**Advisory verdict:** {verdict_label}")
+        lines.append(str(catalog["verdict_current"]).format(label=verdict_text))
     else:
         lines.append(
-            f"**Verdict at review time (not current):** {verdict_label}"
+            str(catalog["verdict_not_current"]).format(label=verdict_text)
         )
     lines.append("")
     lines.append("| Field | Value |")
@@ -562,18 +583,26 @@ def render_markdown(
     summary = esc(report.summary, MAX_SUMMARY_CHARS)
     summary_section = [
         "",
-        "### Summary",
+        str(catalog["summary_heading"]),
         "",
-        summary or "(no summary recorded)",
+        summary or str(catalog["no_summary"]),
     ]
-    findings_header = ["", f"### Findings ({len(findings)})", ""]
+    findings_header = [
+        "",
+        str(catalog["findings_heading"]).format(count=len(findings)),
+        "",
+    ]
     # Each finding is one whole block (never split, evidence never
     # orphaned). Canonical OAR-08 field names (summary/start_line)
     # and legacy OAR-07 names (message/line) both render.
     blocks: List[List[str]] = []
     for index, finding in enumerate(findings[:max_findings], start=1):
         sev = _canonical_severity(getattr(finding, "severity", None))
-        severity = sev.value if sev is not None else "unknown"
+        severity = (
+            severity_label(sev.value, chosen_language)
+            if sev is not None
+            else "unknown"
+        )
         path = esc(getattr(finding, "path", ""), MAX_PATH_CHARS) or "unknown path"
         line_no = getattr(finding, "line", None)
         if line_no is None:
@@ -595,7 +624,7 @@ def render_markdown(
             block.append(f"   Evidence: {evidence}")
         blocks.append(block)
     if not findings:
-        blocks = [["No findings were reported for the reviewed diff."]]
+        blocks = [[str(catalog["no_findings"])]]
 
     footer = [
         "",

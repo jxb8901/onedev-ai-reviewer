@@ -1,6 +1,9 @@
 {
   "version": 1,
   "default_model": "qwen",
+  "review": {
+    "language": "en"
+  },
   "tls": {
     "onedev": {
       "verify": true,

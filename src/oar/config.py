@@ -71,8 +71,17 @@ _SECRET_KEYS = frozenset(
     }
 )
 _TOP_KEYS = frozenset(
-    {"version", "default_model", "models", "knowledge", "tls", "repository"}
+    {
+        "version",
+        "default_model",
+        "models",
+        "knowledge",
+        "tls",
+        "repository",
+        "review",
+    }
 )
+_REVIEW_KEYS = frozenset({"language"})
 _REPOSITORY_KEYS = frozenset(
     {"root", "allow_fetch", "remote", "git_executable", "projects"}
 )
@@ -291,12 +300,23 @@ class RepositoryConfig:
 
 
 @dataclass(frozen=True)
+class ReviewConfig:
+    """Trusted review presentation settings (#36)."""
+
+    language: str = "en"
+
+    def redacted_summary(self) -> Dict[str, object]:
+        return {"language": self.language}
+
+
+@dataclass(frozen=True)
 class Config:
     models: Mapping[str, ModelConfig]
     default_model: Optional[str] = None
     knowledge: KnowledgeConfig = KnowledgeConfig()
     tls: ServiceTlsConfig = ServiceTlsConfig()
     repository: RepositoryConfig = RepositoryConfig()
+    review: ReviewConfig = ReviewConfig()
     source: str = "built-in defaults"
 
     def __post_init__(self) -> None:
@@ -309,6 +329,7 @@ class Config:
             "knowledge": self.knowledge.redacted_summary(),
             "tls": self.tls.redacted_summary(),
             "repository": self.repository.redacted_summary(),
+            "review": self.review.redacted_summary(),
             "models": {
                 alias: model.redacted_summary()
                 for alias, model in sorted(self.models.items())
@@ -712,6 +733,25 @@ def _parse_repository(raw: object) -> RepositoryConfig:
     )
 
 
+def _parse_review(raw: object) -> ReviewConfig:
+    where = "review"
+    if raw is None:
+        return ReviewConfig()
+    if not isinstance(raw, dict):
+        raise ConfigError("{0}: must be an object or null".format(where))
+    _check_unknown(set(raw), _REVIEW_KEYS, where)
+    from oar.locale import LanguageError, normalize_language
+
+    if "language" not in raw or raw.get("language") is None:
+        language = "en"
+    else:
+        try:
+            language = normalize_language(raw.get("language"))
+        except LanguageError as exc:
+            raise ConfigError("{0}.language: {1}".format(where, exc)) from exc
+    return ReviewConfig(language=language)
+
+
 def _parse_tls(raw: object) -> ServiceTlsConfig:
     where = "tls"
     if raw is None:
@@ -764,6 +804,7 @@ def parse_config(raw: object, *, source: str) -> Config:
     knowledge = _parse_knowledge(raw.get("knowledge"))
     tls = _parse_tls(raw.get("tls"))
     repository = _parse_repository(raw.get("repository"))
+    review = _parse_review(raw.get("review"))
     _cross_validate_unified_budgets(models, knowledge)
     return Config(
         models=models,
@@ -771,6 +812,7 @@ def parse_config(raw: object, *, source: str) -> Config:
         knowledge=knowledge,
         tls=tls,
         repository=repository,
+        review=review,
         source=source,
     )
 

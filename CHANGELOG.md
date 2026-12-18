@@ -10,6 +10,16 @@ Foundation work toward v0.1.0-rc1 (issues #12 / OAR-11, #29 runtime baseline).
 
 ### Added
 
+- Review language selection (#36): trusted `review.language` and
+  `oar review --language` (`en` default, `zh-CN`, `zh-TW`; CLI >
+  config > `en`). Locale instruction localizes model summary/finding
+  text inside the existing single LLM request; built-in Markdown
+  headings, verdict/severity labels and advisory notice are localized.
+  Canonical JSON enums/paths/SHAs/marker and CLI machine-readable
+  status stay English. Invalid locale rejected before network calls;
+  prompt budget measures the exact serialized prompt including the
+  locale instruction. No translation call, retry, dependency or state.
+  Live Chinese OneDev comment verification deferred to #13.
 - Offline Linux package build (`packaging/build_offline_tarball.py`),
   install/uninstall scripts, and host layout defaults
   (`/opt/oar`, `/etc/oar`, `/data/oar`, `/var/log/oar`).
