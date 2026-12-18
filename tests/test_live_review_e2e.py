@@ -169,7 +169,30 @@ class _GitFixture(object):
         _run_git(self.root, "clone", str(self.upstream), str(work))
         _run_git(work, "config", "user.name", "OAR Fixture")
         _run_git(work, "config", "user.email", "oar-fixture@example.invalid")
-        _run_git(work, "checkout", "-B", branch, "origin/{0}".format(branch))
+        # Create from origin/branch when present; otherwise from origin/main.
+        has_branch = subprocess.run(
+            [
+                "git",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "rev-parse",
+                "--verify",
+                "origin/{0}".format(branch),
+            ],
+            cwd=str(work),
+            env=_git_env(),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True,
+            timeout=30,
+            check=False,
+        )
+        start = (
+            "origin/{0}".format(branch)
+            if has_branch.returncode == 0
+            else "origin/main"
+        )
+        _run_git(work, "checkout", "-B", branch, start)
         (work / filename).write_text(content, encoding="utf-8")
         _run_git(work, "add", "-A")
         _run_git(work, "commit", "-m", "advance-{0}".format(branch))
@@ -754,6 +777,84 @@ class LiveReviewCliE2ETests(unittest.TestCase):
         self.assertEqual(code, 2, err)
         self.assertIn("allow_fetch", err)
         self.assertEqual(llm_calls, [])
+
+    def test_missing_source_project_id_fails_closed(self):
+        router = _onedev_router(self.fixture)
+
+        def pr_handler(request, timeout=None):
+            return FakeResponse(
+                json.dumps(
+                    {
+                        "id": 77,
+                        "number": 128,
+                        "targetProjectId": 42,
+                        # sourceProjectId intentionally omitted
+                        "targetBranch": "main",
+                        "sourceBranch": "feature",
+                        "baseCommitHash": self.fixture.base,
+                        "title": "Synthetic live PR",
+                    }
+                ).encode("utf-8")
+            )
+
+        router.add("GET", "/pulls/77", pr_handler)
+        adapters, llm_calls, _ = self._adapters(
+            router, lambda request: _llm_payload()
+        )
+        code, out, err = self._run_cli(self._base_args(), adapters)
+        self.assertEqual(code, 2, err)
+        self.assertIn("sourceProjectId", err)
+        self.assertEqual(llm_calls, [])
+
+    def test_retarget_branch_before_publish_refuses(self):
+        # Re-read PR metadata before publish must reject branch retarget even
+        # when the old refs still exist on the remote.
+        router = _onedev_router(self.fixture)
+        state = {"n": 0}
+
+        def pr_handler(request, timeout=None):
+            state["n"] += 1
+            target_branch = "main"
+            if state["n"] > 1:
+                target_branch = "other"
+            return FakeResponse(
+                json.dumps(
+                    {
+                        "id": 77,
+                        "number": 128,
+                        "targetProjectId": 42,
+                        "sourceProjectId": 42,
+                        "targetBranch": target_branch,
+                        "sourceBranch": "feature",
+                        "baseCommitHash": self.fixture.base,
+                        "title": "Synthetic live PR",
+                        "description": "",
+                    }
+                ).encode("utf-8")
+            )
+
+        router.add("GET", "/pulls/77", pr_handler)
+        # Ensure retarget branch exists so failure is identity, not ls-remote.
+        self.fixture.advance_upstream_branch(
+            "other", "other.py", "print('other')\n"
+        )
+        comment_calls = []
+
+        def comment_handler(request, timeout=None):
+            comment_calls.append(request)
+            return FakeResponse(json.dumps(1).encode("utf-8"))
+
+        router.add("POST", "/pull-request-comments", comment_handler)
+        adapters, _, _ = self._adapters(router, lambda request: _llm_payload())
+        code, out, err = self._run_cli(
+            self._base_args() + ["--publish", "--fetch"], adapters
+        )
+        self.assertEqual(code, 2, err)
+        self.assertIn("status: FAILED", out)
+        self.assertIn("published: false", out)
+        self.assertIn("stale_check", err)
+        self.assertEqual(comment_calls, [])
+
 
 class MockPublishRefusalTests(unittest.TestCase):
     def test_onedev_transport_refuses_mock_mode(self):

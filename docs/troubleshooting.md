@@ -29,6 +29,8 @@ error or live-LLM unverified.
 | Missing target tip / objects | Tips use `git ls-remote` on branch refs | Enable `--fetch` / `repository.allow_fetch`; check remotes |
 | Stale local refs but remote moved | Local tracking is not authoritative | Expected — ls-remote sees remote; publish refuses drift |
 | Auto clone refused | Mapped path missing and fetch disabled | Set `repository.allow_fetch: true` or pass `--fetch` / `--repo` |
+| Git auth prompts / 401 on clone | REST token is not used for Git | Configure `credential.helper` / SSH agent under the operator HOME |
+| Publish fails after PR retarget | Metadata re-read before write | Re-run review against the new target/source identity |
 | Live review missing credentials | `OAR_ONEDEV_*` or model `api_key_env` unset | Set trusted env vars; never put secrets in JSON |
 | Ambiguous publish failure | Timeout/5xx after comment may exist | Search PR for idempotency marker; do not blind-retry |
 | Secret appears in logs | Bug | Stop; file issue; never commit the log |

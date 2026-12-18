@@ -24,7 +24,11 @@ from oar.clients.git import (
     GitError,
     GitRepoConfig,
     GitRepository,
+    _scrubbed_git_env,
+    clone_bare,
     is_full_sha,
+    ls_remote_ref,
+    remote_name_for_project,
     validate_commit_id,
     validate_repo_relative_path,
 )
@@ -743,6 +747,81 @@ class ReviewRegressionTest(GitFixtureTestCase):
         self.assertEqual(ctx.exception.stage, "unified_diff")
         self.assertFalse(ctx.exception.terminated_for_budget)
         self.assertIsNotNone(ctx.exception.stderr)
+
+    def test_scrubbed_env_keeps_home_strips_askpass(self):
+        old_home = os.environ.get("HOME")
+        old_ask = os.environ.get("GIT_ASKPASS")
+        try:
+            os.environ["HOME"] = "/tmp/oar-home-fixture"
+            os.environ["GIT_ASKPASS"] = "/tmp/should-not-leak"
+            os.environ["OAR_ONEDEV_TOKEN"] = "rest-token-must-not-enter-git"
+            env = _scrubbed_git_env()
+            self.assertEqual(env.get("HOME"), "/tmp/oar-home-fixture")
+            self.assertNotIn("GIT_ASKPASS", env)
+            self.assertNotIn("SSH_ASKPASS", env)
+            self.assertNotIn("OAR_ONEDEV_TOKEN", env)
+            joined = " ".join("{0}={1}".format(k, v) for k, v in env.items())
+            self.assertNotIn("rest-token-must-not-enter-git", joined)
+        finally:
+            if old_home is None:
+                os.environ.pop("HOME", None)
+            else:
+                os.environ["HOME"] = old_home
+            if old_ask is None:
+                os.environ.pop("GIT_ASKPASS", None)
+            else:
+                os.environ["GIT_ASKPASS"] = old_ask
+            os.environ.pop("OAR_ONEDEV_TOKEN", None)
+
+    def test_credential_helper_store_under_temporary_home(self):
+        # Operator-style credential.helper store must work via preserved HOME.
+        home = self.root / "git-home"
+        home.mkdir()
+        gitconfig = home / ".gitconfig"
+        gitconfig.write_text(
+            "[credential]\n\thelper = store\n",
+            encoding="utf-8",
+        )
+        store = home / ".git-credentials"
+        # file:// remotes do not use credential helper; use a fake HTTPS
+        # ask that never connects — prove helper config is visible to git.
+        old_home = os.environ.get("HOME")
+        try:
+            os.environ["HOME"] = str(home)
+            env = _scrubbed_git_env()
+            self.assertEqual(env["HOME"], str(home))
+            # Subprocess git with scrubbed env must see credential.helper.
+            result = subprocess.run(
+                ["git", "config", "--global", "--get", "credential.helper"],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                universal_newlines=True,
+                timeout=10,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip(), "store")
+            # REST token must not appear in the child environment.
+            for key in env:
+                self.assertNotIn("TOKEN", key.upper())
+                self.assertNotIn("ASKPASS", key.upper())
+            self.assertFalse(store.exists())
+        finally:
+            if old_home is None:
+                os.environ.pop("HOME", None)
+            else:
+                os.environ["HOME"] = old_home
+
+    def test_remote_name_for_project_is_deterministic(self):
+        self.assertEqual(
+            remote_name_for_project("group/name"),
+            remote_name_for_project("group/name"),
+        )
+        self.assertNotEqual(
+            remote_name_for_project("group/a"),
+            remote_name_for_project("group/b"),
+        )
 
 
 if __name__ == "__main__":

@@ -45,15 +45,18 @@ returned as a successful truncated diff.
 `BareCacheLayout` maps OneDev project paths under `repository.root`. When
 `repository.allow_fetch` / `--fetch` is enabled and the mapped path is
 missing, live review performs a locked `git clone --bare` from the trusted
-OneDev clone URL (credentials via noninteractive `GIT_ASKPASS`, never in
-the URL). Reuse thereafter.
+OneDev clone URL. Reuse thereafter. Network Git preserves `HOME` /
+`XDG_CONFIG_HOME` / `SSH_AUTH_SOCK` so the operator's `credential.helper`
+and SSH agent apply; REST tokens are never injected as `GIT_ASKPASS`.
 
 Authoritative source/target tips use **`git ls-remote`** against trusted
-remotes for `refs/heads/<sourceBranch>` and `refs/heads/<targetBranch>`
+URLs for `refs/heads/<sourceBranch>` and `refs/heads/<targetBranch>`
 (OneDev `projects/{id}/branches` is 404 on 16.5.8). Local remote-tracking
-refs alone are never treated as current. Cross-project PRs use separate
-remotes (`origin` target, `source` when needed) with URL identity checks.
-`--repo` overrides the local path but still validates remote identity.
+refs alone are never treated as current. Cross-project PRs use
+deterministic per-project remote names (or direct URL fetch) with URL
+identity checks. Publish re-reads PR metadata and refuses retargeted
+project/branch identity. `--repo` overrides the local path but still
+validates remote identity.
 
 ## CLI
 

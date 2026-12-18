@@ -16,9 +16,7 @@ until #13.
 from __future__ import print_function
 
 import os
-import shutil
 import sys
-import tempfile
 from oar.compat import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional, Sequence, Tuple
@@ -32,7 +30,7 @@ from oar.clients.git import (
     clone_bare,
     normalize_remote_url,
     path_looks_like_git_repo,
-    write_askpass_script,
+    remote_name_for_project,
 )
 from oar.clients.onedev import (
     OneDevClient,
@@ -121,27 +119,118 @@ def _branch_ref(branch):
     return "refs/heads/{0}".format(branch.strip())
 
 
+def _require_int_field(value, *, field, stage):
+    # type: (Any, str, str) -> int
+    if isinstance(value, bool) or not isinstance(value, int):
+        # JSON may decode large ids as int; reject bool and non-int.
+        try:
+            if isinstance(value, str) and value.strip().isdigit():
+                value = int(value.strip())
+            else:
+                raise TypeError
+        except (TypeError, ValueError):
+            raise LiveReviewError(
+                "pull request {0} is missing or not an integer".format(field),
+                stage=stage,
+            )
+    return int(value)
+
+
+def _require_branch_field(value, *, field, stage):
+    # type: (Any, str, str) -> str
+    if not isinstance(value, str) or not value.strip():
+        raise LiveReviewError(
+            "pull request {0} is missing".format(field),
+            stage=stage,
+        )
+    # Validate via _branch_ref.
+    _branch_ref(value)
+    return value.strip()
+
+
+def _assert_pr_identity(
+    pr,  # type: Mapping[str, Any]
+    *,
+    request_id,  # type: int
+    pr_number,  # type: int
+    target_project_id,  # type: int
+    source_project_id,  # type: int
+    source_branch,  # type: str
+    target_branch,  # type: str
+    stage="onedev_pr_get",  # type: str
+):
+    # type: (...) -> None
+    if pr.get("id") != request_id:
+        raise LiveReviewError(
+            "pull request id mismatch after resolve",
+            stage=stage,
+        )
+    if pr.get("number") != pr_number:
+        raise LiveReviewError(
+            "pull request number mismatch after resolve",
+            stage=stage,
+        )
+    actual_target = _require_int_field(
+        pr.get("targetProjectId"), field="targetProjectId", stage=stage
+    )
+    actual_source = _require_int_field(
+        pr.get("sourceProjectId"), field="sourceProjectId", stage=stage
+    )
+    if actual_target != target_project_id:
+        raise LiveReviewError(
+            "pull request target project mismatch after resolve",
+            stage=stage,
+        )
+    if actual_source != source_project_id:
+        raise LiveReviewError(
+            "pull request source project changed or mismatched",
+            stage=stage,
+        )
+    actual_source_branch = _require_branch_field(
+        pr.get("sourceBranch"), field="sourceBranch", stage=stage
+    )
+    actual_target_branch = _require_branch_field(
+        pr.get("targetBranch"), field="targetBranch", stage=stage
+    )
+    if actual_source_branch != source_branch:
+        raise LiveReviewError(
+            "pull request sourceBranch changed (retargeted)",
+            stage=stage,
+        )
+    if actual_target_branch != target_branch:
+        raise LiveReviewError(
+            "pull request targetBranch changed (retargeted)",
+            stage=stage,
+        )
+
+
 class LsRemoteShaProvider(object):
-    """Re-read authoritative tips via ls-remote immediately before publish."""
+    """Re-read PR metadata + authoritative tips immediately before publish."""
 
     def __init__(
         self,
+        client,  # type: Any
         git,  # type: GitRepository
         *,
-        source_ref,  # type: str
-        target_ref,  # type: str
-        source_remote,  # type: str
-        target_remote,  # type: str
+        request_id,  # type: int
+        expected_pr_number,  # type: int
+        expected_target_project_id,  # type: int
+        expected_source_project_id,  # type: int
+        expected_source_branch,  # type: str
+        expected_target_branch,  # type: str
         source_url,  # type: str
         target_url,  # type: str
         network_env=None,  # type: Optional[Mapping[str, str]]
     ):
         # type: (...) -> None
+        self._client = client
         self._git = git
-        self._source_ref = source_ref
-        self._target_ref = target_ref
-        self._source_remote = source_remote
-        self._target_remote = target_remote
+        self._request_id = request_id
+        self._expected_pr_number = expected_pr_number
+        self._expected_target_project_id = expected_target_project_id
+        self._expected_source_project_id = expected_source_project_id
+        self._expected_source_branch = expected_source_branch
+        self._expected_target_branch = expected_target_branch
         self._source_url = source_url
         self._target_url = target_url
         self._network_env = network_env
@@ -149,15 +238,34 @@ class LsRemoteShaProvider(object):
     def current_shas(self, review):
         # type: (ReviewInput) -> Tuple[str, str]
         try:
+            pr = self._client.get_pull_request(self._request_id)
+        except OneDevError as exc:
+            raise LiveReviewError(
+                "could not re-read pull request metadata before publish "
+                "({0})".format(_format_cause(exc)),
+                stage="publish.stale_check",
+                cause=exc,
+            ) from exc
+        _assert_pr_identity(
+            pr,
+            request_id=self._request_id,
+            pr_number=self._expected_pr_number,
+            target_project_id=self._expected_target_project_id,
+            source_project_id=self._expected_source_project_id,
+            source_branch=self._expected_source_branch,
+            target_branch=self._expected_target_branch,
+            stage="publish.stale_check",
+        )
+        source_ref = _branch_ref(self._expected_source_branch)
+        target_ref = _branch_ref(self._expected_target_branch)
+        try:
             source = self._git.ls_remote(
-                self._source_ref,
-                remote=self._source_remote,
+                source_ref,
                 url=self._source_url,
                 network_env=self._network_env,
             )
             target = self._git.ls_remote(
-                self._target_ref,
-                remote=self._target_remote,
+                target_ref,
                 url=self._target_url,
                 network_env=self._network_env,
             )
@@ -349,7 +457,7 @@ def _ensure_commit(
     *,
     what,  # type: str
     allow_fetch,  # type: bool
-    remote,  # type: str
+    url,  # type: str
     fetch_ref=None,  # type: Optional[str]
     network_env=None,  # type: Optional[Mapping[str, str]]
 ):
@@ -364,19 +472,22 @@ def _ensure_commit(
             "trusted remote, or fetch manually".format(what, display),
             stage="git_missing_commit",
         )
+    # Prefer direct trusted URL + object id (no unnecessary mutable refs).
+    # When a branch ref is known, fetch that full ref path into FETCH_HEAD
+    # only (single-sided refspec), preserving nested branch names.
     try:
         if fetch_ref:
             git.fetch_refs(
-                remote,
-                ["+{0}:refs/remotes/{1}/{2}".format(
-                    fetch_ref,
-                    remote,
-                    fetch_ref.split("/")[-1],
-                )],
+                url,
+                [fetch_ref],
                 network_env=network_env,
             )
-        else:
-            git.fetch_refs(remote, network_env=network_env)
+        if not git.commit_exists(sha):
+            git.fetch_refs(
+                url,
+                [sha],
+                network_env=network_env,
+            )
     except GitError as exc:
         raise LiveReviewError(
             "controlled fetch failed while resolving {0} {1} ({2})".format(
@@ -385,22 +496,6 @@ def _ensure_commit(
             stage="fetch",
             cause=exc,
         ) from exc
-    if not git.commit_exists(sha):
-        # Fetch by object id as a last controlled attempt.
-        try:
-            git.fetch_refs(
-                remote,
-                [sha],
-                network_env=network_env,
-            )
-        except GitError as exc:
-            raise LiveReviewError(
-                "{0} commit {1} still missing after controlled fetch ({2})".format(
-                    what, display, _format_cause(exc)
-                ),
-                stage="git_missing_commit",
-                cause=exc,
-            ) from exc
     if not git.commit_exists(sha):
         raise LiveReviewError(
             "{0} commit still missing after controlled fetch ({1})".format(
@@ -415,16 +510,13 @@ def _authoritative_tip(
     git,  # type: GitRepository
     *,
     ref,  # type: str
-    remote,  # type: str
     url,  # type: str
     network_env,  # type: Optional[Mapping[str, str]]
     what,  # type: str
 ):
     # type: (...) -> str
     try:
-        return git.ls_remote(
-            ref, remote=remote, url=url, network_env=network_env
-        )
+        return git.ls_remote(ref, url=url, network_env=network_env)
     except GitError as exc:
         raise LiveReviewError(
             "authoritative {0} tip via ls-remote failed for {1!r} ({2})".format(
@@ -443,34 +535,27 @@ def resolve_verified_review_input(
     pr_number,  # type: int
     source_url,  # type: str
     target_url,  # type: str
-    source_remote,  # type: str
-    target_remote,  # type: str
+    target_project_id,  # type: int
+    source_project_id,  # type: int
+    source_branch,  # type: str
+    target_branch,  # type: str
+    request_id,  # type: int
+    pr,  # type: Mapping[str, Any]
     allow_fetch=False,  # type: bool
     network_env=None,  # type: Optional[Mapping[str, str]]
 ):
-    # type: (...) -> Tuple[ReviewInput, int, str, str, str, str]
-    """Resolve PR via OneDev metadata + authoritative ls-remote tips.
-
-    Returns
-    ``(review_input, request_id, source_ref, target_ref, source_remote, target_remote)``.
-    """
+    # type: (...) -> ReviewInput
+    """Verify PR identity once, then resolve authoritative ls-remote tips."""
+    _assert_pr_identity(
+        pr,
+        request_id=request_id,
+        pr_number=pr_number,
+        target_project_id=target_project_id,
+        source_project_id=source_project_id,
+        source_branch=source_branch,
+        target_branch=target_branch,
+    )
     try:
-        project_id = onedev.get_project_id(project)
-        pr_row = onedev.find_pull_request_by_number(
-            project, pr_number, expected_project_id=project_id
-        )
-        request_id = int(pr_row["id"])
-        pr = onedev.get_pull_request(request_id)
-        if pr.get("number") != pr_number:
-            raise LiveReviewError(
-                "pull request number mismatch after resolve",
-                stage="onedev_pr_get",
-            )
-        if pr.get("targetProjectId") != project_id:
-            raise LiveReviewError(
-                "pull request target project mismatch after resolve",
-                stage="onedev_pr_get",
-            )
         # Historical candidates retained for diagnostics only — not tips.
         updates = onedev.get_pull_request_updates(request_id)
         extract_commit_identity(pr, updates, expected_request_id=request_id)
@@ -481,27 +566,12 @@ def resolve_verified_review_input(
             cause=exc,
         ) from exc
 
-    target_branch = pr.get("targetBranch")
-    source_branch = pr.get("sourceBranch")
-    if not isinstance(target_branch, str) or not target_branch.strip():
-        raise LiveReviewError(
-            "pull request targetBranch is missing; cannot ls-remote current "
-            "target tip",
-            stage="onedev_pr_get",
-        )
-    if not isinstance(source_branch, str) or not source_branch.strip():
-        raise LiveReviewError(
-            "pull request sourceBranch is missing; cannot ls-remote current "
-            "source tip",
-            stage="onedev_pr_get",
-        )
     target_ref = _branch_ref(target_branch)
     source_ref = _branch_ref(source_branch)
 
     source = _authoritative_tip(
         git,
         ref=source_ref,
-        remote=source_remote,
         url=source_url,
         network_env=network_env,
         what="source",
@@ -509,7 +579,6 @@ def resolve_verified_review_input(
     target = _authoritative_tip(
         git,
         ref=target_ref,
-        remote=target_remote,
         url=target_url,
         network_env=network_env,
         what="target",
@@ -520,7 +589,7 @@ def resolve_verified_review_input(
         source,
         what="source",
         allow_fetch=allow_fetch,
-        remote=source_remote,
+        url=source_url,
         fetch_ref=source_ref,
         network_env=network_env,
     )
@@ -529,7 +598,7 @@ def resolve_verified_review_input(
         target,
         what="target",
         allow_fetch=allow_fetch,
-        remote=target_remote,
+        url=target_url,
         fetch_ref=target_ref,
         network_env=network_env,
     )
@@ -568,14 +637,7 @@ def resolve_verified_review_input(
             "verified merge-base diff has no changed paths",
             stage="git_diff",
         )
-    return (
-        review,
-        request_id,
-        source_ref,
-        target_ref,
-        source_remote,
-        target_remote,
-    )
+    return review
 
 
 def _build_knowledge_provider(knowledge, selected):
@@ -643,194 +705,204 @@ def run_live_review(
         if secret:
             known_secrets.append(secret)
     token = (env.get(ENV_TOKEN) or "").strip()
-    user = (env.get(ENV_USER) or "").strip()
     if token:
         known_secrets.append(token)
 
-    askpass_dir = None  # type: Optional[str]
+    # Network Git reuses the operator's credential.helper / SSH agent via
+    # preserved HOME/XDG/SSH_AUTH_SOCK. Do not inject REST-token ASKPASS.
     network_env = dict(adapters.network_env or {})
+
+    if adapters.onedev_client is not None:
+        onedev = adapters.onedev_client
+        base_url = (env.get(ENV_BASE_URL) or "").strip() or "https://onedev.example.invalid"
+    else:
+        base_url, _creds = _onedev_credentials(env)
+        onedev = build_onedev_client(
+            config,
+            env,
+            allow_http=allow_http,
+            timeout_s=timeout_s,
+            opener=adapters.onedev_opener,
+        )
+
+    # Single PR resolve — fail closed on missing/invalid identity fields.
     try:
-        if token and user and "GIT_ASKPASS" not in network_env:
-            askpass_dir = tempfile.mkdtemp(prefix="oar-git-askpass-")
-            _script, ask_env = write_askpass_script(
-                Path(askpass_dir), username=user, password=token
-            )
-            network_env.update(ask_env)
-
-        if adapters.onedev_client is not None:
-            onedev = adapters.onedev_client
-            base_url = (env.get(ENV_BASE_URL) or "").strip() or "https://onedev.example.invalid"
-        else:
-            base_url, _creds = _onedev_credentials(env)
-            onedev = build_onedev_client(
-                config,
-                env,
-                allow_http=allow_http,
-                timeout_s=timeout_s,
-                opener=adapters.onedev_opener,
-            )
-
-        # Resolve PR project ids / paths early for clone URLs + remotes.
-        try:
-            target_project_id = onedev.get_project_id(project)
-            pr_row = onedev.find_pull_request_by_number(
-                project, pr_number, expected_project_id=target_project_id
-            )
-            request_id_preview = int(pr_row["id"])
-            pr_preview = onedev.get_pull_request(request_id_preview)
-        except OneDevError as exc:
-            raise LiveReviewError(
-                "OneDev PR resolve failed ({0})".format(_format_cause(exc)),
-                stage=getattr(exc, "stage", "onedev") or "onedev",
-                cause=exc,
-            ) from exc
-
-        source_project_id = pr_preview.get("sourceProjectId", target_project_id)
-        try:
-            source_project_id = int(source_project_id)
-        except (TypeError, ValueError):
-            source_project_id = target_project_id
-        target_project_path = project
-        if source_project_id == target_project_id:
-            source_project_path = target_project_path
-        else:
-            source_project_path = _project_path_for_id(
-                onedev, source_project_id, label="source"
-            )
-
-        target_url = _clone_url_for_project(
-            target_project_path, base_url=base_url, adapters=adapters
+        target_project_id = onedev.get_project_id(project)
+        pr_row = onedev.find_pull_request_by_number(
+            project, pr_number, expected_project_id=target_project_id
         )
-        source_url = _clone_url_for_project(
-            source_project_path, base_url=base_url, adapters=adapters
-        )
-        target_remote = repository.remote or "origin"
-        source_remote = (
-            target_remote
-            if normalize_remote_url(source_url) == normalize_remote_url(target_url)
-            else "source"
+        request_id = int(pr_row["id"])
+        pr = onedev.get_pull_request(request_id)
+    except OneDevError as exc:
+        raise LiveReviewError(
+            "OneDev PR resolve failed ({0})".format(_format_cause(exc)),
+            stage=getattr(exc, "stage", "onedev") or "onedev",
+            cause=exc,
+        ) from exc
+
+    source_project_id = _require_int_field(
+        pr.get("sourceProjectId"),
+        field="sourceProjectId",
+        stage="onedev_pr_get",
+    )
+    source_branch = _require_branch_field(
+        pr.get("sourceBranch"), field="sourceBranch", stage="onedev_pr_get"
+    )
+    target_branch = _require_branch_field(
+        pr.get("targetBranch"), field="targetBranch", stage="onedev_pr_get"
+    )
+    _assert_pr_identity(
+        pr,
+        request_id=request_id,
+        pr_number=pr_number,
+        target_project_id=target_project_id,
+        source_project_id=source_project_id,
+        source_branch=source_branch,
+        target_branch=target_branch,
+    )
+
+    target_project_path = project
+    if source_project_id == target_project_id:
+        source_project_path = target_project_path
+    else:
+        source_project_path = _project_path_for_id(
+            onedev, source_project_id, label="source"
         )
 
-        if adapters.git_repository is not None:
-            git = adapters.git_repository
-        else:
-            repo_path = resolve_repository_path(
-                repository, project, repo_override=repo_override
-            )
-            repo_path = _ensure_local_repo(
-                repo_path,
-                clone_url=target_url,
-                allow_fetch=fetch_ok,
+    target_url = _clone_url_for_project(
+        target_project_path, base_url=base_url, adapters=adapters
+    )
+    source_url = _clone_url_for_project(
+        source_project_path, base_url=base_url, adapters=adapters
+    )
+    # Target uses configured remote name (usually origin from bare clone).
+    # Cross-project sources use a deterministic per-project remote name so
+    # successive PRs from different sources do not collide on a fixed
+    # "source" remote. Tip/fetch still prefer direct trusted URLs.
+    target_remote = repository.remote or "origin"
+    if normalize_remote_url(source_url) == normalize_remote_url(target_url):
+        source_remote = target_remote
+    else:
+        source_remote = remote_name_for_project(source_project_path)
+
+    if adapters.git_repository is not None:
+        git = adapters.git_repository
+    else:
+        repo_path = resolve_repository_path(
+            repository, project, repo_override=repo_override
+        )
+        repo_path = _ensure_local_repo(
+            repo_path,
+            clone_url=target_url,
+            allow_fetch=fetch_ok,
+            git_executable=git_bin,
+            timeout_s=git_timeout_s,
+            network_env=network_env or None,
+            repo_override=repo_override is not None,
+        )
+        git = GitRepository(
+            GitRepoConfig(
+                path=repo_path,
                 git_executable=git_bin,
                 timeout_s=git_timeout_s,
-                network_env=network_env or None,
-                repo_override=repo_override is not None,
             )
-            git = GitRepository(
-                GitRepoConfig(
-                    path=repo_path,
-                    git_executable=git_bin,
-                    timeout_s=git_timeout_s,
-                )
-            )
-            try:
-                git.ensure_remote_url(target_remote, target_url, create=True)
-                if source_remote != target_remote:
-                    git.ensure_remote_url(source_remote, source_url, create=True)
-            except GitError as exc:
-                raise LiveReviewError(
-                    "trusted remote identity check failed ({0})".format(
-                        _format_cause(exc)
-                    ),
-                    stage="remote_identity",
-                    cause=exc,
-                ) from exc
-
-        (
-            review,
-            request_id,
-            source_ref,
-            target_ref,
-            source_remote,
-            target_remote,
-        ) = resolve_verified_review_input(
-            onedev,
-            git,
-            project=project,
-            pr_number=pr_number,
-            source_url=source_url,
-            target_url=target_url,
-            source_remote=source_remote,
-            target_remote=target_remote,
-            allow_fetch=fetch_ok,
-            network_env=network_env or None,
         )
-
-        if adapters.llm_client is not None:
-            llm = adapters.llm_client
-        else:
-            try:
-                llm = build_openai_client(
-                    selected.model,
-                    config.tls,
-                    environ=env,
-                    opener=adapters.llm_opener,
-                )
-            except ConfigError as exc:
-                raise LiveReviewError(
-                    str(exc), stage="llm_credentials", cause=exc
-                ) from exc
-
         try:
-            provider = _build_knowledge_provider(knowledge, selected)
-        except (KnowledgeError, ConfigError, ValueError, OSError) as exc:
+            # Validate/create remotes when present; tip/fetch still use URLs.
+            git.ensure_remote_url(target_remote, target_url, create=True)
+            if source_remote != target_remote:
+                git.ensure_remote_url(source_remote, source_url, create=True)
+        except GitError as exc:
             raise LiveReviewError(
-                "knowledge setup failed ({0})".format(_format_cause(exc)),
-                stage="knowledge",
+                "trusted remote identity check failed ({0})".format(
+                    _format_cause(exc)
+                ),
+                stage="remote_identity",
                 cause=exc,
             ) from exc
 
-        from oar.config import unified_reserve_for
+    review = resolve_verified_review_input(
+        onedev,
+        git,
+        project=project,
+        pr_number=pr_number,
+        source_url=source_url,
+        target_url=target_url,
+        target_project_id=target_project_id,
+        source_project_id=source_project_id,
+        source_branch=source_branch,
+        target_branch=target_branch,
+        request_id=request_id,
+        pr=pr,
+        allow_fetch=fetch_ok,
+        network_env=network_env or None,
+    )
 
-        reserve = unified_reserve_for(selected.model, knowledge)
-        sha_provider = LsRemoteShaProvider(
-            git,
-            source_ref=source_ref,
-            target_ref=target_ref,
-            source_remote=source_remote,
-            target_remote=target_remote,
-            source_url=source_url,
-            target_url=target_url,
-            network_env=network_env or None,
-        )  # type: ShaProvider
-        transport = OneDevCommentTransport(
-            onedev,
-            resolve_request_id=lambda _project, _number: request_id,
-        )
-        publisher = CommentPublisher(
-            transport,
-            dry_run=not publish,
-            known_secrets=tuple(known_secrets),
-        )
-        engine = ReviewEngine(
-            llm,
-            knowledge=provider,
-            publisher=publisher if publish else None,
-            sha_provider=sha_provider if publish else None,
-            context_limit_tokens=selected.model.context_limit_tokens,
-            max_context_length=selected.model.max_context_length,
-            server_context_limit=selected.model.server_context_limit,
-            output_reserve_tokens=reserve,
-            safety_margin_tokens=knowledge.safety_margin_tokens,
-            safety_margin_ratio=selected.model.safety_margin_ratio,
-            known_secrets=tuple(known_secrets),
-        )
-        return engine.run(
-            review,
-            model=selected.alias,
-            run_id=run_id,
-            publish=publish,
-        )
-    finally:
-        if askpass_dir is not None:
-            shutil.rmtree(askpass_dir, ignore_errors=True)
+    if adapters.llm_client is not None:
+        llm = adapters.llm_client
+    else:
+        try:
+            llm = build_openai_client(
+                selected.model,
+                config.tls,
+                environ=env,
+                opener=adapters.llm_opener,
+            )
+        except ConfigError as exc:
+            raise LiveReviewError(
+                str(exc), stage="llm_credentials", cause=exc
+            ) from exc
+
+    try:
+        provider = _build_knowledge_provider(knowledge, selected)
+    except (KnowledgeError, ConfigError, ValueError, OSError) as exc:
+        raise LiveReviewError(
+            "knowledge setup failed ({0})".format(_format_cause(exc)),
+            stage="knowledge",
+            cause=exc,
+        ) from exc
+
+    from oar.config import unified_reserve_for
+
+    reserve = unified_reserve_for(selected.model, knowledge)
+    sha_provider = LsRemoteShaProvider(
+        onedev,
+        git,
+        request_id=request_id,
+        expected_pr_number=pr_number,
+        expected_target_project_id=target_project_id,
+        expected_source_project_id=source_project_id,
+        expected_source_branch=source_branch,
+        expected_target_branch=target_branch,
+        source_url=source_url,
+        target_url=target_url,
+        network_env=network_env or None,
+    )  # type: ShaProvider
+    transport = OneDevCommentTransport(
+        onedev,
+        resolve_request_id=lambda _project, _number: request_id,
+    )
+    publisher = CommentPublisher(
+        transport,
+        dry_run=not publish,
+        known_secrets=tuple(known_secrets),
+    )
+    engine = ReviewEngine(
+        llm,
+        knowledge=provider,
+        publisher=publisher if publish else None,
+        sha_provider=sha_provider if publish else None,
+        context_limit_tokens=selected.model.context_limit_tokens,
+        max_context_length=selected.model.max_context_length,
+        server_context_limit=selected.model.server_context_limit,
+        output_reserve_tokens=reserve,
+        safety_margin_tokens=knowledge.safety_margin_tokens,
+        safety_margin_ratio=selected.model.safety_margin_ratio,
+        known_secrets=tuple(known_secrets),
+    )
+    return engine.run(
+        review,
+        model=selected.alias,
+        run_id=run_id,
+        publish=publish,
+    )

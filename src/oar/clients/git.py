@@ -24,7 +24,6 @@ import math
 import os
 import re
 import selectors
-import stat
 import subprocess
 import time
 from oar.compat import dataclass
@@ -407,33 +406,11 @@ def _exclusive_file_lock(lock_path, timeout_s):
     return _Lock()
 
 
-def write_askpass_script(directory, *, username, password):
-    # type: (Path, str, str) -> Tuple[Path, Dict[str, str]]
-    """Write a noninteractive GIT_ASKPASS helper; return path + env overlay.
-
-    Credentials stay in the child environment (never argv or remote URL).
-    Caller must delete the script after use.
-    """
-    directory = Path(directory)
-    directory.mkdir(parents=True, exist_ok=True)
-    path = directory / "oar-git-askpass.sh"
-    script = (
-        "#!/bin/sh\n"
-        "case \"$1\" in\n"
-        "  *[Uu]sername*) printf '%s\\n' \"$OAR_GIT_ASKPASS_USER\" ;;\n"
-        "  *) printf '%s\\n' \"$OAR_GIT_ASKPASS_PASSWORD\" ;;\n"
-        "esac\n"
-    )
-    path.write_text(script, encoding="utf-8")
-    os.chmod(str(path), stat.S_IRWXU)
-    env = {
-        "GIT_ASKPASS": str(path),
-        "SSH_ASKPASS": str(path),
-        "GIT_TERMINAL_PROMPT": "0",
-        "OAR_GIT_ASKPASS_USER": username,
-        "OAR_GIT_ASKPASS_PASSWORD": password,
-    }
-    return path, env
+def remote_name_for_project(project_path):
+    # type: (str) -> str
+    """Deterministic remote name for a OneDev project path (cross-PR safe)."""
+    key = _sanitize_project_key(project_path).replace("/", "-")
+    return "oar-{0}".format(key)
 
 
 def _run_git_process(
@@ -1686,8 +1663,29 @@ def _communicate_bounded(
 
 
 def _scrubbed_git_env() -> Dict[str, str]:
-    """Minimal env for git: keep PATH/lang, drop hook and external-diff vars."""
-    keep = ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "SYSTEMROOT", "WINDIR")
+    """Minimal env for git: keep PATH/lang and trusted credential/SSH context.
+
+    Preserves ``HOME`` / ``XDG_CONFIG_HOME`` so the operator's
+    ``credential.helper`` (e.g. store) and SSH agent config apply to network
+    Git. Preserves ``SSH_AUTH_SOCK`` / ``SSH_AGENT_PID`` for agent auth.
+    Always strips ``GIT_ASKPASS`` / ``SSH_ASKPASS`` so REST tokens are never
+    injected into unexpected prompts; do not invent a token-based askpass.
+    """
+    keep = (
+        "PATH",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "SYSTEMROOT",
+        "WINDIR",
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "XDG_CONFIG_HOME",
+        "XDG_CACHE_HOME",
+        "SSH_AUTH_SOCK",
+        "SSH_AGENT_PID",
+    )
     env = {k: v for k, v in os.environ.items() if k in keep}
     env["GIT_PAGER"] = "cat"
     env["GIT_TERMINAL_PROMPT"] = "0"
