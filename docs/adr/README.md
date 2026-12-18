@@ -81,7 +81,7 @@ Approved baseline; implementation details and feasibility remain subject to test
 ## ADR-012: Bounded context
 **Status:** Accepted
 
-**Decision:** Model limits, output reserve, mandatory context, manifest, chunking later; incomplete if coverage insufficient.
+**Decision:** Model limits, output reserve, mandatory context, manifest, optional evidence-driven chunking; incomplete if coverage insufficient.
 
 **Consequence:** Keep the implementation within the approved baseline; verify relevant failure modes and document limitations before release.
 
@@ -133,3 +133,8 @@ Approved baseline; implementation details and feasibility remain subject to test
 **Decision:** RHEL 8.10, Python 3.6.8, Git 2.43.7, distribution OpenSSL 1.1.1k; stdlib-only runtime, ordinary-user offline installation, no bundled interpreter. Independent per-service SSL contexts; verification on by default, custom CA supported, explicit approved verify=false and optional security level, warnings in doctor/logs, no automatic downgrade or OS policy change. Never forward credentials across origins. Single OpenAI-compatible adapter with configurable endpoint, per-alias credentials and no model discovery dependency.
 
 **Consequence:** Actual Python 3.6.8 tests and maintained Python tests required; vendor security patch status and live integration must be verified. Initial context/output configuration is not a verified service limit. Track #29; no private deployment data in public repository.
+
+## Full-review-first and model budgets
+Full review is the default; add previous findings when memory is available and bounded read-only AI context expansion in 0.4.0. Keep budget/coverage checks; oversized reviews remain INCOMPLETE rather than silently dropping mandatory content. Chunking and incremental review are optional, evidence-driven enhancements, not V1 release prerequisites. Cross-module reasoning remains a full-review goal.
+Generic sample defaults (illustrative, not deployment claims): qwen server_context_limit=262144, context_length=131072; deepseek server_context_limit=1048576, context_length=262144; both max_output_tokens=16000 and safety_margin_ratio=0.15. The DeepSeek working target requires long-input validation; use 131072 or a lower validated budget until then. Reported limits are not verified usable capacity; never auto-increase. Use fictional model IDs and endpoints.
+Optional bounded capability probe #30 in 0.1.x; not a 0.1.0 gate.
