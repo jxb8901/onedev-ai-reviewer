@@ -679,6 +679,7 @@ class ReviewEngine:
         self._safety_margin_tokens = safety_margin_tokens
         self._safety_margin_ratio = safety_margin_ratio
         self._last_budget = None  # type: Optional[Any]
+        self._last_mandatory_estimate = None  # type: Optional[int]
         # Credential values the caller knows (e.g. read via api_key_env)
         # so diagnostics can redact them; never rendered anywhere.
         self._known_secrets = tuple(
@@ -708,6 +709,7 @@ class ReviewEngine:
         started = time.monotonic()
         # Reset per-run adaptive diagnostics (never leak across runs).
         self._last_budget = None
+        self._last_mandatory_estimate = None
         self._pruned_optional = False
         limit = (
             self._context_limit_tokens
@@ -770,28 +772,12 @@ class ReviewEngine:
             )
 
         def fail(exc: ReviewError) -> ReviewReport:
-            if (
-                self._last_budget is not None
-                and exc.stage in ("context", "knowledge")
-            ):
-                public = self._last_budget.public_dict()
-                session.record_stage(
-                    "context",
-                    exc.status,
-                    message=(
-                        "budget plan effective_context={0} margin={1} "
-                        "fits={2} pruned_optional={3} "
-                        "mandatory_overflow={4} omissions={5}".format(
-                            public.get("effective_context"),
-                            public.get("margin_tokens"),
-                            public.get("fits"),
-                            public.get("pruned_optional"),
-                            public.get("mandatory_overflow"),
-                            len(attribution.get("knowledge_skipped", ()) or ()),
-                        )
-                    ),
-                )
-            self._record_failure(session, exc, attribution)
+            budget_extra = None  # type: Optional[Dict[str, Any]]
+            if exc.stage in ("context", "knowledge", "budget"):
+                budget_extra = self._budget_diag_extra()
+            self._record_failure(
+                session, exc, attribution, budget_extra=budget_extra
+            )
             return finish(exc.status, Verdict.UNDETERMINED, error=exc)
 
         try:
@@ -909,18 +895,52 @@ class ReviewEngine:
         err.__cause__ = exc
         return err
 
+    def _budget_diag_extra(self):
+        # type: () -> Dict[str, Any]
+        """Allowlisted budget/limit fields for incomplete context diagnostics.
+
+        Prefer the last adaptive plan when present; otherwise expose the
+        configured limits alone so operators can still see base/max/server
+        and reserves without assuming overflow. Never includes prompt bodies.
+        """
+        if self._last_budget is not None:
+            extra = dict(self._last_budget.public_dict())
+        else:
+            extra = {}  # type: Dict[str, Any]
+            if self._context_limit_tokens is not None:
+                extra["context_length"] = self._context_limit_tokens
+            if self._max_context_length is not None:
+                extra["max_context_length"] = self._max_context_length
+            elif self._context_limit_tokens is not None:
+                extra["max_context_length"] = self._context_limit_tokens
+            if self._server_context_limit is not None:
+                extra["server_context_limit"] = self._server_context_limit
+            if self._output_reserve_tokens:
+                extra["output_reserve_tokens"] = self._output_reserve_tokens
+            if self._safety_margin_ratio is not None:
+                extra["safety_margin_ratio"] = self._safety_margin_ratio
+            elif self._safety_margin_tokens:
+                extra["margin_tokens"] = self._safety_margin_tokens
+        if self._last_mandatory_estimate is not None:
+            extra["estimated_mandatory_tokens"] = self._last_mandatory_estimate
+        return extra
+
     @staticmethod
     def _record_failure(
-        session: DiagnosticSession,
-        exc: ReviewError,
-        attribution: Dict[str, Any]) -> None:
+        session,  # type: DiagnosticSession
+        exc,  # type: ReviewError
+        attribution,  # type: Dict[str, Any]
+        budget_extra=None,  # type: Optional[Dict[str, Any]]
+    ):
+        # type: (...) -> None
         """Record via adapter-aware record_exception, preserving status.
 
         HTTP status / finish reason / model / request ID come from the
         adapter cause where present; INCOMPLETE (e.g. truncation) is
         preserved rather than promoted to FAILED. The public message
         is the fixed ReviewError text; cause text is redacted with
-        the session's known secret/prompt/response values.
+        the session's known secret/prompt/response values. Optional
+        budget_extra carries allowlisted numeric plan/limit fields.
         """
         session.set_model(
             actual_model=str(
@@ -929,12 +949,14 @@ class ReviewEngine:
             request_id=str(attribution.get("request_id", "") or exc.request_id),
         )
         cause = exc.__cause__ or exc
-        extra: Dict[str, Any] = {}
+        extra = {}  # type: Dict[str, Any]
         finish_reason = exc.finish_reason or str(
             attribution.get("finish_reason", "")
         )
         if finish_reason:
             extra["finish_reason"] = finish_reason
+        if budget_extra:
+            extra.update(budget_extra)
         record = session.record_exception(
             exc.stage,
             cause,
@@ -1364,6 +1386,33 @@ class ReviewEngine:
                 message = str(exc)
                 if path and path not in message:
                     message = f"{message} (path={path})"
+                est_in = getattr(exc, "estimated_input_tokens", None)
+                est_man = getattr(exc, "estimated_mandatory_tokens", None)
+                if (
+                    isinstance(est_in, int)
+                    and not isinstance(est_in, bool)
+                    and est_in >= 0
+                ):
+                    self._record_budget_plan(
+                        est_in,
+                        self._context_limit_tokens,
+                        pruned_optional=False,
+                        estimated_mandatory_tokens=(
+                            est_man
+                            if (
+                                isinstance(est_man, int)
+                                and not isinstance(est_man, bool)
+                                and est_man >= 0
+                            )
+                            else None
+                        ),
+                    )
+                elif (
+                    isinstance(est_man, int)
+                    and not isinstance(est_man, bool)
+                    and est_man >= 0
+                ):
+                    self._last_mandatory_estimate = est_man
                 raise ReviewError(
                     message, stage=stage, status=status
                 ) from exc
@@ -1432,10 +1481,12 @@ class ReviewEngine:
                     drop_idx = i
                     break
             if drop_idx is None:
+                # Remaining items are all mandatory at this point.
                 self._record_budget_plan(
                     size,
                     context_limit_tokens,
                     pruned_optional=bool(trimmed),
+                    estimated_mandatory_tokens=size,
                 )
                 raise ReviewError(
                     "aggregate prompt exceeds the configured context "
@@ -1452,9 +1503,17 @@ class ReviewEngine:
         prompt_bytes,  # type: int
         context_limit_tokens,  # type: Optional[int]
         pruned_optional=False,  # type: bool
+        estimated_mandatory_tokens=None,  # type: Optional[int]
     ):
         # type: (...) -> None
         """Store adaptive plan for diagnostics, including overflow cases."""
+        if (
+            estimated_mandatory_tokens is not None
+            and not isinstance(estimated_mandatory_tokens, bool)
+            and isinstance(estimated_mandatory_tokens, int)
+            and estimated_mandatory_tokens >= 0
+        ):
+            self._last_mandatory_estimate = estimated_mandatory_tokens
         if (
             context_limit_tokens is None
             or self._safety_margin_ratio is None
@@ -1536,10 +1595,17 @@ class ReviewEngine:
             # Record plan before fit/raise so overflow diagnostics include
             # effective context, margin and omission flags.
             pruned = bool(getattr(self, "_pruned_optional", False))
+            mandatory_bytes = None  # type: Optional[int]
+            try:
+                mandatory_only = tuple(k for k in knowledge if k.mandatory)
+                mandatory_bytes = measure_prompt_bytes(review, mandatory_only)
+            except (UnicodeEncodeError, ValueError, TypeError):
+                mandatory_bytes = None
             self._record_budget_plan(
                 prompt_bytes,
                 context_limit_tokens,
                 pruned_optional=pruned,
+                estimated_mandatory_tokens=mandatory_bytes,
             )
             if not prompt_fits_context(
                 prompt_bytes,

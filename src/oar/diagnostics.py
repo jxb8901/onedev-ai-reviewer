@@ -110,6 +110,20 @@ EXTRA_PUBLIC_KEYS = frozenset(
         "stderr_bytes",
         "finish_reason",
         "truncated",
+        # Adaptive / context budget plan (numeric; no prompt bodies).
+        "estimated_input_tokens",
+        "estimated_mandatory_tokens",
+        "context_length",
+        "max_context_length",
+        "server_context_limit",
+        "effective_context",
+        "output_reserve_tokens",
+        "safety_margin_ratio",
+        "margin_tokens",
+        "fits",
+        "pruned_optional",
+        "mandatory_overflow",
+        "expanded",
     }
 )
 EXTRA_TRUSTED_KEYS = EXTRA_PUBLIC_KEYS | frozenset(
@@ -133,6 +147,9 @@ _PROMPT_PLACEHOLDER = "<redacted_prompt>"
 _MAX_PUBLIC_MESSAGE = 240
 _MAX_TRUSTED_MESSAGE = 4000
 _MAX_TRUSTED_CAUSE = 12_000
+# Short PR titles / fragments must not be registered as prompt redaction
+# bodies: a 1-char title would otherwise destroy every diagnostic line.
+_MIN_PROMPT_REDACT_CHARS = 8
 _IDENTIFIER_UNSAFE = re.compile(r"[^A-Za-z0-9._:/-]")
 _KEY_SAFE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
@@ -760,16 +777,62 @@ class DiagnosticReport:
             f"truncated={cov['truncated']},"
             f"omitted={len(cov['omitted'])}"
         )
-        failed = [
-            s for s in d["stages"] if s["status"] != ExecutionStatus.COMPLETED.value
+        failed_recs = [
+            s for s in self.stages if s.status is not ExecutionStatus.COMPLETED
         ]
-        if failed:
-            last = failed[-1]
-            parts.append(f"stage={last['stage']}")
-            if last.get("http_status") is not None:
-                parts.append(f"http_status={last['http_status']}")
-            if last.get("cause_type"):
-                parts.append(f"cause_type={last['cause_type']}")
+        if failed_recs:
+            last_rec = failed_recs[-1]
+            # Stage names are fixed allowlisted tokens; secret-redact only so
+            # short PR titles registered as prompt bodies cannot destroy them.
+            stage_name = display_identifier(
+                redact_secrets(last_rec.stage, secrets_list=self._secrets)
+            )
+            parts.append("stage={0}".format(stage_name or last_rec.stage))
+            if last_rec.http_status is not None:
+                parts.append("http_status={0}".format(last_rec.http_status))
+            if last_rec.cause_type:
+                cause = display_identifier(
+                    redact_secrets(
+                        last_rec.cause_type, secrets_list=self._secrets
+                    )
+                )
+                if cause:
+                    parts.append("cause_type={0}".format(cause))
+            # Operator-facing failure reason: secret-redact + bound. Fixed
+            # ReviewError/KnowledgeError text has no prompt bodies; avoid
+            # prompt-substring redaction that mangles diagnostics.
+            if last_rec.message:
+                reason = safe_message(
+                    last_rec.message,
+                    secrets_list=self._secrets,
+                    prompts=None,
+                    limit=_MAX_PUBLIC_MESSAGE,
+                )
+                if reason:
+                    parts.append("reason={0}".format(reason))
+            extra = filter_extra(
+                last_rec.extra,
+                secrets_list=self._secrets,
+                prompts=self._prompts,
+                trusted=False,
+            )
+            for key in (
+                "estimated_input_tokens",
+                "estimated_mandatory_tokens",
+                "context_length",
+                "effective_context",
+                "max_context_length",
+                "server_context_limit",
+                "output_reserve_tokens",
+                "safety_margin_ratio",
+                "margin_tokens",
+                "fits",
+                "pruned_optional",
+                "mandatory_overflow",
+                "expanded",
+            ):
+                if key in extra and extra[key] is not None:
+                    parts.append("{0}={1}".format(key, extra[key]))
         return " ".join(parts)
 
     def to_json(self, *, trusted: bool = False, indent: Optional[int] = 2) -> str:
@@ -821,7 +884,11 @@ class DiagnosticSession:
         self.stages: List[StageRecord] = []
         self.notes: List[str] = []
         self._secrets = tuple(s for s in (secrets_list or ()) if s)
-        self._prompts = tuple(p for p in (prompts or ()) if p)
+        self._prompts = tuple(
+            p
+            for p in (prompts or ())
+            if isinstance(p, str) and len(p) >= _MIN_PROMPT_REDACT_CHARS
+        )
         self._started_mono = time.monotonic()
 
     def set_identity(self, identity: CommitIdentity) -> None:
@@ -866,7 +933,11 @@ class DiagnosticSession:
             if isinstance(secret, str) and secret and secret not in self._secrets:
                 self._secrets = (*self._secrets, secret)
         for prompt in prompts or ():
-            if isinstance(prompt, str) and prompt and prompt not in self._prompts:
+            if (
+                isinstance(prompt, str)
+                and len(prompt) >= _MIN_PROMPT_REDACT_CHARS
+                and prompt not in self._prompts
+            ):
                 self._prompts = (*self._prompts, prompt)
 
     def mark_stale(self, message: str = "source or target SHA moved") -> StageRecord:

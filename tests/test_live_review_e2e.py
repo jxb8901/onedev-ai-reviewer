@@ -799,6 +799,17 @@ class LiveReviewCliE2ETests(unittest.TestCase):
         self.assertEqual(code, 1, err)
         self.assertIn("status: INCOMPLETE", out)
         self.assertEqual(llm_calls, [])
+        self.assertTrue(
+            "stage=budget" in err or "stage=context" in err
+            or "stage=knowledge" in err,
+            err,
+        )
+        self.assertIn("reason=", err)
+        self.assertIn("estimated_input_tokens=", err)
+        self.assertIn("estimated_mandatory_tokens=", err)
+        self.assertIn("context_length=", err)
+        self.assertIn("output_reserve_tokens=", err)
+        self.assertIn("safety_margin_ratio=", err)
 
     def test_missing_credentials(self):
         del os.environ["OAR_QWEN_API_KEY"]

@@ -627,6 +627,25 @@ class AdaptiveBudgetTests(unittest.TestCase):
         self.assertIs(report.verdict, Verdict.UNDETERMINED)
         self.assertIsNotNone(engine._last_budget)
         self.assertFalse(engine._last_budget.fits)
+        diagnostics = report.render_diagnostics()
+        self.assertIn("stage=context", diagnostics)
+        self.assertIn("reason=", diagnostics)
+        self.assertIn("estimated_input_tokens=", diagnostics)
+        self.assertIn("context_length=", diagnostics)
+        self.assertIn("effective_context=", diagnostics)
+        self.assertIn("max_context_length=", diagnostics)
+        self.assertIn("output_reserve_tokens=", diagnostics)
+        self.assertIn("safety_margin_ratio=", diagnostics)
+        self.assertIn("fits=False", diagnostics)
+        self.assertIsNotNone(report.diagnostics)
+        stage = report.diagnostics.stages[-1]
+        self.assertIn("estimated_input_tokens", stage.extra)
+        self.assertIn(
+            "estimated_input_tokens={0}".format(
+                stage.extra["estimated_input_tokens"]
+            ),
+            diagnostics,
+        )
 
     def test_unified_reserve_cross_validated_with_knowledge(self):
         # max_output alone would pass; + reasoning reserve must fail floor.

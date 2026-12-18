@@ -470,6 +470,40 @@ class ReviewP1RegressionTests(unittest.TestCase):
             self.assertIn("caller-supplied synthetic CLI evidence", err.getvalue())
             self.assertIn("INCOMPLETE", out.getvalue())
             self.assertNotIn("caller-supplied", out.getvalue().split("diff_evidence:")[0])
+            self.assertIn("reason=", err.getvalue())
+            self.assertIn("stage=context", err.getvalue())
+
+    def test_incomplete_context_diagnostics_expose_reason_and_budget(self) -> None:
+        class BoomLLM(object):
+            def complete(self, request):
+                raise AssertionError("LLM must not be called")
+
+        engine = ReviewEngine(
+            BoomLLM(),
+            context_limit_tokens=200,
+            max_context_length=200,
+            output_reserve_tokens=50,
+            safety_margin_ratio=0.15,
+        )
+        review = make_input(
+            title="t",
+            description="d" * 5000,
+            diff="x" * 5000,
+            diff_byte_length=5000,
+        )
+        report = engine.run(review, model="qwen")
+        self.assertIs(report.status, ExecutionStatus.INCOMPLETE)
+        text = report.render_diagnostics()
+        self.assertIn("stage=context", text)
+        self.assertIn("reason=aggregate prompt exceeds", text)
+        self.assertIn("estimated_input_tokens=", text)
+        self.assertIn("estimated_mandatory_tokens=", text)
+        self.assertIn("context_length=200", text)
+        self.assertIn("effective_context=", text)
+        self.assertIn("max_context_length=200", text)
+        self.assertIn("output_reserve_tokens=50", text)
+        self.assertIn("safety_margin_ratio=0.15", text)
+        self.assertNotIn("<redacted_prompt>", text)
 
 
 
