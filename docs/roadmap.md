@@ -21,3 +21,6 @@ Epic #1. Development issues #2–#12; #13 is human-only acceptance, not a coding
 5. Only after explicit human approval publish formal v0.1.0 with offline assets and checksums, then close #13 and epic #1.
 
 Each subsequent version should provide a complete offline release package and corresponding manual acceptance guide. No formal release on mock evidence alone. No dates committed.
+
+## V0.1.0 runtime compatibility gate
+#29 coordinates runtime and transport compatibility across existing development issues; no duplicate implementation. Require Python 3.6.8 and maintained Python full synthetic tests, ordinary-user offline installation, independent HTTPS settings and single OpenAI-compatible adapter. RC must disclose missing test evidence; formal release requires #13 live Python integration and human approval.
