@@ -244,15 +244,25 @@ class FixedBilingualMarkdownTests(unittest.TestCase):
         self.assertNotIn("\n", single)
 
     def test_escape_bilingual_keeps_full_pair_when_fit(self):
-        """Asymmetric pair must not be 50/50-truncated when it fits."""
+        """Asymmetric pair must not be 50/50-truncated when it fits.
+
+        The longer half exceeds half the configured bound so an old
+        always-split implementation would truncate it, while the
+        full-pair-when-fit path retains it intact.
+        """
+        bound = 500
         zh = "短"
-        en = "English detail " + ("word " * 20)
+        # > bound/2 so naive half-budget would truncate English.
+        en = "English detail " + ("word " * 60)
+        en_norm = " ".join(en.split())
+        self.assertGreater(len(en_norm), bound // 2)
         raw = zh + "\n" + en
-        # Bound large enough for the full escaped pair.
-        out = escape_bilingual_markdown(raw, max_chars=500)
+        # Combined still fits the bound after escaping.
+        out = escape_bilingual_markdown(raw, max_chars=bound)
+        self.assertLessEqual(len(out), bound)
         self.assertIn(zh, out)
-        # Full English retained (no truncation marker).
-        self.assertIn("word word word", out)
+        # No Markdown-special chars in en_norm, so it appears intact.
+        self.assertIn(en_norm, out)
         self.assertNotIn("truncated", out)
         self.assertNotIn("已截斷", out)
         # When combined exceeds the bound, truncate with explicit notice.
