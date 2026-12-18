@@ -124,6 +124,15 @@ EXTRA_PUBLIC_KEYS = frozenset(
         "pruned_optional",
         "mandatory_overflow",
         "expanded",
+        # Fixed vs adaptive incomplete classification (numeric + labels).
+        "bound_kind",
+        "bound_name",
+        "actual_bytes",
+        "limit_bytes",
+        "actual_count",
+        "limit_count",
+        "actual_chars",
+        "limit_chars",
     }
 )
 EXTRA_TRUSTED_KEYS = EXTRA_PUBLIC_KEYS | frozenset(
@@ -817,6 +826,14 @@ class DiagnosticReport:
                 trusted=False,
             )
             for key in (
+                "bound_kind",
+                "bound_name",
+                "actual_bytes",
+                "limit_bytes",
+                "actual_chars",
+                "limit_chars",
+                "actual_count",
+                "limit_count",
                 "estimated_input_tokens",
                 "estimated_mandatory_tokens",
                 "context_length",

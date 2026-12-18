@@ -472,6 +472,7 @@ class ReviewP1RegressionTests(unittest.TestCase):
             self.assertNotIn("caller-supplied", out.getvalue().split("diff_evidence:")[0])
             self.assertIn("reason=", err.getvalue())
             self.assertIn("stage=context", err.getvalue())
+            self.assertIn("bound_kind=evidence", err.getvalue())
 
     def test_incomplete_context_diagnostics_expose_reason_and_budget(self) -> None:
         class BoomLLM(object):
@@ -495,7 +496,8 @@ class ReviewP1RegressionTests(unittest.TestCase):
         self.assertIs(report.status, ExecutionStatus.INCOMPLETE)
         text = report.render_diagnostics()
         self.assertIn("stage=context", text)
-        self.assertIn("reason=aggregate prompt exceeds", text)
+        self.assertIn("bound_kind=adaptive_budget", text)
+        self.assertIn("reason=adaptive_budget:", text)
         self.assertIn("estimated_input_tokens=", text)
         self.assertIn("estimated_mandatory_tokens=", text)
         self.assertIn("context_length=200", text)
@@ -504,6 +506,29 @@ class ReviewP1RegressionTests(unittest.TestCase):
         self.assertIn("output_reserve_tokens=50", text)
         self.assertIn("safety_margin_ratio=0.15", text)
         self.assertNotIn("<redacted_prompt>", text)
+
+    def test_fixed_diff_bound_distinguished_from_adaptive_budget(self) -> None:
+        from oar.reviewer import MAX_DIFF_BYTES
+
+        class BoomLLM(object):
+            def complete(self, request):
+                raise AssertionError("LLM must not be called")
+
+        huge = "x" * (MAX_DIFF_BYTES + 1)
+        report = ReviewEngine(BoomLLM()).run(
+            make_input(diff=huge, diff_byte_length=len(huge)),
+            model="qwen",
+        )
+        self.assertIs(report.status, ExecutionStatus.INCOMPLETE)
+        text = report.render_diagnostics()
+        self.assertIn("bound_kind=fixed_input", text)
+        self.assertIn("bound_name=diff_bytes", text)
+        self.assertIn("actual_bytes={0}".format(len(huge)), text)
+        self.assertIn("limit_bytes={0}".format(MAX_DIFF_BYTES), text)
+        self.assertIn("reason=fixed_input_bound:", text)
+        self.assertNotIn("bound_kind=adaptive_budget", text)
+        self.assertNotIn("fits=", text)
+        self.assertNotIn("effective_context=", text)
 
 
 

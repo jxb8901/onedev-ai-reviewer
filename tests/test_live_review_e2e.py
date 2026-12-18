@@ -805,6 +805,7 @@ class LiveReviewCliE2ETests(unittest.TestCase):
             err,
         )
         self.assertIn("reason=", err)
+        self.assertIn("bound_kind=adaptive_budget", err)
         self.assertIn("estimated_input_tokens=", err)
         self.assertIn("estimated_mandatory_tokens=", err)
         self.assertIn("context_length=", err)

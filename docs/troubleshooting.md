@@ -24,7 +24,7 @@ error or live-LLM unverified. Live probe success ≠ contract acceptance.
 
 | Observation | Likely cause | What to do |
 |---|---|---|
-| `INCOMPLETE` before LLM | Truncated/empty/unlabelled diff, oversized input, knowledge budget | Read stderr `reason=` plus budget fields (`estimated_input_tokens`, `estimated_mandatory_tokens`, `context_length` / `effective_context` / `max_context_length` / `server_context_limit`, `output_reserve_tokens`, `safety_margin_ratio` / `margin_tokens`); do not assume overflow from stage alone. Supply complete evidence or reduce knowledge; see [review-engine.md](review-engine.md) |
+| `INCOMPLETE` before LLM | Truncated/empty/unlabelled diff, oversized input, knowledge budget | Read stderr `bound_kind=` (`fixed_input` vs `adaptive_budget` vs `evidence`) and `reason=`. Fixed input bounds report `actual_bytes`/`limit_bytes` (engine caps such as diff 256KiB are independent of Git’s larger fetch budget). Adaptive overflow reports estimated prompt/mandatory tokens plus `context_length` / `effective_context` / `max_context_length` / `server_context_limit`, reserves, and `fits`. Do not assume adaptive overflow from a large PR alone. See [review-engine.md](review-engine.md) |
 | `FAILED` + `UNDETERMINED` | Invalid model JSON, timeout, publisher error | Do not treat as no findings; check diagnostics |
 | `STALE` on publish | Source/target SHA moved | Re-run against current SHAs |
 | Synthetic `--publish` refused | Mock path must not write to OneDev (#33) | Use `--mode live` with `review --repo … --publish` |

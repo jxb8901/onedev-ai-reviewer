@@ -285,6 +285,7 @@ class ReviewError(Exception):
         actual_model: str = "",
         request_id: str = "",
         model: str = "",
+        diag_extra=None,  # type: Optional[Dict[str, Any]]
     ) -> None:
         super().__init__(message)
         self.stage = stage
@@ -299,6 +300,8 @@ class ReviewError(Exception):
         self.actual_model = actual_model if isinstance(actual_model, str) else ""
         self.request_id = request_id if isinstance(request_id, str) else ""
         self.model = model if isinstance(model, str) else ""
+        # Allowlisted numeric/label diagnostics (fixed bound vs adaptive).
+        self.diag_extra = dict(diag_extra) if diag_extra else {}
 
 
 def _no_duplicates(pairs: List[Tuple[str, object]]) -> Dict[str, object]:
@@ -773,8 +776,24 @@ class ReviewEngine:
 
         def fail(exc: ReviewError) -> ReviewReport:
             budget_extra = None  # type: Optional[Dict[str, Any]]
+            bound_kind = ""
+            if getattr(exc, "diag_extra", None):
+                bound_kind = str(exc.diag_extra.get("bound_kind") or "")
             if exc.stage in ("context", "knowledge", "budget"):
-                budget_extra = self._budget_diag_extra()
+                if bound_kind in ("fixed_input", "evidence"):
+                    # Fixed engine input bounds / evidence gates only — do
+                    # not imply adaptive context overflow.
+                    budget_extra = dict(exc.diag_extra)
+                else:
+                    budget_extra = self._budget_diag_extra()
+                    if getattr(exc, "diag_extra", None):
+                        budget_extra.update(exc.diag_extra)
+                    if self._last_budget is not None:
+                        budget_extra.setdefault("bound_kind", "adaptive_budget")
+                    elif bound_kind:
+                        budget_extra.setdefault("bound_kind", bound_kind)
+            elif getattr(exc, "diag_extra", None):
+                budget_extra = dict(exc.diag_extra)
             self._record_failure(
                 session, exc, attribution, budget_extra=budget_extra
             )
@@ -1283,8 +1302,14 @@ class ReviewEngine:
 
     @classmethod
     def _check_bounds(cls, review: ReviewInput) -> None:
-        def incomplete(msg: str) -> ReviewError:
-            return ReviewError(msg, stage="context", status=ExecutionStatus.INCOMPLETE)
+        def incomplete(msg, diag_extra=None):
+            # type: (str, Optional[Dict[str, Any]]) -> ReviewError
+            return ReviewError(
+                msg,
+                stage="context",
+                status=ExecutionStatus.INCOMPLETE,
+                diag_extra=diag_extra,
+            )
 
         try:
             title_len = len(review.title)
@@ -1296,48 +1321,140 @@ class ReviewEngine:
             err.__cause__ = exc
             raise err from exc
         if title_len > MAX_TITLE_CHARS:
-            raise incomplete("PR title exceeds the review bound; not truncated")
+            raise incomplete(
+                "fixed_input_bound: PR title exceeds the review bound; "
+                "not truncated (actual_chars={0} limit_chars={1})".format(
+                    title_len, MAX_TITLE_CHARS
+                ),
+                {
+                    "bound_kind": "fixed_input",
+                    "bound_name": "title_chars",
+                    "actual_chars": title_len,
+                    "limit_chars": MAX_TITLE_CHARS,
+                },
+            )
         if description_len > MAX_DESCRIPTION_BYTES:
-            raise incomplete("PR description exceeds the review bound; not truncated")
+            raise incomplete(
+                "fixed_input_bound: PR description exceeds the review bound; "
+                "not truncated (actual_bytes={0} limit_bytes={1})".format(
+                    description_len, MAX_DESCRIPTION_BYTES
+                ),
+                {
+                    "bound_kind": "fixed_input",
+                    "bound_name": "description_bytes",
+                    "actual_bytes": description_len,
+                    "limit_bytes": MAX_DESCRIPTION_BYTES,
+                },
+            )
         if requirements_len > MAX_DESCRIPTION_BYTES:
-            raise incomplete("requirements exceed the review bound; not truncated")
+            raise incomplete(
+                "fixed_input_bound: requirements exceed the review bound; "
+                "not truncated (actual_bytes={0} limit_bytes={1})".format(
+                    requirements_len, MAX_DESCRIPTION_BYTES
+                ),
+                {
+                    "bound_kind": "fixed_input",
+                    "bound_name": "requirements_bytes",
+                    "actual_bytes": requirements_len,
+                    "limit_bytes": MAX_DESCRIPTION_BYTES,
+                },
+            )
         # OAR-04 evidence gate, before any LLM call.
         if review.diff_truncated:
-            raise incomplete("diff evidence is truncated; coverage incomplete")
+            raise incomplete(
+                "evidence: diff evidence is truncated; coverage incomplete",
+                {"bound_kind": "evidence", "bound_name": "diff_truncated"},
+            )
         if not review.diff_complete:
             raise incomplete(
-                "diff completeness evidence is missing or incomplete "
-                f"(source: {review.diff_evidence_source or 'unlabelled'})"
+                "evidence: diff completeness evidence is missing or incomplete "
+                "(source: {0})".format(
+                    review.diff_evidence_source or "unlabelled"
+                ),
+                {"bound_kind": "evidence", "bound_name": "diff_complete"},
             )
         if review.diff_empty or not review.diff.strip():
-            raise incomplete("diff is empty; coverage cannot be established")
+            raise incomplete(
+                "evidence: diff is empty; coverage cannot be established",
+                {"bound_kind": "evidence", "bound_name": "diff_empty"},
+            )
         # A completeness claim needs explicit provenance and size.
         if not review.diff_evidence_source.strip():
             raise incomplete(
-                "diff completeness claim has no explicit evidence source"
+                "evidence: diff completeness claim has no explicit "
+                "evidence source",
+                {"bound_kind": "evidence", "bound_name": "diff_evidence_source"},
             )
         if review.diff_byte_length is None:
             raise incomplete(
-                "diff completeness claim has no explicit byte length"
+                "evidence: diff completeness claim has no explicit byte length",
+                {"bound_kind": "evidence", "bound_name": "diff_byte_length"},
             )
         if review.diff_byte_length != diff_len:
-            raise incomplete("diff byte length does not match diff evidence")
+            raise incomplete(
+                "evidence: diff byte length does not match diff evidence "
+                "(claimed={0} actual_bytes={1})".format(
+                    review.diff_byte_length, diff_len
+                ),
+                {
+                    "bound_kind": "evidence",
+                    "bound_name": "diff_byte_length_mismatch",
+                    "actual_bytes": diff_len,
+                    "limit_bytes": review.diff_byte_length,
+                },
+            )
         if diff_len > MAX_DIFF_BYTES:
-            raise incomplete("diff exceeds the review bound; not truncated")
+            raise incomplete(
+                "fixed_input_bound: diff exceeds the review bound; not "
+                "truncated (actual_bytes={0} limit_bytes={1})".format(
+                    diff_len, MAX_DIFF_BYTES
+                ),
+                {
+                    "bound_kind": "fixed_input",
+                    "bound_name": "diff_bytes",
+                    "actual_bytes": diff_len,
+                    "limit_bytes": MAX_DIFF_BYTES,
+                },
+            )
         if not review.changed_paths:
             raise incomplete(
-                "changed paths are empty; finding paths cannot be verified"
+                "evidence: changed paths are empty; finding paths cannot "
+                "be verified",
+                {"bound_kind": "evidence", "bound_name": "changed_paths"},
             )
         if len(review.changed_paths) > MAX_CHANGED_PATHS:
-            raise incomplete("changed path count exceeds the review bound")
+            raise incomplete(
+                "fixed_input_bound: changed path count exceeds the review "
+                "bound (actual_count={0} limit_count={1})".format(
+                    len(review.changed_paths), MAX_CHANGED_PATHS
+                ),
+                {
+                    "bound_kind": "fixed_input",
+                    "bound_name": "changed_paths",
+                    "actual_count": len(review.changed_paths),
+                    "limit_count": MAX_CHANGED_PATHS,
+                },
+            )
         try:
             paths_bytes = sum(len(p.encode("utf-8")) for p in review.changed_paths)
         except UnicodeEncodeError as exc:
             err = ReviewError("changed paths are not encodable text", stage="context")
             err.__cause__ = exc
             raise err from exc
-        if paths_bytes > MAX_PROMPT_BYTES // 2:
-            raise incomplete("changed paths exceed the aggregate review bound")
+        paths_limit = MAX_PROMPT_BYTES // 2
+        if paths_bytes > paths_limit:
+            raise incomplete(
+                "fixed_input_bound: changed paths exceed the aggregate "
+                "review bound (actual_bytes={0} limit_bytes={1})".format(
+                    paths_bytes, paths_limit
+                ),
+                {
+                    "bound_kind": "fixed_input",
+                    "bound_name": "changed_paths_bytes",
+                    "actual_bytes": paths_bytes,
+                    "limit_bytes": paths_limit,
+                },
+            )
 
     def _load_knowledge(self, review: ReviewInput) -> Tuple[KnowledgeItem, ...]:
         try:
@@ -1345,9 +1462,18 @@ class ReviewEngine:
             items = tuple(raw)
             if len(items) > MAX_KNOWLEDGE_ITEMS:
                 raise ReviewError(
-                    "knowledge item count exceeds the review bound",
+                    "fixed_input_bound: knowledge item count exceeds the "
+                    "review bound (actual_count={0} limit_count={1})".format(
+                        len(items), MAX_KNOWLEDGE_ITEMS
+                    ),
                     stage="knowledge",
                     status=ExecutionStatus.INCOMPLETE,
+                    diag_extra={
+                        "bound_kind": "fixed_input",
+                        "bound_name": "knowledge_items",
+                        "actual_count": len(items),
+                        "limit_count": MAX_KNOWLEDGE_ITEMS,
+                    },
                 )
             total = 0
             for item in items:
@@ -1385,7 +1511,11 @@ class ReviewEngine:
                 path = getattr(exc, "path", "") or ""
                 message = str(exc)
                 if path and path not in message:
-                    message = f"{message} (path={path})"
+                    message = "{0} (path={1})".format(message, path)
+                if stage == "budget" and not message.startswith(
+                    "adaptive_budget:"
+                ):
+                    message = "adaptive_budget: {0}".format(message)
                 est_in = getattr(exc, "estimated_input_tokens", None)
                 est_man = getattr(exc, "estimated_mandatory_tokens", None)
                 if (
@@ -1414,15 +1544,33 @@ class ReviewEngine:
                 ):
                     self._last_mandatory_estimate = est_man
                 raise ReviewError(
-                    message, stage=stage, status=status
+                    message,
+                    stage=stage,
+                    status=status,
+                    diag_extra={
+                        "bound_kind": (
+                            "adaptive_budget"
+                            if stage == "budget"
+                            else "knowledge"
+                        )
+                    },
                 ) from exc
             # Includes encoding failures (surrogates) during processing.
             raise self._normalize(exc, stage="knowledge") from exc
         if total > MAX_KNOWLEDGE_BYTES:
             raise ReviewError(
-                "knowledge exceeds the review bound; not truncated",
+                "fixed_input_bound: knowledge exceeds the review bound; "
+                "not truncated (actual_bytes={0} limit_bytes={1})".format(
+                    total, MAX_KNOWLEDGE_BYTES
+                ),
                 stage="knowledge",
                 status=ExecutionStatus.INCOMPLETE,
+                diag_extra={
+                    "bound_kind": "fixed_input",
+                    "bound_name": "knowledge_bytes",
+                    "actual_bytes": total,
+                    "limit_bytes": MAX_KNOWLEDGE_BYTES,
+                },
             )
         return items
 
@@ -1489,10 +1637,12 @@ class ReviewEngine:
                     estimated_mandatory_tokens=size,
                 )
                 raise ReviewError(
-                    "aggregate prompt exceeds the configured context "
-                    "limit (conservative byte bound); not truncated",
+                    "adaptive_budget: aggregate prompt exceeds the "
+                    "configured context limit (conservative byte bound); "
+                    "not truncated",
                     stage="context",
                     status=ExecutionStatus.INCOMPLETE,
+                    diag_extra={"bound_kind": "adaptive_budget"},
                 )
             dropped = items.pop(drop_idx)
             trimmed.append("{0}:budget".format(dropped.name))
@@ -1578,10 +1728,19 @@ class ReviewEngine:
             raise err from exc
         if prompt_bytes > MAX_PROMPT_BYTES:
             raise ReviewError(
-                "aggregate serialized prompt exceeds the review bound; "
-                "not truncated",
+                "fixed_input_bound: aggregate serialized prompt exceeds "
+                "the review bound; not truncated "
+                "(actual_bytes={0} limit_bytes={1})".format(
+                    prompt_bytes, MAX_PROMPT_BYTES
+                ),
                 stage="context",
                 status=ExecutionStatus.INCOMPLETE,
+                diag_extra={
+                    "bound_kind": "fixed_input",
+                    "bound_name": "prompt_bytes",
+                    "actual_bytes": prompt_bytes,
+                    "limit_bytes": MAX_PROMPT_BYTES,
+                },
             )
         if context_limit_tokens is not None:
             if (
@@ -1613,9 +1772,11 @@ class ReviewEngine:
                 **self._context_kwargs()
             ):
                 raise ReviewError(
-                    "aggregate prompt exceeds the configured context "
-                    "limit (conservative byte bound); not truncated",
+                    "adaptive_budget: aggregate prompt exceeds the "
+                    "configured context limit (conservative byte bound); "
+                    "not truncated",
                     stage="context",
                     status=ExecutionStatus.INCOMPLETE,
+                    diag_extra={"bound_kind": "adaptive_budget"},
                 )
         return prompt

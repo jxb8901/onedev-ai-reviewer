@@ -71,11 +71,15 @@ model and request IDs are preserved. Stage failures are recorded
 through adapter-aware `record_exception`, preserving HTTP status,
 finish reason, model/request ID metadata and `INCOMPLETE` status
 instead of promoting it to `FAILED`. Context/knowledge incomplete
-failures attach allowlisted budget diagnostics on the failing stage
-(estimated prompt/mandatory token bounds, base/effective/max/server
-limits, output reserve, safety margin) and surface them on the public
-console summary as `reason=` plus numeric fields — never prompt or
-diff bodies. Status is separate from verdict.
+failures attach allowlisted diagnostics on the failing stage and
+surface them on the public console summary as `reason=` plus
+`bound_kind=` (`fixed_input` for engine input caps such as
+`MAX_DIFF_BYTES`, `adaptive_budget` for ADR-012 context planning,
+`evidence` for completeness gates). Fixed bounds report
+`actual_*`/`limit_*` only; adaptive overflow also reports estimated
+prompt/mandatory token bounds, base/effective/max/server limits,
+output reserve, and safety margin — never prompt or diff bodies.
+Status is separate from verdict.
 Every failure yields verdict `UNDETERMINED`; an error is never
 reported as no findings. Result output (escaped summary/findings,
 legitimate paths/SHAs preserved) is separate from the OAR-06 public
