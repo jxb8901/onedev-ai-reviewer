@@ -1,14 +1,16 @@
 """Host doctor: prerequisites, config, LLM and optional OneDev checks (OAR-11).
 
-Default checks stay offline (Python/Git, trusted config, mock LLM). Live
-gateway probes remain fail-closed and unverified. Optional OneDev
-connectivity uses the existing OAR-02 client only when credentials are
-explicitly present and ``--connect`` is requested; it never invents API
-contracts beyond the provisional probe surfaces.
+LLM probe defaults to **live** (one real synthetic ping via the configured
+OpenAI-compatible adapter). Offline/CI must pass ``--llm mock``; there is
+no silent fallback to mock. Live gateway protocol remains unverified until
+#13. Optional OneDev connectivity uses the existing OAR-02 client only when
+credentials are present and ``--connect`` is requested; it never invents
+API contracts beyond the provisional probe surfaces.
 
 ``--connect`` with missing credentials fails closed (does not skip).
 Selecting the ``llm`` check always resolves trusted config / model alias
-so disabled or unknown aliases cannot be bypassed.
+so disabled or unknown aliases cannot be bypassed. Coordinate deeper
+OneDev version/diagnostic fixes with #32 (not duplicated here).
 """
 
 

@@ -40,11 +40,20 @@ Oversized unified diffs set `truncated=True` (CLI exit 1) and must be treated
 as incomplete coverage (architecture V0.1). Nonzero git failures are never
 returned as a successful truncated diff.
 
-## Bare cache interface
+## Bare cache + authoritative tips (#33)
 
-`BareCacheLayout` declares the future `/data/oar/.../cache/<project>` bare
-repo layout. V0.1 does **not** clone, fetch, mirror, or evict. Callers still
-pass an existing repository path into `GitRepository`.
+`BareCacheLayout` maps OneDev project paths under `repository.root`. When
+`repository.allow_fetch` / `--fetch` is enabled and the mapped path is
+missing, live review performs a locked `git clone --bare` from the trusted
+OneDev clone URL (credentials via noninteractive `GIT_ASKPASS`, never in
+the URL). Reuse thereafter.
+
+Authoritative source/target tips use **`git ls-remote`** against trusted
+remotes for `refs/heads/<sourceBranch>` and `refs/heads/<targetBranch>`
+(OneDev `projects/{id}/branches` is 404 on 16.5.8). Local remote-tracking
+refs alone are never treated as current. Cross-project PRs use separate
+remotes (`origin` target, `source` when needed) with URL identity checks.
+`--repo` overrides the local path but still validates remote identity.
 
 ## CLI
 

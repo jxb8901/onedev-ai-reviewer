@@ -115,12 +115,14 @@ verifies commits and merge-base via Git (`oar-04-git-diff` evidence),
 calls the OpenAI-compatible adapter once, and refuses stale /
 incomplete / failed / undetermined results before any write.
 
-Live mode resolves the PR source tip from the latest OneDev update and
-the target tip from the **current Git tip** of `targetBranch` (not the
-historical update `targetHeadCommitHash`). Configure `repository.root`
-(+ optional `repository.projects` mapping) or pass `--repo`. Missing
-objects fail closed unless `repository.allow_fetch` / `--fetch` enables
-one controlled fetch (never checkout).
+Live mode resolves authoritative source/target tips with **`git ls-remote`**
+on the PR `sourceBranch` / `targetBranch` against trusted remotes (not
+historical OneDev update tip hashes; OneDev branches REST is unavailable
+on 16.5.8). Configure `repository.root` (+ optional `projects` mapping)
+or pass `--repo`. Missing mapped repos auto `clone --bare` when
+`allow_fetch` / `--fetch` is set; required objects are fetched under lock
+(never checkout). Remote URL identity is validated; cross-project PRs use
+separate remotes.
 
 Synthetic / mock mode (explicit `--mode mock`, SHAs + diff; never publishes):
 

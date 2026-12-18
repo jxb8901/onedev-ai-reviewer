@@ -71,16 +71,18 @@ Doctor warns when verification is disabled or a security level is set.
 Optional `repository` object (#33 live review):
 
 - `root` (path string or `null`; trusted cache/clone root)
-- `allow_fetch` (boolean, default `false`; one controlled `git fetch`
-  when objects/refs are missing — never checkout)
-- `remote` (remote name, default `origin`)
+- `allow_fetch` (boolean, default `false`; enable automatic bare clone
+  when the mapped path is missing, plus controlled `git fetch` of
+  required objects/refs — never checkout)
+- `remote` (remote name for the target project, default `origin`)
 - `git_executable` (path string or `null`; default `git` on `PATH`)
 - `projects` (object mapping OneDev project paths to root-relative
   directories; when omitted, BareCacheLayout derives the subdirectory)
 
 CLI `--repo` overrides the resolved path for one run. `--fetch` forces
 `allow_fetch` on for that invocation. Live review fails closed when
-neither `repository.root` nor `--repo` is set.
+neither `repository.root` nor `--repo` is set. Tips always use
+`git ls-remote` against trusted remotes (see [git-access.md](git-access.md)).
 
 Optional `knowledge` object (when present):
 

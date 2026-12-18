@@ -26,7 +26,9 @@ error or live-LLM unverified.
 | `STALE` on publish | Source/target SHA moved | Re-run against current SHAs |
 | Synthetic `--publish` refused | Mock path must not write to OneDev (#33) | Use `--mode live` with `review --repo … --publish` |
 | Doctor `mode=unverified` offline | LLM probe defaults to live | Pass `--llm mock` for offline/CI |
-| Missing target tip / objects | Authoritative tip is Git `targetBranch` | Fetch manually or enable `--fetch` / `repository.allow_fetch` |
+| Missing target tip / objects | Tips use `git ls-remote` on branch refs | Enable `--fetch` / `repository.allow_fetch`; check remotes |
+| Stale local refs but remote moved | Local tracking is not authoritative | Expected — ls-remote sees remote; publish refuses drift |
+| Auto clone refused | Mapped path missing and fetch disabled | Set `repository.allow_fetch: true` or pass `--fetch` / `--repo` |
 | Live review missing credentials | `OAR_ONEDEV_*` or model `api_key_env` unset | Set trusted env vars; never put secrets in JSON |
 | Ambiguous publish failure | Timeout/5xx after comment may exist | Search PR for idempotency marker; do not blind-retry |
 | Secret appears in logs | Bug | Stop; file issue; never commit the log |

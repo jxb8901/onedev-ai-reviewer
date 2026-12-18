@@ -15,7 +15,7 @@
   },
   "repository": {
     "root": "/data/oar/cache",
-    "allow_fetch": false,
+    "allow_fetch": true,
     "remote": "origin",
     "git_executable": null,
     "projects": {

@@ -108,12 +108,11 @@ PYTHONPATH=src python3 -m oar review --mode mock \
 unverified; without it the review is INCOMPLETE. Synthetic `--publish`
 is refused. Review mode defaults to **live**.)
 
-Live review shape (trusted clone + OneDev/gateway credentials; dry-run
-default; enterprise contracts unverified until #13). Source tip comes
-from the latest OneDev update; target tip is the current Git tip of the
-PR `targetBranch` (not the historical update `targetHeadCommitHash`).
-Optional `--fetch` / `repository.allow_fetch` enables one controlled
-fetch when objects are missing:
+Live review shape (trusted clone or `repository.root` + OneDev/gateway
+credentials; dry-run default; enterprise contracts unverified until #13).
+Authoritative tips use `git ls-remote` on PR `sourceBranch` /
+`targetBranch`. Optional `--fetch` / `repository.allow_fetch` enables
+automatic bare clone and controlled fetch of required objects:
 
 ```sh
 PYTHONPATH=src python3 -m oar review \

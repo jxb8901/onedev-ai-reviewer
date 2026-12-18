@@ -28,8 +28,8 @@ Foundation work toward v0.1.0-rc1 (issues #12 / OAR-11, #29 runtime baseline).
 - Live PR review CLI integration (#33): live is the default review and
   doctor LLM mode; explicit `--mode mock` / `--llm mock` for offline;
   project + PR + `repository.root` mapping or `--repo`; authoritative
-  source tip from OneDev updates and target tip from current Git
-  `targetBranch`; optional controlled `--fetch`; verified merge-base
+  tips via `git ls-remote` on source/target branches; automatic locked
+  bare clone + controlled fetch when `allow_fetch`; verified merge-base
   diff, OpenAI client, adaptive budget, CommentPublisher + SHA recheck,
   dry-run default and explicit `--publish`; mock path never publishes
   to OneDev; synthetic HTTP/Git CLI E2E acceptance.
