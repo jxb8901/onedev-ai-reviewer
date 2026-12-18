@@ -111,7 +111,7 @@ Human maintainer on the enterprise host:
 2. Verify actual OneDev and gateway contracts; record gaps back to #3/#4.
 3. Exercise both model aliases with live CLI dry-run and `--publish`,
    diagnostics, and at least five representative PRs.
-4. Verify default Traditional Chinese + English publication (#36), locale overrides and both bilingual modes; no duplicate findings or comments.
+4. Verify fixed Traditional Chinese + English publication (#36) with existing configuration and no language option; no duplicate findings or comments.
 5. Never publish enterprise payloads to public GitHub.
 
 Example live flags (operator fills trusted paths/config):
