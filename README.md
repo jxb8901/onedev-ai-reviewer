@@ -29,7 +29,7 @@ Public repository: synthetic examples only. Never commit internal code, knowledg
 
 ## Development
 
-Python 3.10+ (provisional, pending deployment checks), standard library only; no runtime dependencies.
+Python 3.6.8+ (approved RHEL 8.10 baseline; see #29), standard library only; no runtime dependencies.
 
 Run from a checkout without installing:
 

@@ -92,17 +92,19 @@ if [[ ! -f "${SCRIPT_DIR}/pyproject.toml" || ! -d "${SCRIPT_DIR}/src/oar" ]]; th
 fi
 
 if ! command -v python3 >/dev/null 2>&1; then
-  echo "error: python3 not found on PATH (need Python 3.10+)" >&2
+  echo "error: python3 not found on PATH (need Python 3.6.8+)" >&2
   exit 2
 fi
 
+# Approved baseline: RHEL 8.10 / CPython 3.6.8 (OAR-29).
 PYTHON_OK="$(python3 - <<'PY'
 import sys
-print("ok" if sys.version_info >= (3, 10) else "bad")
+v = sys.version_info
+print("ok" if v >= (3, 6, 8) else "bad")
 PY
 )"
 if [[ "${PYTHON_OK}" != "ok" ]]; then
-  echo "error: Python 3.10+ required" >&2
+  echo "error: Python 3.6.8+ required" >&2
   python3 --version >&2 || true
   exit 2
 fi

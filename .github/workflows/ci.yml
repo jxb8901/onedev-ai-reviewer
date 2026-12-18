@@ -20,17 +20,26 @@ jobs:
         run: |
           docker run --rm \
             -v "$PWD":/src:ro \
-            -w /src \
-            -e PYTHONPATH=src \
+            -w /work \
+            -e PYTHONPATH=/work/src \
             python:3.6.15-buster \
             bash -lc '
               set -euo pipefail
+              # Copy into a writable workdir: packaging tests create temp
+              # files beside the checkout (cannot use a read-only mount).
+              cp -a /src/. /work/
+              cd /work
               python --version
               python -c "import sys; v=sys.version_info; assert v[:2]==(3,6) and v[2]>=8"
+              set +e
               output=$(python -m unittest discover -s tests -v 2>&1)
+              status=$?
+              set -e
               echo "$output"
               echo "$output" | grep -Eq "^Ran [1-9][0-9]* tests? "
-              echo "$output" | grep -Eq "OK$"
+              # Accept plain OK or OK (skipped=N).
+              echo "$output" | grep -Eq "^OK( \(skipped=[0-9]+\))?$"
+              test "$status" -eq 0
               python -m oar --help
               python -m oar --version
               python -m oar doctor --check prereq --check config --check llm
