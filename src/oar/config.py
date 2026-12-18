@@ -78,7 +78,11 @@ _MODEL_KEYS = frozenset(
         "endpoint",
         "api_key_env",
         "context_limit_tokens",
+        "context_length",
+        "max_context_length",
+        "server_context_limit",
         "max_output_tokens",
+        "safety_margin_ratio",
         "timeout_seconds",
     }
 )
@@ -104,6 +108,7 @@ _DEFAULT_SAFETY_MARGIN_TOKENS = 512
 _DEFAULT_CONTEXT_LIMIT_TOKENS = 131072
 _DEFAULT_MAX_OUTPUT_TOKENS = 16000
 _DEFAULT_REASONING_RESERVE_TOKENS = 2048
+_DEFAULT_SAFETY_MARGIN_RATIO = 0.15
 
 
 class ConfigError(ValueError):
@@ -117,9 +122,18 @@ class ModelConfig:
     model_id: Optional[str] = None
     endpoint: Optional[str] = None
     api_key_env: Optional[str] = None
+    # context_limit_tokens kept as synonym of context_length (base).
     context_limit_tokens: Optional[int] = _DEFAULT_CONTEXT_LIMIT_TOKENS
+    max_context_length: Optional[int] = None
+    server_context_limit: Optional[int] = None
     max_output_tokens: Optional[int] = _DEFAULT_MAX_OUTPUT_TOKENS
+    safety_margin_ratio: float = _DEFAULT_SAFETY_MARGIN_RATIO
     timeout_seconds: float = 60.0
+
+    @property
+    def context_length(self):
+        # type: () -> Optional[int]
+        return self.context_limit_tokens
 
     def secret_from_env(self, environ: Optional[Mapping[str, str]] = None) -> Optional[str]:
         """Read the credential from the named env var, or None if unnamed.
@@ -148,7 +162,11 @@ class ModelConfig:
             "api_key_env": self.api_key_env,
             "api_key": "<redacted>" if self.api_key_env else None,
             "context_limit_tokens": self.context_limit_tokens,
+            "context_length": self.context_limit_tokens,
+            "max_context_length": self.max_context_length,
+            "server_context_limit": self.server_context_limit,
             "max_output_tokens": self.max_output_tokens,
+            "safety_margin_ratio": self.safety_margin_ratio,
             "timeout_seconds": self.timeout_seconds,
         }
 
@@ -270,10 +288,27 @@ def builtin_config() -> Config:
     """Mock-oriented defaults: qwen/deepseek enabled, IDs/endpoints unknown."""
     return Config(
         models={
-            "qwen": ModelConfig(alias="qwen"),
-            "deepseek": ModelConfig(alias="deepseek"),
+            "qwen": ModelConfig(
+                alias="qwen",
+                max_context_length=_DEFAULT_CONTEXT_LIMIT_TOKENS,
+            ),
+            "deepseek": ModelConfig(
+                alias="deepseek",
+                max_context_length=_DEFAULT_CONTEXT_LIMIT_TOKENS,
+            ),
         }
     )
+
+
+def unified_reserve_for(model, knowledge):
+    # type: (ModelConfig, KnowledgeConfig) -> int
+    """Single output+reasoning reserve for knowledge and the review engine."""
+    from oar.budget import unified_output_reserve
+
+    max_out = model.max_output_tokens
+    if max_out is None:
+        max_out = _DEFAULT_MAX_OUTPUT_TOKENS
+    return unified_output_reserve(max_out, knowledge.reasoning_reserve_tokens)
 
 
 def _reject_secret_keys(node: object, where: str) -> None:
@@ -364,14 +399,51 @@ def _parse_model(alias: str, raw: object) -> ModelConfig:
             f"{where}.api_key_env: must be an environment variable name or null"
         )
 
-    context = raw.get("context_limit_tokens", _DEFAULT_CONTEXT_LIMIT_TOKENS)
+    # context_length preferred; context_limit_tokens kept as synonym.
+    if "context_length" in raw and "context_limit_tokens" in raw:
+        if raw.get("context_length") != raw.get("context_limit_tokens"):
+            raise ConfigError(
+                "{0}: context_length and context_limit_tokens conflict".format(
+                    where
+                )
+            )
+    if "context_length" in raw:
+        context = raw.get("context_length")
+    else:
+        context = raw.get("context_limit_tokens", _DEFAULT_CONTEXT_LIMIT_TOKENS)
     if context is not None and (
         isinstance(context, bool)
         or not isinstance(context, int)
         or not 1 <= context <= 10000000
     ):
         raise ConfigError(
-            "{0}.context_limit_tokens: must be a positive integer or null".format(
+            "{0}.context_length: must be a positive integer or null".format(
+                where
+            )
+        )
+
+    max_context = raw.get("max_context_length")
+    if max_context is None and context is not None:
+        max_context = context
+    if max_context is not None and (
+        isinstance(max_context, bool)
+        or not isinstance(max_context, int)
+        or not 1 <= max_context <= 10000000
+    ):
+        raise ConfigError(
+            "{0}.max_context_length: must be a positive integer or null".format(
+                where
+            )
+        )
+
+    server_limit = raw.get("server_context_limit")
+    if server_limit is not None and (
+        isinstance(server_limit, bool)
+        or not isinstance(server_limit, int)
+        or not 1 <= server_limit <= 10000000
+    ):
+        raise ConfigError(
+            "{0}.server_context_limit: must be a positive integer or null".format(
                 where
             )
         )
@@ -384,6 +456,19 @@ def _parse_model(alias: str, raw: object) -> ModelConfig:
     ):
         raise ConfigError(
             "{0}.max_output_tokens: must be a positive integer or null".format(
+                where
+            )
+        )
+
+    ratio = raw.get("safety_margin_ratio", _DEFAULT_SAFETY_MARGIN_RATIO)
+    if (
+        isinstance(ratio, bool)
+        or not isinstance(ratio, (int, float))
+        or (isinstance(ratio, float) and not math.isfinite(ratio))
+        or not 0 <= float(ratio) < 1
+    ):
+        raise ConfigError(
+            "{0}.safety_margin_ratio: must be a finite number in [0, 1)".format(
                 where
             )
         )
@@ -402,6 +487,36 @@ def _parse_model(alias: str, raw: object) -> ModelConfig:
             )
         )
 
+    if context is not None and max_context is not None and max_context < context:
+        raise ConfigError(
+            "{0}.max_context_length: must be >= context_length".format(where)
+        )
+    if (
+        max_context is not None
+        and server_limit is not None
+        and max_context > server_limit
+    ):
+        raise ConfigError(
+            "{0}.max_context_length: must be <= server_context_limit".format(
+                where
+            )
+        )
+
+    # Cross-check adaptive budget invariants when limits are complete.
+    if context is not None and max_output is not None:
+        from oar.budget import BudgetConfigError, validate_budget_limits
+
+        try:
+            validate_budget_limits(
+                context,
+                max_context_length=max_context,
+                server_context_limit=server_limit,
+                safety_margin_ratio=float(ratio),
+                output_reserve_tokens=max_output,
+            )
+        except BudgetConfigError as exc:
+            raise ConfigError("{0}: {1}".format(where, exc)) from exc
+
     return ModelConfig(
         alias=alias,
         enabled=enabled,
@@ -409,7 +524,10 @@ def _parse_model(alias: str, raw: object) -> ModelConfig:
         endpoint=endpoint,
         api_key_env=api_key_env,
         context_limit_tokens=context,
+        max_context_length=max_context,
+        server_context_limit=server_limit,
         max_output_tokens=max_output,
+        safety_margin_ratio=float(ratio),
         timeout_seconds=float(timeout),
     )
 

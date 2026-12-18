@@ -19,7 +19,7 @@
     "optional": [],
     "max_file_bytes": 65536,
     "max_total_bytes": 131072,
-    "output_reserve_tokens": 4096,
+    "output_reserve_tokens": 16000,
     "safety_margin_tokens": 512,
     "reasoning_reserve_tokens": 2048
   },
@@ -29,8 +29,11 @@
       "model_id": null,
       "endpoint": "https://gateway.example.invalid/v1",
       "api_key_env": "OAR_QWEN_API_KEY",
-      "context_limit_tokens": 131072,
+      "context_length": 131072,
+      "max_context_length": 196608,
+      "server_context_limit": 262144,
       "max_output_tokens": 16000,
+      "safety_margin_ratio": 0.15,
       "timeout_seconds": 60
     },
     "deepseek": {
@@ -38,8 +41,11 @@
       "model_id": null,
       "endpoint": "https://gateway.example.invalid/v1",
       "api_key_env": "OAR_DEEPSEEK_API_KEY",
-      "context_limit_tokens": 131072,
+      "context_length": 131072,
+      "max_context_length": 524288,
+      "server_context_limit": 1048576,
       "max_output_tokens": 16000,
+      "safety_margin_ratio": 0.15,
       "timeout_seconds": 60
     }
   }

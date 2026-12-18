@@ -71,6 +71,7 @@ class FakeResponse(object):
         self._buf = io.BytesIO(body)
         self.status = status
         self.headers = headers or {}
+        self.closed = False
 
     def read(self, size=-1):
         return self._buf.read(size)
@@ -78,10 +79,14 @@ class FakeResponse(object):
     def getcode(self):
         return self.status
 
+    def close(self):
+        self.closed = True
+
     def __enter__(self):
         return self
 
     def __exit__(self, *args):
+        self.close()
         return None
 
 
@@ -393,5 +398,341 @@ class IndependentTlsContextsTests(unittest.TestCase):
         self.assertFalse(any(w.startswith("onedev:") for w in warnings))
 
 
+class AdaptiveBudgetTests(unittest.TestCase):
+    def test_sample_aliases_and_omitted_cap(self):
+        from oar.budget import plan_adaptive_budget, unified_output_reserve
+
+        raw = {
+            "version": 1,
+            "models": {
+                "qwen": {
+                    "enabled": True,
+                    "context_length": 131072,
+                    "max_context_length": 196608,
+                    "server_context_limit": 262144,
+                    "max_output_tokens": 16000,
+                    "safety_margin_ratio": 0.15,
+                },
+                "deepseek": {
+                    "enabled": True,
+                    "context_length": 131072,
+                    "max_context_length": 524288,
+                    "server_context_limit": 1048576,
+                    "max_output_tokens": 16000,
+                    "safety_margin_ratio": 0.15,
+                },
+            },
+        }
+        config = parse_config(raw, source="test")
+        self.assertEqual(config.models["qwen"].max_context_length, 196608)
+        self.assertEqual(
+            config.models["deepseek"].server_context_limit, 1048576
+        )
+        # Omitted cap: max defaults to context_length (no expansion).
+        plain = parse_config(
+            {
+                "version": 1,
+                "models": {
+                    "qwen": {
+                        "enabled": True,
+                        "context_length": 8192,
+                        "max_output_tokens": 100,
+                        "safety_margin_ratio": 0.1,
+                    }
+                },
+            },
+            source="test",
+        )
+        self.assertEqual(plain.models["qwen"].max_context_length, 8192)
+        reserve = unified_output_reserve(16000, 2048)
+        self.assertEqual(reserve, 18048)
+        plan = plan_adaptive_budget(
+            1000,
+            8192,
+            max_context_length=8192,
+            safety_margin_ratio=0.1,
+            output_reserve_tokens=100,
+        )
+        self.assertTrue(plan.fits)
+        self.assertFalse(plan.expanded)
+        self.assertEqual(plan.effective_context, 8192)
+
+    def test_expansion_boundary_and_mandatory_overflow(self):
+        from oar.budget import plan_adaptive_budget
+        from oar.reviewer import (
+            ExecutionStatus,
+            ReviewEngine,
+            ReviewInput,
+            Verdict,
+        )
+
+        # Exact boundary: P+O = C*(1-r) at base.
+        # C=1000, r=0.2 → margin=200; room for P+O = 800.
+        plan = plan_adaptive_budget(
+            700,
+            1000,
+            max_context_length=2000,
+            safety_margin_ratio=0.2,
+            output_reserve_tokens=100,
+        )
+        self.assertTrue(plan.fits)
+        self.assertFalse(plan.expanded)
+
+        expanded = plan_adaptive_budget(
+            1500,
+            1000,
+            max_context_length=5000,
+            safety_margin_ratio=0.2,
+            output_reserve_tokens=100,
+        )
+        self.assertTrue(expanded.fits)
+        self.assertTrue(expanded.expanded)
+        self.assertGreater(expanded.effective_context, 1000)
+
+        overflow = plan_adaptive_budget(
+            9000,
+            1000,
+            max_context_length=2000,
+            safety_margin_ratio=0.2,
+            output_reserve_tokens=100,
+            pruned_optional=True,
+        )
+        self.assertFalse(overflow.fits)
+        self.assertTrue(overflow.mandatory_overflow)
+
+        class HugeLLM(object):
+            def complete(self, request):
+                raise AssertionError("LLM must not be called on overflow")
+
+        engine = ReviewEngine(
+            HugeLLM(),
+            context_limit_tokens=200,
+            max_context_length=200,
+            output_reserve_tokens=50,
+            safety_margin_ratio=0.15,
+        )
+        review = ReviewInput(
+            project="p",
+            pr_number=1,
+            title="t",
+            description="d" * 5000,
+            source_sha="a" * 40,
+            target_sha="b" * 40,
+            merge_base_sha="c" * 40,
+            diff="x" * 5000,
+            changed_paths=("a.py",),
+            diff_complete=True,
+            diff_truncated=False,
+            diff_empty=False,
+            diff_byte_length=5000,
+            diff_evidence_source="synthetic",
+        )
+        report = engine.run(review, model="qwen")
+        self.assertIs(report.status, ExecutionStatus.INCOMPLETE)
+        self.assertIs(report.verdict, Verdict.UNDETERMINED)
+
+    def test_invalid_adaptive_config_rejected(self):
+        with self.assertRaises(ConfigError):
+            parse_config(
+                {
+                    "version": 1,
+                    "models": {
+                        "qwen": {
+                            "context_length": 1000,
+                            "max_context_length": 500,
+                            "max_output_tokens": 10,
+                        }
+                    },
+                },
+                source="test",
+            )
+        with self.assertRaises(ConfigError):
+            parse_config(
+                {
+                    "version": 1,
+                    "models": {
+                        "qwen": {
+                            "context_length": 1000,
+                            "max_context_length": 2000,
+                            "server_context_limit": 1500,
+                            "max_output_tokens": 10,
+                        }
+                    },
+                },
+                source="test",
+            )
+
+
+class HttpTransportDetailTests(unittest.TestCase):
+    def test_redirect_handler_returns_none(self):
+        from oar.http import RejectRedirectHandler
+
+        handler = RejectRedirectHandler()
+        req = Request("https://gateway.example.invalid/v1/chat/completions")
+        self.assertIsNone(
+            handler.redirect_request(
+                req,
+                FakeResponse(b""),
+                302,
+                "Found",
+                {},
+                "https://evil.example.invalid/steal",
+            )
+        )
+
+    def test_http_error_closed_and_status_preserved_on_oversize(self):
+        from oar.http import HttpError
+
+        closed = []
+
+        class ClosingHTTPError(urllib.error.HTTPError):
+            def close(self):
+                closed.append(True)
+
+        def opener(request, timeout=None):
+            err = ClosingHTTPError(
+                url=request.full_url,
+                code=503,
+                msg="unavailable",
+                hdrs=None,
+                fp=io.BytesIO(b"x" * 100),
+            )
+            raise err
+
+        with self.assertRaises(HttpError) as ctx:
+            request_json(
+                "GET",
+                "https://onedev.example.invalid/~api/version",
+                opener,
+                max_response_bytes=16,
+                expect_json=False,
+            )
+        self.assertEqual(ctx.exception.http_status, 503)
+        self.assertTrue(closed)
+
+        # Success path: oversized body preserves status.
+        def big_opener(request, timeout=None):
+            return FakeResponse(b"y" * 100, status=201)
+
+        with self.assertRaises(HttpError) as ctx2:
+            request_json(
+                "GET",
+                "https://onedev.example.invalid/~api/version",
+                big_opener,
+                max_response_bytes=16,
+                expect_json=False,
+            )
+        self.assertEqual(ctx2.exception.http_status, 201)
+
+    def test_request_json_returns_actual_status(self):
+        def opener(request, timeout=None):
+            return FakeResponse(
+                json.dumps({"ok": True}).encode(), status=201
+            )
+
+        result = request_json(
+            "POST",
+            "https://gateway.example.invalid/v1/chat/completions",
+            opener,
+            body={"ping": True},
+        )
+        self.assertEqual(result.status, 201)
+        self.assertEqual(result.body, {"ok": True})
+
+
+class LiveHttpToReviewE2ETests(unittest.TestCase):
+    def test_live_transport_into_review_engine(self):
+        from oar.llm import Usage
+        from oar.reviewer import (
+            ExecutionStatus,
+            ReviewEngine,
+            ReviewInput,
+            Verdict,
+        )
+
+        review_body = {
+            "version": 1,
+            "summary": "Synthetic live-path review.",
+            "coverage": "complete",
+            "findings": [],
+        }
+        gateway = _payload(
+            choices=[
+                {
+                    "message": {
+                        "role": "assistant",
+                        "content": json.dumps(review_body),
+                    },
+                    "finish_reason": "stop",
+                }
+            ]
+        )
+        # Missing usage is allowed.
+        del gateway["usage"]
+
+        def opener(request, timeout=None):
+            return FakeResponse(json.dumps(gateway).encode(), status=200)
+
+        client = OpenAICompatibleClient(
+            OpenAIClientConfig(
+                endpoint="https://gateway.example.invalid/v1",
+                api_key=SECRET,
+                max_output_tokens=16000,
+            ),
+            opener=opener,
+        )
+        engine = ReviewEngine(
+            client,
+            context_limit_tokens=131072,
+            max_context_length=131072,
+            output_reserve_tokens=18048,
+            safety_margin_ratio=0.15,
+        )
+        diff_text = "diff --git a/x b/x\n"
+        review = ReviewInput(
+            project="demo",
+            pr_number=29,
+            title="synthetic",
+            description="",
+            source_sha="a" * 40,
+            target_sha="b" * 40,
+            merge_base_sha="c" * 40,
+            diff=diff_text,
+            changed_paths=("x",),
+            diff_complete=True,
+            diff_truncated=False,
+            diff_empty=False,
+            diff_byte_length=len(diff_text.encode("utf-8")),
+            diff_evidence_source="synthetic",
+        )
+        report = engine.run(review, model="qwen")
+        self.assertIs(report.status, ExecutionStatus.COMPLETED)
+        self.assertEqual(report.mode, "live")
+        self.assertIsInstance(report.usage, Usage)
+        self.assertIsNone(report.usage.total_tokens)
+        self.assertIs(report.verdict, Verdict.NO_FINDINGS)
+
+
+class DoctorTlsWiringTests(unittest.TestCase):
+    def test_doctor_onedev_uses_config_tls(self):
+        from oar.doctor import check_onedev
+        from oar.config import ServiceTlsConfig
+
+        tls = ServiceTlsConfig(onedev_verify=False, onedev_security_level=1)
+        result = check_onedev(
+            connect=False,
+            environ={
+                "OAR_ONEDEV_URL": "https://onedev.example.invalid",
+                "OAR_ONEDEV_USER": "bot",
+                "OAR_ONEDEV_TOKEN": SECRET,
+            },
+            tls=tls,
+        )
+        self.assertTrue(result.ok)
+        self.assertIn("WARN", result.detail)
+        self.assertIn("verify=false", result.detail)
+
+
 if __name__ == "__main__":
     unittest.main()
+

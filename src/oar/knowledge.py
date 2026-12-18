@@ -162,12 +162,16 @@ class ContextBudget:
     When a ``ReviewInput`` is supplied to the loader, selection uses the
     same serialized prompt measurement and reserves as the review engine.
     ``already_used_bytes`` applies only to standalone loads (no review).
+    Adaptive fields (ratio / max / server) mirror ADR-012 when set.
     """
 
     context_limit_tokens: Optional[int] = None
     output_reserve_tokens: int = CONTEXT_OUTPUT_RESERVE_TOKENS
     safety_margin_tokens: int = DEFAULT_SAFETY_MARGIN_TOKENS
     already_used_bytes: int = 0
+    max_context_length: Optional[int] = None
+    server_context_limit: Optional[int] = None
+    safety_margin_ratio: Optional[float] = None
 
     def __post_init__(self) -> None:
         if self.context_limit_tokens is not None and (
@@ -189,12 +193,61 @@ class ContextBudget:
                 or not isinstance(value, int)
                 or value < 0
             ):
-                raise KnowledgeError(f"{name} must be a non-negative integer")
+                raise KnowledgeError(
+                    "{0} must be a non-negative integer".format(name)
+                )
+        if self.safety_margin_ratio is not None:
+            if (
+                isinstance(self.safety_margin_ratio, bool)
+                or not isinstance(self.safety_margin_ratio, (int, float))
+                or not 0 <= float(self.safety_margin_ratio) < 1
+            ):
+                raise KnowledgeError(
+                    "safety_margin_ratio must be a finite number in [0, 1)"
+                )
+
+    def fit_kwargs(self):
+        # type: () -> dict
+        return {
+            "output_reserve_tokens": self.output_reserve_tokens,
+            "safety_margin_tokens": self.safety_margin_tokens,
+            "safety_margin_ratio": self.safety_margin_ratio,
+            "max_context_length": self.max_context_length,
+            "server_context_limit": self.server_context_limit,
+        }
 
     def available_bytes(self) -> Optional[int]:
         """Bytes remaining for knowledge when no review framing is used."""
         if self.context_limit_tokens is None:
             return None
+        if self.safety_margin_ratio is not None:
+            from oar.budget import BudgetConfigError, plan_adaptive_budget
+
+            try:
+                plan = plan_adaptive_budget(
+                    self.already_used_bytes,
+                    self.context_limit_tokens,
+                    max_context_length=self.max_context_length,
+                    server_context_limit=self.server_context_limit,
+                    safety_margin_ratio=self.safety_margin_ratio,
+                    output_reserve_tokens=max(1, self.output_reserve_tokens),
+                )
+            except BudgetConfigError:
+                return 0
+            if not plan.fits:
+                return 0
+            import math
+
+            margin = int(
+                math.ceil(plan.effective_context * self.safety_margin_ratio)
+            )
+            remaining = (
+                plan.effective_context
+                - self.output_reserve_tokens
+                - margin
+                - self.already_used_bytes
+            )
+            return max(0, remaining)
         remaining = (
             self.context_limit_tokens
             - self.output_reserve_tokens
@@ -665,8 +718,7 @@ class FileKnowledgeProvider:
                 return prompt_fits_context(
                     prompt_bytes,
                     self.budget.context_limit_tokens,
-                    output_reserve_tokens=self.budget.output_reserve_tokens,
-                    safety_margin_tokens=self.budget.safety_margin_tokens,
+                    **self.budget.fit_kwargs()
                 )
             # Standalone: raw content vs already_used budget.
             if available is None:
@@ -760,8 +812,7 @@ class FileKnowledgeProvider:
             if not prompt_fits_context(
                 prompt_bytes,
                 self.budget.context_limit_tokens,
-                output_reserve_tokens=self.budget.output_reserve_tokens,
-                safety_margin_tokens=self.budget.safety_margin_tokens,
+                **self.budget.fit_kwargs()
             ):
                 # Should not happen after would_fit; fail closed.
                 raise KnowledgeError(

@@ -552,20 +552,30 @@ def _merge_knowledge_config(
             if safety_margin_tokens is None
             else safety_margin_tokens
         ),
+        reasoning_reserve_tokens=base.reasoning_reserve_tokens,
     )
 
 
 def _build_knowledge_provider(
-    knowledge: KnowledgeConfig,
-    *,
-    context_limit_tokens: Optional[int],
-    already_used_bytes: int = 0,
-) -> Optional[FileKnowledgeProvider]:
+    knowledge,  # type: KnowledgeConfig
+    context_limit_tokens,  # type: Optional[int]
+    already_used_bytes=0,  # type: int
+    output_reserve_tokens=None,  # type: Optional[int]
+    max_context_length=None,  # type: Optional[int]
+    server_context_limit=None,  # type: Optional[int]
+    safety_margin_ratio=None,  # type: Optional[float]
+):
+    # type: (...) -> Optional[FileKnowledgeProvider]
     if knowledge.root is None:
         return None
     if not knowledge.mandatory and not knowledge.optional:
         # Root alone with empty selection: explicit empty load.
         pass
+    reserve = (
+        knowledge.output_reserve_tokens
+        if output_reserve_tokens is None
+        else output_reserve_tokens
+    )
     spec = KnowledgeSpec(
         root=Path(knowledge.root),
         mandatory=knowledge.mandatory,
@@ -575,9 +585,12 @@ def _build_knowledge_provider(
     )
     budget = ContextBudget(
         context_limit_tokens=context_limit_tokens,
-        output_reserve_tokens=knowledge.output_reserve_tokens,
+        output_reserve_tokens=reserve,
         safety_margin_tokens=knowledge.safety_margin_tokens,
         already_used_bytes=already_used_bytes,
+        max_context_length=max_context_length,
+        server_context_limit=server_context_limit,
+        safety_margin_ratio=safety_margin_ratio,
     )
     return FileKnowledgeProvider(spec=spec, budget=budget)
 
@@ -747,6 +760,8 @@ def _run_knowledge_load(args: argparse.Namespace) -> int:
                 "knowledge root is required "
                 "(--root or config knowledge.root)"
             )
+        from oar.config import unified_reserve_for
+
         limit = (
             args.context_limit_tokens
             if args.context_limit_tokens is not None
@@ -754,10 +769,17 @@ def _run_knowledge_load(args: argparse.Namespace) -> int:
         )
         if args.already_used_bytes < 0:
             raise ConfigError("--already-used-bytes must be non-negative")
+        reserve = unified_reserve_for(selected.model, knowledge_cfg)
+        if args.output_reserve_tokens is not None:
+            reserve = args.output_reserve_tokens
         provider = _build_knowledge_provider(
             knowledge_cfg,
             context_limit_tokens=limit,
             already_used_bytes=args.already_used_bytes,
+            output_reserve_tokens=reserve,
+            max_context_length=selected.model.max_context_length,
+            server_context_limit=selected.model.server_context_limit,
+            safety_margin_ratio=selected.model.safety_margin_ratio,
         )
         assert provider is not None
         _items, manifest = provider.load_with_manifest()
@@ -829,12 +851,19 @@ def _run_review(args: argparse.Namespace) -> int:
             mandatory=args.knowledge_mandatory,
             optional=args.knowledge_optional,
         )
+        from oar.config import unified_reserve_for
+
+        reserve = unified_reserve_for(selected.model, knowledge_cfg)
         # Provider measures serialized prompt against the same reserves
         # as ReviewEngine when load(review) runs; already_used unused.
         provider = _build_knowledge_provider(
             knowledge_cfg,
             context_limit_tokens=selected.model.context_limit_tokens,
             already_used_bytes=0,
+            output_reserve_tokens=reserve,
+            max_context_length=selected.model.max_context_length,
+            server_context_limit=selected.model.server_context_limit,
+            safety_margin_ratio=selected.model.safety_margin_ratio,
         )
     except (ConfigError, KnowledgeError, ValueError, OSError, UnicodeDecodeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -851,8 +880,11 @@ def _run_review(args: argparse.Namespace) -> int:
         MockLLMClient(content=mock_content),
         knowledge=provider,
         context_limit_tokens=selected.model.context_limit_tokens,
-        output_reserve_tokens=knowledge_cfg.output_reserve_tokens,
+        max_context_length=selected.model.max_context_length,
+        server_context_limit=selected.model.server_context_limit,
+        output_reserve_tokens=reserve,
         safety_margin_tokens=knowledge_cfg.safety_margin_tokens,
+        safety_margin_ratio=selected.model.safety_margin_ratio,
         known_secrets=known_secrets,
     )
     report = engine.run(review, model=selected.alias, publish=args.publish)

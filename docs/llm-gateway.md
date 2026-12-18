@@ -91,16 +91,21 @@ duplicate `/v1`). Bearer token comes from the per-alias environment
 variable; there is no `/models` dependency. Initial configurable targets
 are context **131072** and max output **16000** (unverified). Optional
 provider reasoning parameters are accepted only from trusted config after
-operator verification. Live Python completion against the enterprise
-gateway and PR comment write remain #13 manual acceptance.
+operator verification. Usage on responses is optional. Live Python
+completion against the enterprise gateway and PR comment write remain
+#13 manual acceptance.
 
 ## Models and limits
 
 - Aliases: `qwen`, `deepseek` (architecture: Models and profiles).
   Actual gateway model IDs behind the aliases are **unknown**.
 - Initial configurable context/output targets above are **not** measured
-  service limits; conservative output/reasoning reserves apply in
-  knowledge budgeting. Record sanitized actual limits after probes.
+  service limits. Knowledge and the review engine share one unified
+  output+reasoning reserve (`max_output_tokens` +
+  `reasoning_reserve_tokens`) and the adaptive ADR-012 budget
+  (`context_length` / `max_context_length` / `safety_margin_ratio`).
+  Local context caps are never sent to the gateway. Record sanitized
+  actual limits after probes.
 - Explicit unavailable model fails; any fallback must be disclosed and
   the actual model recorded (ADR-018).
 

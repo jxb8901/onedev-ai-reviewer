@@ -672,7 +672,8 @@ class OpenAICompatibleClient(object):
         try:
             # Raw bytes: let parse_chat_response own JSON/malformed handling
             # so a 200 with bad JSON is MalformedResponseError, not HTTP.
-            raw = request_json(
+            # Preserve the actual HTTP status from the shared transport.
+            result = request_json(
                 "POST",
                 self._config.chat_url,
                 self._opener,
@@ -683,7 +684,8 @@ class OpenAICompatibleClient(object):
                 expect_json=False,
                 stage="llm.transport",
             )
-            status = 200
+            status = int(result.status)
+            raw = result.body
         except HttpTimeoutError as exc:
             raise LLMTimeoutError("gateway request timed out", **ctx) from exc
         except HttpRedirectError as exc:
@@ -807,3 +809,55 @@ def doctor_probe(client: LLMClient, *, model: str = "qwen", run_id: str = "docto
         request_id=response.request_id,
         usage=response.usage,
     )
+
+
+def build_openai_client(
+    model,  # type: Any
+    tls,  # type: Any
+    environ=None,  # type: Optional[Mapping[str, str]]
+    opener=None,  # type: Optional[Any]
+):
+    # type: (...) -> OpenAICompatibleClient
+    """Build a live-transport client from trusted model + TLS settings.
+
+    Credentials are read from the named environment variable. Insecure TLS
+    settings emit stderr warnings. Never accepts PR content as configuration.
+    """
+    import os
+    import sys
+
+    from oar.config import ConfigError
+
+    env = os.environ if environ is None else environ
+    if not model.endpoint:
+        raise ConfigError(
+            "model {0!r} has no endpoint configured for live transport".format(
+                model.alias
+            )
+        )
+    api_key = model.secret_from_env(env)
+    if not api_key:
+        raise ConfigError(
+            "model {0!r} has no api_key_env for live transport".format(
+                model.alias
+            )
+        )
+    llm_tls = tls.llm_settings()
+    for warning in llm_tls.warning_messages("llm"):
+        sys.stderr.write("WARNING: {0}\n".format(warning))
+    max_out = model.max_output_tokens if model.max_output_tokens else 16000
+    context = (
+        model.context_limit_tokens if model.context_limit_tokens else 131072
+    )
+    cfg = OpenAIClientConfig(
+        endpoint=model.endpoint,
+        api_key=api_key,
+        timeout_seconds=float(model.timeout_seconds),
+        model_id=model.model_id,
+        max_output_tokens=max_out,
+        context_limit_tokens=context,
+        verify_tls=llm_tls.verify,
+        ca_file=llm_tls.ca_file,
+        tls_security_level=llm_tls.security_level,
+    )
+    return OpenAICompatibleClient(cfg, opener=opener)

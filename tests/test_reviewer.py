@@ -545,15 +545,33 @@ class ReviewP25RegressionTests(unittest.TestCase):
         self.assertIs(report.status, ExecutionStatus.FAILED)
         self.assertEqual(report.finish_reason, "content_filter")
 
-    def test_invalid_or_incomplete_usage_rejected_by_engine(self) -> None:
+    def test_optional_usage_accepted_invalid_usage_rejected(self) -> None:
         from types import SimpleNamespace
 
         from oar.llm import Usage
 
-        bad_usages: List[object]= [
-            Usage(None, 5, 15),
-            Usage(10, None, 15),
+        # OAR-29: usage is optional; absent or partial None fields are OK.
+        for usage in (
+            Usage(),
+            Usage(None, None, None),
+            Usage(10, None, None),
+            Usage(None, 5, None),
             Usage(10, 5, None),
+        ):
+            report = self._engine_returning(
+                self._response(usage=usage)
+            ).run(make_input(), model="qwen")
+            self.assertIs(
+                report.status, ExecutionStatus.COMPLETED, repr(usage)
+            )
+        # Live mode is a valid transport label (not verified gateway).
+        live = self._engine_returning(
+            self._response(mode="live", usage=Usage())
+        ).run(make_input(), model="qwen")
+        self.assertIs(live.status, ExecutionStatus.COMPLETED)
+        self.assertEqual(live.mode, "live")
+
+        bad_usages: List[object] = [
             Usage(-1, 5, 4),
             Usage(10, True, 11),
             Usage(10.5, 5, 15),  # type: ignore[arg-type]

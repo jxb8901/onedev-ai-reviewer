@@ -543,13 +543,16 @@ def measure_prompt_bytes(
 
 
 def prompt_fits_context(
-    prompt_bytes: int,
-    context_limit_tokens: Optional[int],
-    *,
-    output_reserve_tokens: int = CONTEXT_OUTPUT_RESERVE_TOKENS,
-    safety_margin_tokens: int = CONTEXT_SAFETY_MARGIN_TOKENS,
-) -> bool:
-    """True when prompt + aligned reserves fit the configured limit."""
+    prompt_bytes,  # type: int
+    context_limit_tokens,  # type: Optional[int]
+    output_reserve_tokens=CONTEXT_OUTPUT_RESERVE_TOKENS,  # type: int
+    safety_margin_tokens=CONTEXT_SAFETY_MARGIN_TOKENS,  # type: int
+    safety_margin_ratio=None,  # type: Optional[float]
+    max_context_length=None,  # type: Optional[int]
+    server_context_limit=None,  # type: Optional[int]
+):
+    # type: (...) -> bool
+    """True when prompt + reserves fit (fixed margin or adaptive ADR-012)."""
     if prompt_bytes > MAX_PROMPT_BYTES:
         return False
     if context_limit_tokens is None:
@@ -560,10 +563,25 @@ def prompt_fits_context(
         or context_limit_tokens <= 0
     ):
         return False
-    return (
-        prompt_bytes + output_reserve_tokens + safety_margin_tokens
-        <= context_limit_tokens
-    )
+    if safety_margin_ratio is None:
+        return (
+            prompt_bytes + output_reserve_tokens + safety_margin_tokens
+            <= context_limit_tokens
+        )
+    from oar.budget import BudgetConfigError, plan_adaptive_budget
+
+    try:
+        plan = plan_adaptive_budget(
+            prompt_bytes,
+            context_limit_tokens,
+            max_context_length=max_context_length,
+            server_context_limit=server_context_limit,
+            safety_margin_ratio=safety_margin_ratio,
+            output_reserve_tokens=output_reserve_tokens,
+        )
+    except BudgetConfigError:
+        return False
+    return plan.fits
 
 
 def digest_knowledge(knowledge: Tuple[KnowledgeItem, ...]) -> str:
@@ -592,17 +610,20 @@ class ReviewEngine:
 
     def __init__(
         self,
-        llm: LLMClient,
-        *,
-        knowledge: Optional[KnowledgeProvider] = None,
-        validator: Optional[ResultValidator] = None,
-        publisher: Optional[Publisher] = None,
-        sha_provider: Optional[ShaProvider] = None,
-        context_limit_tokens: Optional[int] = None,
-        output_reserve_tokens: int = CONTEXT_OUTPUT_RESERVE_TOKENS,
-        safety_margin_tokens: int = CONTEXT_SAFETY_MARGIN_TOKENS,
-        known_secrets: Any = (),
-    ) -> None:
+        llm,  # type: LLMClient
+        knowledge=None,  # type: Optional[KnowledgeProvider]
+        validator=None,  # type: Optional[ResultValidator]
+        publisher=None,  # type: Optional[Publisher]
+        sha_provider=None,  # type: Optional[ShaProvider]
+        context_limit_tokens=None,  # type: Optional[int]
+        max_context_length=None,  # type: Optional[int]
+        server_context_limit=None,  # type: Optional[int]
+        output_reserve_tokens=CONTEXT_OUTPUT_RESERVE_TOKENS,  # type: int
+        safety_margin_tokens=CONTEXT_SAFETY_MARGIN_TOKENS,  # type: int
+        safety_margin_ratio=None,  # type: Optional[float]
+        known_secrets=(),  # type: Any
+    ):
+        # type: (...) -> None
         if context_limit_tokens is not None and (
             isinstance(context_limit_tokens, bool)
             or not isinstance(context_limit_tokens, int)
@@ -618,20 +639,44 @@ class ReviewEngine:
                 or not isinstance(value, int)
                 or value < 0
             ):
-                raise ValueError(f"{name} must be a non-negative integer")
+                raise ValueError("{0} must be a non-negative integer".format(name))
+        if safety_margin_ratio is not None:
+            if (
+                isinstance(safety_margin_ratio, bool)
+                or not isinstance(safety_margin_ratio, (int, float))
+                or not 0 <= float(safety_margin_ratio) < 1
+            ):
+                raise ValueError(
+                    "safety_margin_ratio must be a finite number in [0, 1)"
+                )
+            safety_margin_ratio = float(safety_margin_ratio)
         self._llm = llm
         self._knowledge = knowledge or EmptyKnowledgeProvider()
         self._validator = validator or BasicStructuralValidator()
         self._publisher = publisher
         self._sha_provider = sha_provider
         self._context_limit_tokens = context_limit_tokens
+        self._max_context_length = max_context_length
+        self._server_context_limit = server_context_limit
         self._output_reserve_tokens = output_reserve_tokens
         self._safety_margin_tokens = safety_margin_tokens
+        self._safety_margin_ratio = safety_margin_ratio
+        self._last_budget = None  # type: Optional[Any]
         # Credential values the caller knows (e.g. read via api_key_env)
         # so diagnostics can redact them; never rendered anywhere.
         self._known_secrets = tuple(
             s for s in (known_secrets or ()) if isinstance(s, str) and s
         )
+
+    def _context_kwargs(self):
+        # type: () -> Dict[str, Any]
+        return {
+            "output_reserve_tokens": self._output_reserve_tokens,
+            "safety_margin_tokens": self._safety_margin_tokens,
+            "safety_margin_ratio": self._safety_margin_ratio,
+            "max_context_length": self._max_context_length,
+            "server_context_limit": self._server_context_limit,
+        }
 
     def run(
         self,
@@ -730,14 +775,6 @@ class ReviewEngine:
             skipped, estimates = self._knowledge_skip_attribution(
                 trimmed_skips
             )
-            session.record_stage(
-                "context",
-                ExecutionStatus.COMPLETED,
-                message=(
-                    f"knowledge items={len(knowledge)} "
-                    f"skipped={len(skipped)}"
-                ),
-            )
             attribution.update(
                 knowledge_names=tuple(k.name for k in knowledge),
                 knowledge_digest=digest_knowledge(knowledge),
@@ -748,6 +785,26 @@ class ReviewEngine:
                 prompts=tuple(k.content for k in knowledge)
             )
             prompt = self._build_prompt(review, knowledge, limit)
+            budget_note = ""
+            if self._last_budget is not None:
+                public = self._last_budget.public_dict()
+                budget_note = (
+                    " effective_context={0} expanded={1} "
+                    "output_reserve={2}".format(
+                        public.get("effective_context"),
+                        public.get("expanded"),
+                        public.get("output_reserve_tokens"),
+                    )
+                )
+            session.record_stage(
+                "context",
+                ExecutionStatus.COMPLETED,
+                message=(
+                    "knowledge items={0} skipped={1}{2}".format(
+                        len(knowledge), len(skipped), budget_note
+                    )
+                ),
+            )
             session.add_redaction_context(prompts=(prompt,))
             response = self._call_llm(model, prompt, run_id, attribution, session)
             session.set_model(
@@ -914,7 +971,9 @@ class ReviewEngine:
 
         # Engine validates the injected response contract itself; a
         # client returning a ChatResponse directly must not bypass
-        # the OAR-03 success policy (stop + complete usage).
+        # the OAR-03/OAR-29 success policy (stop; usage optional).
+        from oar.llm import RESPONSE_MODES
+
         attribution.update(
             actual_model=actual if isinstance(actual, str) else "",
             mode=mode if isinstance(mode, str) else "",
@@ -924,8 +983,10 @@ class ReviewEngine:
         )
 
         def contract_error(
-            message: str, status: ExecutionStatus = ExecutionStatus.FAILED
-        ) -> ReviewError:
+            message,  # type: str
+            status=ExecutionStatus.FAILED,  # type: ExecutionStatus
+        ):
+            # type: (...) -> ReviewError
             return ReviewError(
                 message,
                 stage="llm",
@@ -947,22 +1008,27 @@ class ReviewEngine:
         if attribution["finish_reason"] not in SUCCESS_FINISH_REASONS:
             raise contract_error(
                 "LLM response did not finish normally "
-                f"(finish_reason={attribution['finish_reason'] or 'missing'})"
+                "(finish_reason={0})".format(
+                    attribution["finish_reason"] or "missing"
+                )
             )
-        if not isinstance(usage, Usage) or any(
-            isinstance(value, bool)
-            or not isinstance(value, int)
-            or value < 0
-            for value in (
-                usage.prompt_tokens,
-                usage.completion_tokens,
-                usage.total_tokens,
-            )
-        ):
+        # Usage is optional (OAR-29). When present, each field that is set
+        # must be a non-negative int; None fields are allowed.
+        if not isinstance(usage, Usage):
             raise contract_error(
-                "LLM response usage is incomplete or invalid; "
-                "complete non-negative integer usage is required"
+                "LLM response usage is incomplete or invalid"
             )
+        for value in (
+            usage.prompt_tokens,
+            usage.completion_tokens,
+            usage.total_tokens,
+        ):
+            if value is None:
+                continue
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise contract_error(
+                    "LLM response usage is incomplete or invalid"
+                )
         if requested and requested != model:
             raise contract_error(
                 "LLM response requested-model attribution does not match"
@@ -971,8 +1037,10 @@ class ReviewEngine:
             raise contract_error(
                 "LLM response lacks actual model or request ID attribution"
             )
-        if attribution["mode"] not in ("mock", "simulated"):
-            raise contract_error("LLM response mode is not mock/simulated")
+        if attribution["mode"] not in RESPONSE_MODES:
+            raise contract_error(
+                "LLM response mode is not mock/simulated/live"
+            )
         return response
 
     def _validate(self, response: Any, review: ReviewInput) -> ValidatedResult:
@@ -1285,8 +1353,7 @@ class ReviewEngine:
             if prompt_fits_context(
                 size,
                 context_limit_tokens,
-                output_reserve_tokens=self._output_reserve_tokens,
-                safety_margin_tokens=self._safety_margin_tokens,
+                **self._context_kwargs()
             ):
                 break
             drop_idx = None
@@ -1302,7 +1369,7 @@ class ReviewEngine:
                     status=ExecutionStatus.INCOMPLETE,
                 )
             dropped = items.pop(drop_idx)
-            trimmed.append(f"{dropped.name}:budget")
+            trimmed.append("{0}:budget".format(dropped.name))
         return tuple(items), tuple(trimmed)
 
     def _build_prompt(
@@ -1360,17 +1427,29 @@ class ReviewEngine:
                 raise ReviewError(
                     "configured context limit is invalid", stage="config"
                 )
-            # Same reserves as OAR-10 knowledge planning (output + safety).
+            # Same reserves as OAR-10 knowledge planning (unified output +
+            # adaptive or fixed safety margin).
             if not prompt_fits_context(
                 prompt_bytes,
                 context_limit_tokens,
-                output_reserve_tokens=self._output_reserve_tokens,
-                safety_margin_tokens=self._safety_margin_tokens,
+                **self._context_kwargs()
             ):
                 raise ReviewError(
                     "aggregate prompt exceeds the configured context "
                     "limit (conservative byte bound); not truncated",
                     stage="context",
                     status=ExecutionStatus.INCOMPLETE,
+                )
+            if self._safety_margin_ratio is not None:
+                from oar.budget import plan_adaptive_budget
+
+                self._last_budget = plan_adaptive_budget(
+                    prompt_bytes,
+                    context_limit_tokens,
+                    max_context_length=self._max_context_length,
+                    server_context_limit=self._server_context_limit,
+                    safety_margin_ratio=self._safety_margin_ratio,
+                    output_reserve_tokens=self._output_reserve_tokens,
+                    pruned_optional=True,
                 )
         return prompt

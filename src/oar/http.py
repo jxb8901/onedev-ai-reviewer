@@ -268,8 +268,8 @@ def redact_secrets(text, secrets):
     return redacted
 
 
-def read_bounded(stream, limit):
-    # type: (Any, int) -> bytes
+def read_bounded(stream, limit, http_status=None, method=None, url_path=None):
+    # type: (Any, int, Optional[int], Optional[str], Optional[str]) -> bytes
     chunks = []
     total = 0
     while True:
@@ -281,9 +281,20 @@ def read_bounded(stream, limit):
             raise HttpError(
                 "Response exceeded {0} bytes".format(limit),
                 stage="http_read",
+                http_status=http_status,
+                method=method,
+                url_path=url_path,
             )
         chunks.append(chunk)
     return b"".join(chunks)
+
+
+@dataclass(frozen=True)
+class HttpResult(object):
+    """Successful HTTP exchange: status preserved with body/payload."""
+
+    status: int
+    body: Any
 
 
 def is_timeout_exception(exc):
@@ -313,11 +324,12 @@ def request_json(
     allow_empty=False,  # type: bool
     stage="http",  # type: str
 ):
-    # type: (...) -> Any
+    # type: (...) -> HttpResult
     """JSON request via a shared opener.
 
     ``headers`` must already include any Authorization value. Redirects are
-    rejected. Error bodies are never copied into public messages.
+    rejected. Error bodies are never copied into public messages. Returns
+    :class:`HttpResult` so callers preserve the actual HTTP status.
     """
     if (
         isinstance(timeout_s, bool)
@@ -346,65 +358,96 @@ def request_json(
     )
     parsed = urllib.parse.urlparse(url)
     url_path = parsed.path or "/"
+    method_u = method.upper()
     try:
-        with opener(request, float(timeout_s)) as response:
+        response = opener(request, float(timeout_s))
+        try:
             status = getattr(response, "status", None) or response.getcode()
+            status = int(status)
             if status in (301, 302, 303, 307, 308):
                 raise HttpRedirectError(
                     "HTTP redirect rejected for {0} {1}".format(
-                        method.upper(), url_path
+                        method_u, url_path
                     ),
                     stage=stage,
-                    http_status=int(status),
-                    method=method.upper(),
+                    http_status=status,
+                    method=method_u,
                     url_path=url_path,
                 )
-            raw = read_bounded(response, max_response_bytes)
+            raw = read_bounded(
+                response,
+                max_response_bytes,
+                http_status=status,
+                method=method_u,
+                url_path=url_path,
+            )
+        finally:
+            close = getattr(response, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    pass
     except HttpError:
         raise
     except urllib.error.HTTPError as exc:
         status = int(exc.code)
-        if status in (301, 302, 303, 307, 308):
-            raise HttpRedirectError(
-                "HTTP redirect rejected for {0} {1}".format(
-                    method.upper(), url_path
-                ),
+        try:
+            if status in (301, 302, 303, 307, 308):
+                raise HttpRedirectError(
+                    "HTTP redirect rejected for {0} {1}".format(
+                        method_u, url_path
+                    ),
+                    stage=stage,
+                    http_status=status,
+                    method=method_u,
+                    url_path=url_path,
+                    cause=exc,
+                )
+            try:
+                if exc.fp is not None:
+                    read_bounded(
+                        exc.fp,
+                        DEFAULT_MAX_ERROR_BODY_BYTES,
+                        http_status=status,
+                        method=method_u,
+                        url_path=url_path,
+                    )
+            except HttpError:
+                # Bound exceeded or read failed: still preserve status below.
+                pass
+            except Exception:
+                pass
+            raise HttpError(
+                "HTTP {0} for {1} {2}".format(status, method_u, url_path),
                 stage=stage,
                 http_status=status,
-                method=method.upper(),
+                method=method_u,
                 url_path=url_path,
                 cause=exc,
             )
-        try:
-            if exc.fp is not None:
-                read_bounded(exc.fp, DEFAULT_MAX_ERROR_BODY_BYTES)
-        except Exception:
-            pass
-        raise HttpError(
-            "HTTP {0} for {1} {2}".format(status, method.upper(), url_path),
-            stage=stage,
-            http_status=status,
-            method=method.upper(),
-            url_path=url_path,
-            cause=exc,
-        )
+        finally:
+            close = getattr(exc, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    pass
     except urllib.error.URLError as exc:
         if is_timeout_exception(exc):
             raise HttpTimeoutError(
                 "HTTP request timed out for {0} {1}".format(
-                    method.upper(), url_path
+                    method_u, url_path
                 ),
                 stage=stage,
-                method=method.upper(),
+                method=method_u,
                 url_path=url_path,
                 cause=exc,
             )
         raise HttpError(
-            "HTTP transport failed for {0} {1}".format(
-                method.upper(), url_path
-            ),
+            "HTTP transport failed for {0} {1}".format(method_u, url_path),
             stage=stage,
-            method=method.upper(),
+            method=method_u,
             url_path=url_path,
             cause=exc,
         ) from exc
@@ -412,56 +455,56 @@ def request_json(
         if is_timeout_exception(exc):
             raise HttpTimeoutError(
                 "HTTP request timed out for {0} {1}".format(
-                    method.upper(), url_path
+                    method_u, url_path
                 ),
                 stage=stage,
-                method=method.upper(),
+                method=method_u,
                 url_path=url_path,
                 cause=exc,
             )
         raise HttpError(
-            "HTTP transport failed for {0} {1}".format(
-                method.upper(), url_path
-            ),
+            "HTTP transport failed for {0} {1}".format(method_u, url_path),
             stage=stage,
-            method=method.upper(),
+            method=method_u,
             url_path=url_path,
             cause=exc,
         ) from exc
 
     if not 200 <= int(status) < 300:
         raise HttpError(
-            "HTTP {0} for {1} {2}".format(status, method.upper(), url_path),
+            "HTTP {0} for {1} {2}".format(status, method_u, url_path),
             stage=stage,
             http_status=int(status),
-            method=method.upper(),
+            method=method_u,
             url_path=url_path,
         )
 
     if not raw:
         if allow_empty:
-            return None
+            return HttpResult(status=int(status), body=None)
         raise HttpError(
-            "Empty HTTP response for {0} {1}".format(method.upper(), url_path),
+            "Empty HTTP response for {0} {1}".format(method_u, url_path),
             stage=stage,
             http_status=int(status),
-            method=method.upper(),
+            method=method_u,
             url_path=url_path,
         )
 
     if not expect_json:
-        return raw
+        return HttpResult(status=int(status), body=raw)
 
     try:
-        return json.loads(raw.decode("utf-8"))
+        return HttpResult(
+            status=int(status), body=json.loads(raw.decode("utf-8"))
+        )
     except (UnicodeDecodeError, ValueError) as exc:
         raise HttpError(
             "HTTP response is not valid JSON for {0} {1}".format(
-                method.upper(), url_path
+                method_u, url_path
             ),
             stage=stage,
             http_status=int(status),
-            method=method.upper(),
+            method=method_u,
             url_path=url_path,
             cause=exc,
         ) from exc
