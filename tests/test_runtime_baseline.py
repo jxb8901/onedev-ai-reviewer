@@ -248,6 +248,10 @@ class OpenAICompatibleClientTests(unittest.TestCase):
             )
         self.assertNotIn(SECRET, str(ctx.exception))
         self.assertEqual(calls[0][1], 2.5)
+        self.assertEqual(ctx.exception.timeout_seconds, 2.5)
+        self.assertEqual(ctx.exception.retries, 0)
+        self.assertIsNotNone(ctx.exception.elapsed_ms)
+        self.assertIn(ctx.exception.timeout_kind, ("connect", "read", "unknown"))
 
     def test_redirect_rejected_no_credential_forward(self):
         def handler(request, timeout):
