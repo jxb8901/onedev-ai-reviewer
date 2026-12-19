@@ -152,3 +152,9 @@ Optional bounded capability probe #30 in 0.1.x; not a 0.1.0 gate.
 **Status:** Accepted product direction; phased implementation.
 
 **Decision:** Target OneDev built-in AI Chat code review, not workspace agents. Evolve ADR-003 knowledge into trusted read-only skills with progressive disclosure, mandatory deterministic loading and optional in-review retrieval. Shared bounded controller (#54) and skill tools (#55) in V0.2; source tools V0.3, structured memory V0.4, optional advanced LLM verification V0.5. Native tool protocol only after per-alias verification; explicit JSON fallback. Preserve ADR-004 non-streaming adapter, ADR-007 no model execution, adaptive context and mandatory evidence. Enforce cumulative limits from first tool-enabled release; no shell, writes, agent framework or new runtime dependencies. Structured validation remains mandatory; semantic quality measured via #53. Supersedes conflicting earlier selector/milestone wording.
+
+
+## ADR-021: Non-streaming LLM observability
+**Status:** Accepted.
+
+**Decision:** V0.2 #56 provides per-call debug and cumulative telemetry without additional model calls. Preserve stdout report and stderr diagnostics. Explicit reasoning display only for gateway-returned content in authorized trusted interactive terminal, never CI/non-TTY or persisted/published. Required continuation transient and verified per alias. Separate estimates, reported usage and unknowns; no double counting. Streaming/SSE deferred without assigned version. Reuse existing adapter, controller and benchmark telemetry; Python 3.6.8 stdlib.
