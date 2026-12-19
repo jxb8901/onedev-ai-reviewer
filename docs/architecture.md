@@ -38,7 +38,7 @@ OneDev list pagination uses offset/count. Single OpenAI-compatible adapter uses 
 ## Full-review-first and model budgets
 Full review is the default; add previous findings when memory is available and bounded read-only AI context expansion in 0.4.0. Keep budget/coverage checks; oversized reviews remain INCOMPLETE rather than silently dropping mandatory content. Chunking and incremental review are optional, evidence-driven enhancements, not V1 release prerequisites. Cross-module reasoning remains a full-review goal.
 Generic sample defaults (illustrative, not deployment claims): qwen server_context_limit=262144, context_length=131072; deepseek server_context_limit=1048576, context_length=262144; both max_output_tokens=16000 and safety_margin_ratio=0.15. The DeepSeek working target requires long-input validation; use 131072 or a lower validated budget until then. Reported limits are not verified usable capacity; never automatically increase configured limits. Per-request adaptive budgeting is allowed only within an explicitly configured, operator-validated cap. Use fictional model IDs and endpoints.
-Optional bounded capability probe #30 in 0.1.x; not a 0.1.0 gate.
+Optional bounded capability probe #30 in 0.2.0; not a 0.1.0 gate.
 
 ## Adaptive Context Budget (#29, ADR-012)
 
@@ -54,3 +54,6 @@ Optional bounded capability probe #30 in 0.1.x; not a 0.1.0 gate.
 
 ## V0.2.0 inline review (approved, planned)
 #42/#43 advance inline comments from V0.5.0. Derive and validate finding anchors against immutable Git diff evidence; retain unanchorable findings in the bilingual summary. Native publication is conditional on a verified supported OneDev API. Preserve dry-run, explicit write approval, single LLM request, coverage and freshness guards. Multi-write publication requires bounded plan, per-write freshness checks and per-item outcomes, with no blind retry or atomicity claim. No dependency on memory or new runtime framework. See [inline review design](inline-review.md).
+
+## Revised product direction (epic #47)
+OAR is a lightweight, policy-controlled, knowledge-driven, auditable advisory review engine, not a replacement for OneDev native AI agents. P0 #37 trusted profiles/instructions (templates secondary), #48 knowledge selection/manifest, #52 stable rule IDs and validated finding references, #53 lightweight A/B benchmark. P1 #42 navigation, #30 opt-in probe, #49 suggestions; P2 #43 native inline only if supported and selected, not a mandatory release feature when maintainer defers it. This supersedes inline-first ordering. #50/#51 mandatory delivery/acceptance; V0.1.0 unchanged. Baseline pilot after V0.1.0 acceptance before major investment; repeat with knowledge and use results to decide scope. See [benchmark protocol](review-benchmark.md). Supplied evidence is not proof of model reasoning or compliance. V0.3 memory and V0.4 bounded source expansion remain core; reuse native CI rather than duplicate platform automation.
