@@ -2,12 +2,12 @@
 | Version | Scope |
 |---|---|
 | 0.1.0 | Foundation: CLI, OneDev/gateway probes, mock, Git diff, validation, summary, model alias, basic knowledge/budget, diagnostics, offline package/doctor, automated integration and RC, human acceptance |
-| 0.2.0 | Inline review comments (P1, API-gated), verified code navigation, knowledge-aware profiles, rules, custom templates, optional AI selection POC, knowledge suggestions, optional bounded model capability probe (#30) |
+| 0.2.0 | Knowledge governance, profiles, rule traceability, A/B benchmark, verified navigation, optional API-gated inline comments, templates, suggestions and bounded probe |
 | 0.3.0 | Memory-aware: local JSON, lifecycle, human decisions, shared model attribution |
 | 0.4.0 | Context-aware: requirements, changed files, bounded AI read-only expansion |
 | 0.5.0 | Advanced: cross-module review quality; chunking/incremental only if evidence warrants |
 | 0.6.0 | Automation: trusted CI, comment commands subject to feasibility, concurrency/staleness |
-| 0.7.0 | Quality and operations: benchmark, optional second opinion, upgrade/rollback/retention |
+| 0.7.0 | Quality and operations: benchmark extensions, optional second opinion, upgrade/rollback/retention |
 | 1.0.0 | Production acceptance and security review |
 
 ## V0.1.0 delivery and acceptance
@@ -41,8 +41,11 @@ V0.1.0 #36: fixed Traditional Chinese + English review content and Markdown, wit
 ## Mandatory versioned acceptance delivery (#40)
 Every human acceptance iteration, including bugfixes/improvements, requires a unique immutable version, full offline package/checksum and matching `docs/acceptance/<version>.md`. Next handoff integrates #35 and #39 on main. See [release acceptance policy](release-acceptance-policy.md).
 
-## V0.2.0 inline review comments (approved P1)
-#42 Phase A: verified diff anchors and supported code navigation links in the existing bilingual summary. #43 Phase B: native OneDev inline comments only after the exact target REST contract is verified; OneDev 16.5.8 support is not established (upstream OD-3147 suggests 16.8.0). If unavailable, retain Phase A and seek a maintainer decision, not an undocumented workaround. Prioritize #42/#43 ahead of custom templates and knowledge suggestions (#37). No dependency on V0.3.0 memory or V0.4.0 context expansion. V0.1.0 acceptance remains unchanged. See [inline review design](inline-review.md).
+## V0.2.0 inline review comments (P1 navigation, P2 conditional native)
+#42 Phase A: verified diff anchors and supported code navigation links in the existing bilingual summary. #43 Phase B: native OneDev inline comments only after the exact target REST contract is verified; OneDev 16.5.8 support is not established (upstream OD-3147 suggests 16.8.0). If unavailable, retain Phase A and seek a maintainer decision, not an undocumented workaround. Prioritize knowledge governance and benchmark ahead of native inline publication. No dependency on V0.3.0 memory or V0.4.0 context expansion. V0.1.0 acceptance remains unchanged. See [inline review design](inline-review.md).
 
 ## V0.2.0 delivery (epic #47)
-Former V0.1.x feature scope is consolidated into V0.2.0; V0.1.0 acceptance and corrective releases remain independent. Reuse #42/#43 (priority inline/navigation, API-gated), #37 (profiles/instructions/templates), #30 (opt-in capability probe). #48 owns deterministic knowledge selection and manifest, optional AI selection POC; #49 owns human-reviewed knowledge suggestions; #50 integrated regression and immutable offline RC; #51 human-only acceptance and explicit release approval. #30 can proceed independently; #48 coordinates with #37; prioritize #42/#43 before #37/#49. Optional AI selection is not a release gate. Unsupported native inline API requires maintainer decision, no undocumented workaround. Follow #40 for every acceptance handoff.
+Former V0.1.x feature scope is consolidated into V0.2.0; V0.1.0 acceptance and corrective releases remain independent. Reuse #42/#43 (navigation P1, native P2 API-gated), #37 (profiles/instructions/templates), #30 (opt-in capability probe). #48 owns deterministic knowledge selection and manifest, optional AI selection POC; #49 owns human-reviewed knowledge suggestions; #50 integrated regression and immutable offline RC; #51 human-only acceptance and explicit release approval. #30 can proceed independently; #48 coordinates with #37; prioritize #37/#48/#52/#53 before native inline work. Optional AI selection is not a release gate. Unsupported native inline API requires maintainer decision, no undocumented workaround. Follow #40 for every acceptance handoff.
+
+## Revised product direction (epic #47)
+OAR is a lightweight, policy-controlled, knowledge-driven, auditable advisory review engine, not a replacement for OneDev native AI agents. P0 #37 trusted profiles/instructions (templates secondary), #48 knowledge selection/manifest, #52 stable rule IDs and validated finding references, #53 lightweight A/B benchmark. P1 #42 navigation, #30 opt-in probe, #49 suggestions; P2 #43 native inline only if supported and selected, not a mandatory release feature when maintainer defers it. This supersedes inline-first ordering. #50/#51 mandatory delivery/acceptance; V0.1.0 unchanged. Baseline pilot after V0.1.0 acceptance before major investment; repeat with knowledge and use results to decide scope. See [benchmark protocol](review-benchmark.md). Supplied evidence is not proof of model reasoning or compliance. V0.3 memory and V0.4 bounded source expansion remain core; reuse native CI rather than duplicate platform automation.
