@@ -52,3 +52,7 @@ OAR is a lightweight, policy-controlled, knowledge-driven, auditable advisory re
 
 ## Approved AI Chat alignment and skills evolution
 Primary comparator: OneDev built-in AI Chat code review without workspace or coding agent. V0.2 P0 #37/#48/#52/#53/#54/#55; P1 #30/#42/#49; P2 #43 conditional; #50/#51 mandatory. #48 evolves knowledge to skills; #54 shared bounded controller; #55 read-only skill retrieval replaces standalone AI selection POC. #30 verifies tool protocol per alias; explicit JSON fallback. V0.3 adds source tools; V0.4 structured memory; V0.5 optional advanced LLM strategies only when benchmark warrants. Cumulative limits begin in V0.2 with controller, not deferred. V0.1 release gate unchanged. No workspace, coding agent, shell, autonomous edits or new runtime dependencies. See architecture and ADR-020.
+
+
+## V0.2.0 P0 LLM observability (#56)
+Add #56 to mandatory core alongside #54/#55; #30 verifies reasoning/usage/continuation capabilities, #53 reuses telemetry, #50/#51 cover regression/live acceptance. Non-streaming debug and cumulative usage only. Streaming/SSE deferred to future consideration, no assigned version or release gate. V0.1 acceptance unchanged.
