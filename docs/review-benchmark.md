@@ -12,3 +12,7 @@ Case manifest (case_id, project, source_sha, target_sha, merge_base_sha, categor
 
 ## Skills and staged capability ablations
 V0.2 compare no enterprise skills, mandatory+simple matching, mandatory+on-demand and hybrid; equivalent approved knowledge where feasible, matched model/SHAs and resource ceilings, staged pilot rather than mandatory factorial runs. Measure mandatory supplied coverage, relevant skill recall/precision against human labels, rule citation accuracy, bug recall/precision, cumulative calls/tokens/time and triage. Record native tool support, protocol and exact OneDev version; no workspace agent comparator unless separately labeled. V0.3 source tool ablation, V0.4 multi-round finding lifecycle, V0.5 optional repair/self/cross-model verification if justified. Supplied content does not prove understanding. #54/#55 synthetic tests and #50/#51 delivery/acceptance remain required.
+
+
+## Shared LLM telemetry (#56)
+Use controller telemetry for per-call/cumulative reported usage, estimated context categories, calls/tools, latency, finish reason and validation. Label unknown versus estimated versus reported, avoid double counting reasoning/cache subsets, record failed calls. No extra LLM calls or raw reasoning capture. Streaming metrics not required.
