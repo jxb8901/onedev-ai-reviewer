@@ -16,3 +16,7 @@ Every operator acceptance package, including bugfix/improvement iterations, MUST
 
 ## Approved skill and tool boundaries
 Target OneDev built-in AI Chat review, not workspace agents. V0.2 #48/#54/#55: trusted read-only skills, shared bounded tool controller, mandatory context, explicit native or JSON protocol per verified alias, cumulative limits and structured validation. V0.3 source tools; V0.4 structured memory. No executable skills, model shell, arbitrary filesystem/network, writes, autonomous coding or agent framework. Do not duplicate controller or introduce speculative modules. Benchmark before optional advanced LLM features; preserve V0.1 acceptance.
+
+
+## LLM debug safety (#56)
+V0.2 non-streaming only; no SSE until separately approved. Debug stderr, report stdout. No additional LLM calls for telemetry. Reasoning display explicit, gateway-returned only, authorized trusted interactive terminal, suppressed in CI/non-TTY. Never persist/publish raw reasoning, prompts or tool payloads; sanitize/redact. Required continuation transient and verified per alias. Distinguish estimates/reported/unknown and avoid double counting. Test on supported Python runtimes.
