@@ -2,8 +2,7 @@
 | Version | Scope |
 |---|---|
 | 0.1.0 | Foundation: CLI, OneDev/gateway probes, mock, Git diff, validation, summary, model alias, basic knowledge/budget, diagnostics, offline package/doctor, automated integration and RC, human acceptance |
-| 0.1.x | Optional bounded model capability probe (#30) |
-| 0.2.0 | Inline review comments (P1, API-gated), verified code navigation, knowledge-aware profiles, rules, custom templates, optional AI selection POC, knowledge suggestions |
+| 0.2.0 | Inline review comments (P1, API-gated), verified code navigation, knowledge-aware profiles, rules, custom templates, optional AI selection POC, knowledge suggestions, optional bounded model capability probe (#30) |
 | 0.3.0 | Memory-aware: local JSON, lifecycle, human decisions, shared model attribution |
 | 0.4.0 | Context-aware: requirements, changed files, bounded AI read-only expansion |
 | 0.5.0 | Advanced: cross-module review quality; chunking/incremental only if evidence warrants |
@@ -29,9 +28,9 @@ Each subsequent version should provide a complete offline release package and co
 ## Full-review-first and model budgets
 Full review is the default; add previous findings when memory is available and bounded read-only AI context expansion in 0.4.0. Keep budget/coverage checks; oversized reviews remain INCOMPLETE rather than silently dropping mandatory content. Chunking and incremental review are optional, evidence-driven enhancements, not V1 release prerequisites. Cross-module reasoning remains a full-review goal.
 Generic sample defaults (illustrative, not deployment claims): qwen server_context_limit=262144, context_length=131072; deepseek server_context_limit=1048576, context_length=262144; both max_output_tokens=16000 and safety_margin_ratio=0.15. The DeepSeek working target requires long-input validation; use 131072 or a lower validated budget until then. Reported limits are not verified usable capacity; never automatically increase configured limits. Per-request adaptive budgeting is allowed only within an explicitly configured, operator-validated cap. Use fictional model IDs and endpoints.
-Optional bounded capability probe #30 in 0.1.x; not a 0.1.0 gate.
+Optional bounded capability probe #30 in 0.2.0; not a 0.1.0 gate.
 
-V0.1.0 #29 includes optional max_context_length and local adaptive budgeting, with sample/schema, regression tests and RC guide. No extra LLM calls or persistent state; #30 remains optional in V0.1.x. Operator validates caps before enabling expansion.
+V0.1.0 #29 includes optional max_context_length and local adaptive budgeting, with sample/schema, regression tests and RC guide. No extra LLM calls or persistent state; #30 remains optional in V0.2.0. Operator validates caps before enabling expansion.
 
 ## Mandatory V0.1.0 live review release gate (#33)
 #33 integrates existing OneDev/Git, #29/#31 live adapter and adaptive budget, review engine, validation, SHA recheck and publisher into the actual CLI. Live review by project/PR number, dry-run default and explicit publish; no manual SHA/diff, no mock publication. #33 and blocking fixes including #32 must merge with full automated CLI E2E evidence on Python 3.6.8 and maintained Python before final acceptance RC. Reuse #12 offline packaging/checksum process. #13 remains human-only: verify both live aliases, real comment publication, at least five representative PRs and explicit approval before formal release. #30 remains optional.
@@ -44,3 +43,6 @@ Every human acceptance iteration, including bugfixes/improvements, requires a un
 
 ## V0.2.0 inline review comments (approved P1)
 #42 Phase A: verified diff anchors and supported code navigation links in the existing bilingual summary. #43 Phase B: native OneDev inline comments only after the exact target REST contract is verified; OneDev 16.5.8 support is not established (upstream OD-3147 suggests 16.8.0). If unavailable, retain Phase A and seek a maintainer decision, not an undocumented workaround. Prioritize #42/#43 ahead of custom templates and knowledge suggestions (#37). No dependency on V0.3.0 memory or V0.4.0 context expansion. V0.1.0 acceptance remains unchanged. See [inline review design](inline-review.md).
+
+## V0.2.0 delivery (epic #47)
+Former V0.1.x feature scope is consolidated into V0.2.0; V0.1.0 acceptance and corrective releases remain independent. Reuse #42/#43 (priority inline/navigation, API-gated), #37 (profiles/instructions/templates), #30 (opt-in capability probe). #48 owns deterministic knowledge selection and manifest, optional AI selection POC; #49 owns human-reviewed knowledge suggestions; #50 integrated regression and immutable offline RC; #51 human-only acceptance and explicit release approval. #30 can proceed independently; #48 coordinates with #37; prioritize #42/#43 before #37/#49. Optional AI selection is not a release gate. Unsupported native inline API requires maintainer decision, no undocumented workaround. Follow #40 for every acceptance handoff.
