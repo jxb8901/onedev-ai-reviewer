@@ -64,3 +64,7 @@ OAR targets OneDev built-in AI Chat code review without workspace/code agent; di
 
 ## LLM interaction observability (#56)
 V0.2 P0 non-streaming debug: default concise progress/usage; --debug per-call stderr telemetry, stdout report unchanged; --debug --show-reasoning explicitly authorized trusted interactive terminal only, suppress CI/non-TTY. Display alias, protocol, call/tool counters, latency/wait progress, finish reason, validation, context base/cap/effective, output reserve/margin, estimated categories and remaining budget, gateway-reported usage and cumulative totals. Distinguish estimates/reported/unknown; reasoning/cache subsets not double-counted; failed/unknown calls conservatively accounted. Only gateway-returned reasoning, no hidden extraction; redact/sanitize, never persist or publish raw reasoning/prompts/tool payloads. Required reasoning continuation only in transient memory after per-alias verification. Shared telemetry for #53, no extra LLM calls. Streaming/SSE deferred without assigned version.
+
+
+## Capability verification priority
+#30 P0 Phase 0: bounded synthetic per-alias native and explicit JSON tool round trips, reasoning continuation and usage capability matrix; unknown distinct from unsupported. No automatic probes/config changes, expensive limit tests optional, no streaming. #53 P4 optional, not a development or release gate; retain deterministic validation and #56 telemetry independently.
