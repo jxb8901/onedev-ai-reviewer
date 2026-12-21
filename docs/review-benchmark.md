@@ -16,3 +16,7 @@ V0.2 compare no enterprise skills, mandatory+simple matching, mandatory+on-deman
 
 ## Shared LLM telemetry (#56)
 Use controller telemetry for per-call/cumulative reported usage, estimated context categories, calls/tools, latency, finish reason and validation. Label unknown versus estimated versus reported, avoid double counting reasoning/cache subsets, record failed calls. No extra LLM calls or raw reasoning capture. Streaming metrics not required.
+
+
+## Latest approved scope
+#53 P4 optional; all experiments, pilot, harness and results may be deferred. No prerequisite for core development, #50/#51, RC or release. If selected, use the protocol above and operator-approved budget; no mandatory factorial runs or quality claims without evidence.
