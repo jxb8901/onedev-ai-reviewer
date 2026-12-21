@@ -56,3 +56,7 @@ Primary comparator: OneDev built-in AI Chat code review without workspace or cod
 
 ## V0.2.0 P0 LLM observability (#56)
 Add #56 to mandatory core alongside #54/#55; #30 verifies reasoning/usage/continuation capabilities, #53 reuses telemetry, #50/#51 cover regression/live acceptance. Non-streaming debug and cumulative usage only. Streaming/SSE deferred to future consideration, no assigned version or release gate. V0.1 acceptance unchanged.
+
+
+## Latest approved priorities: #30 P0 / #53 P4 optional
+#30 Phase 0 short per-alias capability probe and versioned dev1, native and explicit JSON tool round trip, reasoning/usage/continuation; expensive limits tests optional. #53 P4 optional, may defer entirely; no benchmark baseline/harness/results gate for development, RC or release. #50/#51 mandatory without #53. Supersedes earlier conflicting priorities.
