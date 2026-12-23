@@ -9,8 +9,9 @@ OAR-09 adds the publisher library, OAR-10 adds ``knowledge-load``,
 OAR-11 expands ``doctor`` with prerequisites, config and optional OneDev
 checks plus offline packaging, #33 wires live ``review`` (project +
 PR number, trusted config/model, dry-run default, explicit ``--publish``),
-#54 adds the shared tool controller, and #48 adds
-``skill-catalog`` / ``skill-load``.
+#54 adds the shared tool controller, #48 adds
+``skill-catalog`` / ``skill-load``, and #55 adds catalog-ID skill
+retrieval on an explicit json/native protocol.
 """
 
 
@@ -1714,8 +1715,8 @@ def _load_review_capability(args, alias):
     return load_capability_evidence(path, expected_alias=alias)
 
 
-def _make_cli_telemetry(args, alias, capability, secrets):
-    # type: (argparse.Namespace, str, Any, Sequence[str]) -> Any
+def _make_cli_telemetry(args, alias, capability, secrets, protocol="none"):
+    # type: (argparse.Namespace, str, Any, Sequence[str], str) -> Any
     from oar.telemetry import TelemetrySession
 
     def _emit(line):
@@ -1724,7 +1725,7 @@ def _make_cli_telemetry(args, alias, capability, secrets):
 
     return TelemetrySession(
         alias=alias,
-        protocol="none",
+        protocol=protocol if protocol in ("none", "json", "native") else "none",
         debug=bool(getattr(args, "debug", False)),
         emit=_emit,
         secrets_list=secrets,
@@ -1990,7 +1991,11 @@ def _run_synthetic_review(args: argparse.Namespace) -> int:
         print("error: {0}".format(exc), file=sys.stderr)
         return 2
     telemetry = _make_cli_telemetry(
-        args, selected.alias, capability, known_secrets
+        args,
+        selected.alias,
+        capability,
+        known_secrets,
+        protocol=settings.tool_protocol,
     )
     engine = ReviewEngine(
         MockLLMClient(content=mock_content),
@@ -2007,6 +2012,8 @@ def _run_synthetic_review(args: argparse.Namespace) -> int:
         telemetry=telemetry,
         capability=capability,
         on_reasoning=_reasoning_display_callback(args, known_secrets),
+        tool_protocol=settings.tool_protocol,
+        max_output_tokens=selected.model.max_output_tokens,
     )
     report = engine.run(review, model=selected.alias, publish=False)
     _emit_review_side_channel(
@@ -2083,13 +2090,28 @@ def _run_live_review(args: argparse.Namespace) -> int:
                 base=skills_cfg,
             )
         capability = _load_review_capability(args, selected.alias)
+        from oar.profiles import live_protocol_allowed
+
+        if not live_protocol_allowed(settings.tool_protocol, capability):
+            print(
+                "error: live tool protocol {0!r} requires verified #30 "
+                "capability evidence for alias {1}".format(
+                    settings.tool_protocol, selected.alias
+                ),
+                file=sys.stderr,
+            )
+            return 2
         known_secrets = ()  # type: Tuple[str, ...]
         if selected.model.api_key_env:
             value = os.environ.get(selected.model.api_key_env, "")
             if value:
                 known_secrets = (value,)
         telemetry = _make_cli_telemetry(
-            args, selected.alias, capability, known_secrets
+            args,
+            selected.alias,
+            capability,
+            known_secrets,
+            protocol=settings.tool_protocol,
         )
         report = run_live_review(
             project=args.project,
@@ -2110,6 +2132,7 @@ def _run_live_review(args: argparse.Namespace) -> int:
             telemetry=telemetry,
             capability=capability,
             on_reasoning=_reasoning_display_callback(args, known_secrets),
+            tool_protocol=settings.tool_protocol,
         )
     except LiveReviewError as exc:
         stage = getattr(exc, "stage", "live_review")

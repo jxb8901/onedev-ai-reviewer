@@ -106,8 +106,8 @@ selected/skipped counts on stderr.
 
 - Skill directories, catalog metadata and the supply manifest are
   documented in [skills.md](skills.md) (#48). Legacy file lists remain
-  supported. Profile selection of skill roots and IDs is #37; in-review
-  retrieval is #55.
+  supported. Profile selection of skill roots and IDs is #37. In-review
+  retrieval by catalog ID is #55.
 - No AI-assisted selection.
 - No knowledge suggestions publication (structured suggestions are
   OAR-08 schema / later publisher work).

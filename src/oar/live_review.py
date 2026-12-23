@@ -782,6 +782,7 @@ def run_live_review(
     telemetry=None,  # type: Any
     capability=None,  # type: Any
     on_reasoning=None,  # type: Any
+    tool_protocol="none",  # type: str
 ):
     # type: (...) -> ReviewReport
     """Run one live advisory review. Dry-run unless ``publish`` is True."""
@@ -840,6 +841,7 @@ def run_live_review(
             telemetry=telemetry,
             capability=capability,
             on_reasoning=on_reasoning,
+            tool_protocol=tool_protocol or "none",
         )
     finally:
         _ACTIVE_CAUSE_SECRETS = previous_secrets
@@ -870,10 +872,19 @@ def _run_live_review_body(
     telemetry=None,  # type: Any
     capability=None,  # type: Any
     on_reasoning=None,  # type: Any
+    tool_protocol="none",  # type: str
 ):
     # type: (...) -> ReviewReport
     env = os.environ if environ is None else environ
     adapters = adapters or LiveReviewAdapters()
+    from oar.profiles import live_protocol_allowed
+
+    if not live_protocol_allowed(tool_protocol or "none", capability):
+        raise LiveReviewError(
+            "live tool protocol {0!r} requires verified #30 capability "
+            "evidence".format(tool_protocol),
+            stage="tools",
+        )
     repository = config.repository
     fetch_ok = (
         repository.allow_fetch if allow_fetch is None else bool(allow_fetch)
@@ -1086,6 +1097,8 @@ def _run_live_review_body(
         telemetry=telemetry,
         capability=capability,
         on_reasoning=on_reasoning,
+        tool_protocol=tool_protocol or "none",
+        max_output_tokens=selected.model.max_output_tokens,
     )
     return engine.run(
         review,

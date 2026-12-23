@@ -41,8 +41,8 @@ A response is a success only when **all** of these hold:
 - `finish_reason` is exactly `stop` — `length` is truncated, and
   `content_filter`, `tool_calls` or any unknown reason is an error
   on the single-shot path. The controller may opt in to
-  `tool_calls` only for an explicit native tool request (#54);
-  live review does not opt in;
+  `tool_calls` only for an explicit native tool request (#54/#55);
+  default review does not opt in;
 - content is non-empty;
 - the actual model and request ID are present — they are never
   fabricated from the request;
@@ -206,8 +206,9 @@ CLI wiring only.
 The same non-streaming adapter can serialize optional `tools` /
 `tool_choice` and assistant/`tool` continuation messages when the
 controller requests them. Default `complete()` still omits tools and
-still treats `finish_reason=tool_calls` as failure. Live review does
-not send tools. See [tools.md](tools.md).
+still treats `finish_reason=tool_calls` as failure. Default review
+does not send tools. Explicit json/native review may. See
+[tools.md](tools.md).
 
 ## Non-streaming observability (#56)
 
