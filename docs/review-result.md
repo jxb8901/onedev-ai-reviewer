@@ -39,7 +39,12 @@ Optional:
 
 Each finding requires `severity`, `summary`, `evidence` and repository-relative
 `path`. Optional `id`, `start_line`, `end_line` (positive ints;
-`end_line` requires `start_line` and must be ≥ it).
+`end_line` requires `start_line` and must be ≥ it) and optional
+`rule_ids` (stable operator-defined identifiers). Legacy findings
+without `rule_ids` remain valid. Unknown or duplicate rule IDs fail
+closed. The review engine additionally rejects citations whose exact
+skill/reference content was not supplied in that run. Catalog metadata
+alone is not supply. Generic findings are not force-mapped.
 
 Severities: `info`, `suggestion`, `warning`, `required`.
 `warning` / `required` imply verdict `CHANGES_REQUIRED` when the run

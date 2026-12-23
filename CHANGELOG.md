@@ -4,6 +4,26 @@ All notable changes to OneDev AI Reviewer (OAR) are documented here.
 Public entries describe synthetic/mock capabilities only; live OneDev and
 gateway contracts remain unverified until internal probes succeed.
 
+## [0.2.0.dev7] — V0.2.0 rule IDs and finding traceability
+
+Issue #52 (parent #47): stable operator-defined skill `rule_ids`,
+duplicate and invalid ID rejection, and a digest of the exact supplied
+rule content. Findings may optionally cite `rule_ids`. Citations are
+validated against skill/reference bodies actually supplied in that
+run, including dynamically delivered `get_skill` / `get_reference`
+content, not against catalog metadata alone. Catalog-only, unknown,
+denied, undelivered, and budget-omitted rule IDs fail closed. Generic
+findings are not force-mapped. If the supplied-rule manifest exceeds
+the prompt budget or a fixed item/byte bound, the engine prunes the
+whole optional skill group, including required references, and
+reconciles the manifest. Supplied coverage is not treated as proof of
+reasoning or compliance. Legacy findings without `rule_ids` remain
+valid. Traditional Chinese rendering, stale publication guards and
+redaction are unchanged. This build includes #55 retrieval from
+0.2.0.dev6. Does not reuse `0.2.0.dev2` through `0.2.0.dev6`. Matching
+[acceptance guide](docs/acceptance/0.2.0.dev7.md). Live gateway and
+OneDev contracts are not claimed.
+
 ## [0.2.0.dev6] — V0.2.0 read-only skill retrieval
 
 Issue #55 (parent #47): `get_skill` and `get_reference` retrieve

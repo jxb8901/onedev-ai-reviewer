@@ -31,8 +31,9 @@ Each skill is a directory named with a stable ID:
 `skill.json` may set `id` (must match the directory), `description`,
 `tags`, `match.paths`, `match.imports`, `references` (`id`, `path`,
 `required`, `description`) and `rule_ids`. Unknown keys, duplicate IDs
-and invalid IDs fail closed. Rule IDs are recorded for later #52
-traceability; finding-reference validation is not part of this package.
+and invalid IDs fail closed. Rule IDs are stable operator-defined
+identifiers. Finding citations (#52) are validated against content
+actually supplied in this run, not against catalog metadata alone.
 
 A root may contain `README.md`. Other non-directory entries are rejected.
 Symlinks are rejected.
@@ -78,6 +79,9 @@ Each load records:
 - skipped items with reasons (`budget`, `no_match`, `missing`,
   `deferred_retrieval`, `not_selected`, …)
 - overall content digest and estimated tokens (1 token ≈ 1 UTF-8 byte)
+- `rule_digest` of the exact supplied skill/reference bodies that carry
+  rule IDs (skill ID, reference ID, rule ID and SHA256 of the supplied
+  body). Catalog listing is not supply.
 
 `SkillKnowledgeProvider.record_supplied` appends dynamically supplied
 content to the same manifest. Retrieval stages content as `retrieved`
@@ -90,6 +94,12 @@ returns them. Tool results record IDs, status, reason, SHA256 and
 byte length. Public summaries and JSON omit skill bodies. Supplied
 content is not treated as proof that the model understood the skill
 (`understood` stays false on tool payloads).
+
+Review attaches a mandatory `rules/supplied.json` item after optional
+fitting. A finding may cite a `rule_id` only when that skill's
+`SKILL.md` body was supplied. Generic findings omit `rule_ids`; the
+engine does not invent citations. Supplied coverage is not proof of
+reasoning or compliance.
 
 ## Config (#37-compatible contract)
 
@@ -131,8 +141,12 @@ tool call, the run stays single-shot.
 
 ## Limitations
 
-- Finding rule-reference validation remains #52.
+- Finding rule references are validated against initially loaded and
+  dynamically delivered skill/reference content. Catalog metadata,
+  denied retrieval, and undelivered tool results are not supply.
 - Live json/native retrieval still requires verified #30 evidence.
+- Project profiles (#37) select skill roots and IDs; they do not
+  change citation validation.
 - Path globs use `fnmatch`; `**` is not a special recursive operator.
 - Import matching searches added diff lines only; it does not parse
   source.

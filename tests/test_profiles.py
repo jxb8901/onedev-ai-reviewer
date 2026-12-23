@@ -501,6 +501,7 @@ class PromptBudgetTests(unittest.TestCase):
             CombinedKnowledgeProvider,
             SkillKnowledgeProvider,
             SkillSpec,
+            supplied_rules_item,
         )
 
         review = self.make_input()
@@ -568,12 +569,16 @@ class PromptBudgetTests(unittest.TestCase):
             self.assertIn("python-style", skipped)
 
             combined = CombinedKnowledgeProvider(skills=skill_provider)
+            engine_items = items_tight + (
+                supplied_rules_item(items_tight, manifest),
+            )
+            engine_limit = measure_prompt_bytes(review, engine_items, extra) + 1
             engine = ReviewEngine(
                 MockLLMClient(content=MOCK_RESULT),
                 knowledge=combined,
                 extra_system=extra,
-                context_limit_tokens=limit,
-                max_context_length=limit,
+                context_limit_tokens=engine_limit,
+                max_context_length=engine_limit,
                 output_reserve_tokens=1,
                 safety_margin_tokens=0,
                 safety_margin_ratio=0.0,
@@ -639,12 +644,21 @@ class PromptBudgetTests(unittest.TestCase):
                     spec=spec, budget=tight_combined, extra_system=extra
                 ),
             )
+            combined_loaded = combined_provider.load(review)
+            combined_engine_items = combined_loaded + (
+                supplied_rules_item(
+                    combined_loaded, combined_provider.last_manifest
+                ),
+            )
+            combined_engine_limit = (
+                measure_prompt_bytes(review, combined_engine_items, extra) + 1
+            )
             combined_engine = ReviewEngine(
                 MockLLMClient(content=MOCK_RESULT),
                 knowledge=combined_provider,
                 extra_system=extra,
-                context_limit_tokens=combined_limit,
-                max_context_length=combined_limit,
+                context_limit_tokens=combined_engine_limit,
+                max_context_length=combined_engine_limit,
                 output_reserve_tokens=1,
                 safety_margin_tokens=0,
                 safety_margin_ratio=0.0,

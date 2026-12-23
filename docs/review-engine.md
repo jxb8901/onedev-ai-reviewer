@@ -71,10 +71,14 @@ until #13. Public examples stay synthetic.
 5. Validate model output through the `ResultValidator` seam
    (OAR-08, #9; default `BasicStructuralValidator` accepts only
    version-1 JSON with summary, `coverage: "complete"`, and bounded
-   findings with valid severity, changed path, and line). The engine
-   independently enforces coverage and finding validity, so an
-   injected validator returning incomplete coverage or invalid
-   findings can never yield `COMPLETED`/`NO_FINDINGS` or publish.
+   findings with valid severity, changed path, and line; optional
+   `rule_ids` are allowed). The engine independently enforces coverage
+   and finding validity, so an injected validator returning incomplete
+   coverage or invalid findings can never yield `COMPLETED`/`NO_FINDINGS`
+   or publish. Optional finding `rule_ids` must match rule content
+   actually supplied in that run (#52). Catalog-only or budget-omitted
+   rules cannot be cited. Generic findings are not force-mapped.
+   Dynamic #55 retrieval is not on this path.
    Finding path checks are unconditional: empty changed paths
    disable nothing. Ordinary LLM/knowledge/publisher exceptions and
    malformed publisher receipts are normalized into structured

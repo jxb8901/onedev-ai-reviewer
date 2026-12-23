@@ -1825,6 +1825,13 @@ def _emit_review_side_channel(
                 manifest.content_digest,
             )
         )
+        if report.rule_digest:
+            sys.stderr.write(
+                "supplied_rules={0} rule_digest={1}\n".format(
+                    len(report.supplied_rule_ids),
+                    report.rule_digest,
+                )
+            )
         for skip in manifest.skipped:
             est = (
                 str(skip.estimated_bytes)
