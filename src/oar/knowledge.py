@@ -361,6 +361,7 @@ def estimate_review_overhead_bytes(
     review: ReviewInput,
     *,
     framing_pad_bytes: Optional[int] = None,
+    extra_system: str = "",
 ) -> int:
     """Non-knowledge prompt size via the same serializer as the engine.
 
@@ -369,7 +370,7 @@ def estimate_review_overhead_bytes(
     """
     del framing_pad_bytes
     try:
-        return measure_prompt_bytes(review, ())
+        return measure_prompt_bytes(review, (), extra_system)
     except ValueError as exc:
         raise KnowledgeError("cannot measure review prompt overhead") from exc
 
@@ -701,6 +702,7 @@ class FileKnowledgeProvider:
 
     spec: KnowledgeSpec
     budget: ContextBudget = field(default_factory=ContextBudget)
+    extra_system: str = ""
     _last_manifest: Optional[KnowledgeManifest] = field(
         default=None, init=False, repr=False
     )
@@ -775,7 +777,9 @@ class FileKnowledgeProvider:
             candidate = tuple(selected_items) + (item,)
             if review is not None:
                 try:
-                    prompt_bytes = measure_prompt_bytes(review, candidate)
+                    prompt_bytes = measure_prompt_bytes(
+                        review, candidate, self.extra_system
+                    )
                 except ValueError:
                     return False
                 return prompt_fits_context(
@@ -832,13 +836,14 @@ class FileKnowledgeProvider:
                         try:
                             candidate = tuple(selected_items) + (item,)
                             estimated_input = measure_prompt_bytes(
-                                review, candidate
+                                review, candidate, self.extra_system
                             )
                             estimated_mandatory = measure_prompt_bytes(
                                 review,
                                 tuple(
                                     k for k in candidate if k.mandatory
                                 ),
+                                self.extra_system,
                             )
                         except ValueError:
                             estimated_input = None
@@ -887,7 +892,9 @@ class FileKnowledgeProvider:
         prompt_bytes: Optional[int] = None
         if review is not None:
             try:
-                prompt_bytes = measure_prompt_bytes(review, prompt_items)
+                prompt_bytes = measure_prompt_bytes(
+                    review, prompt_items, self.extra_system
+                )
             except ValueError as exc:
                 raise KnowledgeError(
                     "selected knowledge is not encodable in the prompt",
@@ -906,6 +913,7 @@ class FileKnowledgeProvider:
                     mandatory_bytes = measure_prompt_bytes(
                         review,
                         tuple(k for k in prompt_items if k.mandatory),
+                        self.extra_system,
                     )
                 except ValueError:
                     mandatory_bytes = None

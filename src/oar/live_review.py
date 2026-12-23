@@ -707,8 +707,10 @@ def resolve_verified_review_input(
     return review
 
 
-def _build_knowledge_provider(knowledge, selected, skills=None):
-    # type: (KnowledgeConfig, SelectedModel, Optional[SkillsConfig]) -> Optional[object]
+def _build_knowledge_provider(
+    knowledge, selected, skills=None, extra_system=""
+):
+    # type: (KnowledgeConfig, SelectedModel, Optional[SkillsConfig], str) -> Optional[object]
     from oar.config import unified_reserve_for
 
     reserve = unified_reserve_for(selected.model, knowledge)
@@ -721,6 +723,7 @@ def _build_knowledge_provider(knowledge, selected, skills=None):
         server_context_limit=selected.model.server_context_limit,
         safety_margin_ratio=selected.model.safety_margin_ratio,
     )
+    extra = extra_system or ""
     knowledge_provider = None  # type: Optional[FileKnowledgeProvider]
     if knowledge.root is not None:
         spec = KnowledgeSpec(
@@ -730,7 +733,9 @@ def _build_knowledge_provider(knowledge, selected, skills=None):
             max_file_bytes=knowledge.max_file_bytes,
             max_total_bytes=knowledge.max_total_bytes,
         )
-        knowledge_provider = FileKnowledgeProvider(spec=spec, budget=budget)
+        knowledge_provider = FileKnowledgeProvider(
+            spec=spec, budget=budget, extra_system=extra
+        )
     skill_provider = None  # type: Optional[SkillKnowledgeProvider]
     if skills is not None and skills.roots:
         skill_provider = SkillKnowledgeProvider(
@@ -743,6 +748,7 @@ def _build_knowledge_provider(knowledge, selected, skills=None):
                 max_total_bytes=skills.max_total_bytes,
             ),
             budget=budget,
+            extra_system=extra,
         )
     if knowledge_provider is None:
         return skill_provider
@@ -772,6 +778,7 @@ def run_live_review(
     adapters=None,  # type: Optional[LiveReviewAdapters]
     run_id="",  # type: str
     debug=False,  # type: bool
+    extra_system="",  # type: str
 ):
     # type: (...) -> ReviewReport
     """Run one live advisory review. Dry-run unless ``publish`` is True."""
@@ -826,6 +833,7 @@ def run_live_review(
             run_id=run_id,
             known_secrets=known_secrets,
             debug=bool(debug),
+            extra_system=extra_system or "",
         )
     finally:
         _ACTIVE_CAUSE_SECRETS = previous_secrets
@@ -852,6 +860,7 @@ def _run_live_review_body(
     run_id="",  # type: str
     known_secrets=(),  # type: Tuple[str, ...]
     debug=False,  # type: bool
+    extra_system="",  # type: str
 ):
     # type: (...) -> ReviewReport
     env = os.environ if environ is None else environ
@@ -1010,7 +1019,12 @@ def _run_live_review_body(
     try:
         if skills is None:
             skills = getattr(config, "skills", None)
-        provider = _build_knowledge_provider(knowledge, selected, skills)
+        provider = _build_knowledge_provider(
+            knowledge,
+            selected,
+            skills,
+            extra_system=extra_system or "",
+        )
     except (KnowledgeError, SkillError, ConfigError, ValueError, OSError) as exc:
         raise LiveReviewError(
             "knowledge setup failed ({0})".format(_format_cause(exc)),
@@ -1059,6 +1073,7 @@ def _run_live_review_body(
         safety_margin_ratio=selected.model.safety_margin_ratio,
         known_secrets=tuple(known_secrets),
         debug=bool(debug),
+        extra_system=extra_system or "",
     )
     return engine.run(
         review,

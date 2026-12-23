@@ -32,9 +32,10 @@ File bodies are read with a hard byte cap; oversized content is
 Conservative planning without a tokenizer (same assumption as the
 review engine: up to one token per byte). When a review is in scope,
 selection uses the **same serialized prompt measurement**
-(`measure_prompt_bytes`) and the same
-`output_reserve_tokens` + `safety_margin_tokens` as the engine, so
-optional items are omitted before an aggregate prompt rejection.
+(`measure_prompt_bytes`, including trusted operator instructions) and
+the same `output_reserve_tokens` + `safety_margin_tokens` as the
+engine, so optional items are omitted before an aggregate prompt
+rejection.
 
 Standalone `knowledge-load` (no review) uses:
 
@@ -105,8 +106,9 @@ selected/skipped counts on stderr.
 
 - Skill directories, catalog metadata and the supply manifest are
   documented in [skills.md](skills.md) (#48). Legacy file lists remain
-  supported. Profile selection is #37; in-review retrieval is #55.
-- No profile-based or AI-assisted selection (later roadmap).
+  supported. Profile selection of skill roots and IDs is #37; in-review
+  retrieval is #55.
+- No AI-assisted selection.
 - No knowledge suggestions publication (structured suggestions are
   OAR-08 schema / later publisher work).
 - Context limit and token estimates are unverified against real

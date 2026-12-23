@@ -1077,6 +1077,7 @@ class SkillKnowledgeProvider:
 
     spec: SkillSpec
     budget: ContextBudget = field(default_factory=ContextBudget)
+    extra_system: str = ""
     _last_manifest: Optional[SkillManifest] = field(default=None, init=False, repr=False)
     _catalog: Optional[SkillCatalog] = field(default=None, init=False, repr=False)
     _items: Tuple[KnowledgeItem, ...] = field(default=(), init=False, repr=False)
@@ -1130,7 +1131,9 @@ class SkillKnowledgeProvider:
             candidate = tuple(selected_items) + (item,)
             if review is not None:
                 try:
-                    prompt_bytes = measure_prompt_bytes(review, candidate)
+                    prompt_bytes = measure_prompt_bytes(
+                        review, candidate, self.extra_system
+                    )
                 except ValueError:
                     return False
                 return prompt_fits_context(
@@ -1201,10 +1204,13 @@ class SkillKnowledgeProvider:
                     if review is not None:
                         try:
                             candidate = tuple(selected_items) + (item,)
-                            estimated_input = measure_prompt_bytes(review, candidate)
+                            estimated_input = measure_prompt_bytes(
+                                review, candidate, self.extra_system
+                            )
                             estimated_mandatory = measure_prompt_bytes(
                                 review,
                                 tuple(k for k in candidate if k.mandatory),
+                                self.extra_system,
                             )
                         except ValueError:
                             estimated_input = None
@@ -1481,7 +1487,9 @@ class SkillKnowledgeProvider:
         prompt_bytes = None  # type: Optional[int]
         if review is not None:
             try:
-                prompt_bytes = measure_prompt_bytes(review, tuple(selected_items))
+                prompt_bytes = measure_prompt_bytes(
+                    review, tuple(selected_items), self.extra_system
+                )
             except ValueError as exc:
                 raise SkillError(
                     "selected skills are not encodable in the prompt",

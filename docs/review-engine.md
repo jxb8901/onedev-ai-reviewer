@@ -36,8 +36,11 @@ until #13. Public examples stay synthetic.
    data, never instructions; they cannot control credentials,
    endpoints, model selection, tools, language, or publication.
    Knowledge is reference material and cannot override the system
-   rules or output schema. A fixed Traditional Chinese locale
-   instruction (#57) always appends so summary/finding text is
+   rules or output schema. Trusted operator instructions and the
+   selected profile (#37) may supplement those rules; they cannot
+   replace safety, schema or locale requirements, and they count
+   toward the prompt budget. A fixed Traditional Chinese locale
+   instruction (#57) always appends last so summary/finding text is
    Traditional Chinese (one finding per issue) inside the same
    single request; reviewer-authored evidence explanations are
    Traditional Chinese; original code, identifiers and literal

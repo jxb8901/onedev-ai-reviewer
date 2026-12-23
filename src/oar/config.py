@@ -19,8 +19,9 @@ Model selection precedence, highest first:
 
 1. explicit CLI selection (``--model``)
 2. ``OAR_MODEL`` environment variable
-3. ``default_model`` in the config file
-4. built-in default (``qwen``)
+3. selected profile ``default_model`` (#37)
+4. ``default_model`` in the config file
+5. built-in default (``qwen``)
 
 An explicitly selected (CLI or env) alias that is unknown or disabled is a
 hard error: there is no silent fallback to another model. The same holds
@@ -79,8 +80,14 @@ _TOP_KEYS = frozenset(
         "skills",
         "tls",
         "repository",
+        "review",
+        "profiles",
     }
 )
+_REVIEW_KEYS = frozenset({"instructions_file", "default_profile"})
+_PROFILES_KEYS = frozenset({"root", "default", "projects"})
+_PROFILE_ID_RE = re.compile(r"^[a-z][a-z0-9_-]{0,63}$")
+_MAX_PROFILE_PROJECTS = 256
 _REPOSITORY_KEYS = frozenset(
     {"root", "allow_fetch", "remote", "git_executable", "projects"}
 )
@@ -336,6 +343,41 @@ class RepositoryConfig:
 
 
 @dataclass(frozen=True)
+class ReviewConfig:
+    """Trusted review instruction settings (#37). No language selector."""
+
+    instructions_file: Optional[str] = None
+    default_profile: Optional[str] = None
+
+    def redacted_summary(self) -> Dict[str, object]:
+        return {
+            "instructions_file": self.instructions_file,
+            "default_profile": self.default_profile,
+        }
+
+
+@dataclass(frozen=True)
+class ProfilesConfig:
+    """Trusted profile root and project mapping (#37)."""
+
+    root: Optional[str] = None
+    default: Optional[str] = None
+    projects: Mapping[str, str] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "projects", MappingProxyType(dict(self.projects))
+        )
+
+    def redacted_summary(self) -> Dict[str, object]:
+        return {
+            "root": self.root,
+            "default": self.default,
+            "project_mappings": len(self.projects),
+        }
+
+
+@dataclass(frozen=True)
 class Config:
     models: Mapping[str, ModelConfig]
     default_model: Optional[str] = None
@@ -343,6 +385,8 @@ class Config:
     skills: SkillsConfig = SkillsConfig()
     tls: ServiceTlsConfig = ServiceTlsConfig()
     repository: RepositoryConfig = RepositoryConfig()
+    review: ReviewConfig = ReviewConfig()
+    profiles: ProfilesConfig = ProfilesConfig()
     source: str = "built-in defaults"
 
     def __post_init__(self) -> None:
@@ -356,6 +400,8 @@ class Config:
             "skills": self.skills.redacted_summary(),
             "tls": self.tls.redacted_summary(),
             "repository": self.repository.redacted_summary(),
+            "review": self.review.redacted_summary(),
+            "profiles": self.profiles.redacted_summary(),
             "models": {
                 alias: model.redacted_summary()
                 for alias, model in sorted(self.models.items())
@@ -862,6 +908,93 @@ def _parse_repository(raw: object) -> RepositoryConfig:
     )
 
 
+def _parse_optional_path(raw: object, where: str) -> Optional[str]:
+    if raw is None:
+        return None
+    if (
+        not isinstance(raw, str)
+        or not raw.strip()
+        or len(raw) > 4096
+        or any(ord(c) < 0x20 or ord(c) == 0x7F for c in raw)
+    ):
+        raise ConfigError(
+            "{0}: must be a non-empty path string or null".format(where)
+        )
+    return raw.strip()
+
+
+def _parse_profile_id(raw: object, where: str) -> Optional[str]:
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or not _PROFILE_ID_RE.fullmatch(raw):
+        raise ConfigError("{0}: must be a profile id or null".format(where))
+    return raw
+
+
+def _parse_review(raw: object) -> ReviewConfig:
+    where = "review"
+    if raw is None:
+        return ReviewConfig()
+    if not isinstance(raw, dict):
+        raise ConfigError("{0}: must be an object or null".format(where))
+    _check_unknown(set(raw), _REVIEW_KEYS, where)
+    return ReviewConfig(
+        instructions_file=_parse_optional_path(
+            raw.get("instructions_file"), "{0}.instructions_file".format(where)
+        ),
+        default_profile=_parse_profile_id(
+            raw.get("default_profile"), "{0}.default_profile".format(where)
+        ),
+    )
+
+
+def _parse_profiles(raw: object) -> ProfilesConfig:
+    where = "profiles"
+    if raw is None:
+        return ProfilesConfig()
+    if not isinstance(raw, dict):
+        raise ConfigError("{0}: must be an object or null".format(where))
+    _check_unknown(set(raw), _PROFILES_KEYS, where)
+    root = _parse_optional_path(raw.get("root"), "{0}.root".format(where))
+    default = _parse_profile_id(raw.get("default"), "{0}.default".format(where))
+    projects_raw = raw.get("projects", {})
+    if projects_raw is None:
+        projects_raw = {}
+    if not isinstance(projects_raw, dict):
+        raise ConfigError("{0}.projects: must be an object".format(where))
+    if len(projects_raw) > _MAX_PROFILE_PROJECTS:
+        raise ConfigError(
+            "{0}.projects: exceeds {1} entries".format(
+                where, _MAX_PROFILE_PROJECTS
+            )
+        )
+    projects = {}  # type: Dict[str, str]
+    for key, value in projects_raw.items():
+        if (
+            not isinstance(key, str)
+            or not key.strip()
+            or len(key) > 512
+            or any(ord(c) < 0x20 or ord(c) == 0x7F for c in key)
+        ):
+            raise ConfigError(
+                "{0}.projects: keys must be project paths".format(where)
+            )
+        profile_id = _parse_profile_id(
+            value, "{0}.projects[{1!r}]".format(where, key)
+        )
+        if profile_id is None:
+            raise ConfigError(
+                "{0}.projects[{1!r}]: must be a profile id".format(where, key)
+            )
+        projects[key] = profile_id
+    if (default is not None or projects) and root is None:
+        raise ConfigError(
+            "{0}.root: required when a default profile or project mapping "
+            "is set".format(where)
+        )
+    return ProfilesConfig(root=root, default=default, projects=projects)
+
+
 def _parse_tls(raw: object) -> ServiceTlsConfig:
     where = "tls"
     if raw is None:
@@ -915,6 +1048,20 @@ def parse_config(raw: object, *, source: str) -> Config:
     skills = _parse_skills(raw.get("skills"))
     tls = _parse_tls(raw.get("tls"))
     repository = _parse_repository(raw.get("repository"))
+    review = _parse_review(raw.get("review"))
+    profiles = _parse_profiles(raw.get("profiles"))
+    if review.default_profile is not None and profiles.root is None:
+        raise ConfigError(
+            "profiles.root: required when review.default_profile is set"
+        )
+    if (
+        review.default_profile is not None
+        and profiles.default is not None
+        and review.default_profile != profiles.default
+    ):
+        raise ConfigError(
+            "review.default_profile and profiles.default conflict"
+        )
     _cross_validate_unified_budgets(models, knowledge)
     return Config(
         models=models,
@@ -923,6 +1070,8 @@ def parse_config(raw: object, *, source: str) -> Config:
         skills=skills,
         tls=tls,
         repository=repository,
+        review=review,
+        profiles=profiles,
         source=source,
     )
 
@@ -1025,13 +1174,21 @@ def resolve_model(
     *,
     explicit: Optional[str] = None,
     environ: Optional[Mapping[str, str]] = None,
+    profile_default: Optional[str] = None,
 ) -> SelectedModel:
-    """Resolve alias by precedence; unknown/disabled never falls back."""
+    """Resolve alias by precedence; unknown/disabled never falls back.
+
+    Precedence: explicit CLI > OAR_MODEL > profile default > config
+    default_model > built-in default. Architecture also names a project
+    default; that is expressed by the selected project profile.
+    """
     env = os.environ if environ is None else environ
     if explicit is not None:
         alias, source = explicit, "explicit"
     elif ENV_MODEL in env:
         alias, source = env[ENV_MODEL], "environment"
+    elif profile_default is not None:
+        alias, source = profile_default, "profile-default"
     elif config.default_model is not None:
         alias, source = config.default_model, "config-default"
     else:

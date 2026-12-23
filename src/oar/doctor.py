@@ -162,6 +162,12 @@ def check_config(
         _ = environ  # reserved; CLI patches os.environ for tests
         config = load_config(config_path)
         selected = resolve_model(config, explicit=explicit_model)
+        from oar.profiles import ProfileError, validate_configured_profiles
+
+        try:
+            validate_configured_profiles(config)
+        except ProfileError as exc:
+            raise ConfigError(str(exc)) from exc
     except ConfigError as exc:
         return (
             CheckResult("config", False, f"invalid config: {exc}"),
