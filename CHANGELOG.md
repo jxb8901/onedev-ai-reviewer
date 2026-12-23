@@ -11,7 +11,8 @@ explicit `none` / `json` / `native` protocols, allowlisted registry,
 strict arguments, cumulative call/tool/token/time/result bounds,
 duplicate detection, cancellation, final-response reserve, and
 fail-closed protocol mismatch. Review follow-up clamps each request
-`max_tokens` to the remaining cumulative and context budget, accounts
+`max_tokens` to the trusted model output cap, caller cap, remaining
+cumulative budget and context cap, accounts
 missing usage with the sent cap, reserves final capacity before tools,
 rechecks cancellation and deadlines around completions and handlers,
 includes native schemas in the input estimate, rejects explicit

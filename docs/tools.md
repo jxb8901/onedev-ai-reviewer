@@ -51,8 +51,10 @@ Each tool-enabled run enforces:
 
 - per-request adaptive context budget when budget settings are supplied
 - serialized native tool schemas and request framing in the input estimate
-- an explicit request `max_tokens` clamped to the remaining cumulative
-  output budget and the context output reserve
+- an explicit request `max_tokens` clamped to
+  `min(model max_output_tokens, caller cap, cumulative remaining, context cap)`
+- tool protocols require a trusted model output cap from config or the
+  controller constructor; they do not fall back to the cumulative budget
 - cumulative LLM calls, tool calls, rounds, time, input tokens and
   output tokens, using the sent `max_tokens` cap when usage is missing
 - a reserved final LLM call and output capacity **before** tools execute

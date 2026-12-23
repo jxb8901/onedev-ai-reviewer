@@ -68,9 +68,10 @@ def _response(
 class ScriptedClient(object):
     mode = "mock"
 
-    def __init__(self, responses):
+    def __init__(self, responses, max_output_tokens=16000):
         self._responses = list(responses)
         self.requests = []
+        self._config = type("Cfg", (), {"max_output_tokens": max_output_tokens})()
 
     def complete(self, request):
         self.requests.append(request)
@@ -551,6 +552,59 @@ class ToolControllerTests(unittest.TestCase):
                     limits=limits,
                 ).run("qwen", (Message("user", "x"),))
                 self.assertEqual(omitted.requests[0].max_tokens, 100)
+
+    def test_omitted_max_tokens_uses_model_cap_across_two_turns(self):
+        for protocol in (PROTOCOL_JSON, PROTOCOL_NATIVE):
+            with self.subTest(protocol=protocol):
+                if protocol == PROTOCOL_JSON:
+                    first = _response(
+                        json.dumps(
+                            {"name": "echo_nonce", "arguments": {"nonce": "n1"}}
+                        ),
+                        usage=Usage(),
+                    )
+                else:
+                    first = _response(
+                        "",
+                        finish_reason="tool_calls",
+                        tool_calls=(_native_call(),),
+                        usage=Usage(),
+                    )
+                client = ScriptedClient(
+                    [first, _response("done", usage=Usage())],
+                    max_output_tokens=4096,
+                )
+                result = ToolController(
+                    client,
+                    protocol=protocol,
+                    registry=_echo_registry(),
+                ).run("qwen", (Message("user", "x"),))
+                self.assertEqual(result.llm_calls, 2)
+                self.assertEqual(result.response.content, "done")
+                self.assertEqual(client.requests[0].max_tokens, 4096)
+                self.assertEqual(client.requests[1].max_tokens, 4096)
+
+    def test_caller_cap_above_model_cap_is_clamped(self):
+        for protocol in (PROTOCOL_JSON, PROTOCOL_NATIVE):
+            with self.subTest(protocol=protocol):
+                client = ScriptedClient(
+                    [_response("done")], max_output_tokens=4096
+                )
+                ToolController(
+                    client,
+                    protocol=protocol,
+                    registry=_echo_registry(),
+                ).run("qwen", (Message("user", "x"),), max_tokens=8000)
+                self.assertEqual(client.requests[0].max_tokens, 4096)
+
+    def test_protocol_none_does_not_require_model_cap(self):
+        client = ScriptedClient([_response("plain")])
+        del client._config
+        result = ToolController(client, protocol=PROTOCOL_NONE).run(
+            "qwen", (Message("user", "x"),), max_tokens=None
+        )
+        self.assertEqual(result.protocol, PROTOCOL_NONE)
+        self.assertIsNone(client.requests[0].max_tokens)
 
     def test_missing_usage_accounts_sent_cap(self):
         for protocol in (PROTOCOL_JSON, PROTOCOL_NATIVE):

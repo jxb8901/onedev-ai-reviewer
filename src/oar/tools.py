@@ -456,12 +456,19 @@ class ToolController(object):
         cancel_check=None,  # type: Optional[Callable[[], bool]]
         clock=None,  # type: Optional[Callable[[], float]]
         include_reasoning=False,  # type: bool
+        model_max_output_tokens=None,  # type: Optional[int]
     ):
         # type: (...) -> None
         if protocol not in PROTOCOLS:
             raise ValueError("unsupported tool protocol")
         if not isinstance(include_reasoning, bool):
             raise ValueError("include_reasoning must be a boolean")
+        if model_max_output_tokens is not None and (
+            isinstance(model_max_output_tokens, bool)
+            or not isinstance(model_max_output_tokens, int)
+            or model_max_output_tokens <= 0
+        ):
+            raise ValueError("model_max_output_tokens must be a positive integer")
         self._llm = llm
         self._protocol = protocol
         self._registry = registry if registry is not None else ToolRegistry()
@@ -471,6 +478,7 @@ class ToolController(object):
         self._clock = clock if clock is not None else time.monotonic
         # Continuation stays off until per-alias verification (#30/#56).
         self._include_reasoning = include_reasoning
+        self._model_max_output_tokens = model_max_output_tokens
 
     @property
     def protocol(self):
@@ -519,6 +527,15 @@ class ToolController(object):
                 tool_calls=0,
             )
 
+        model_cap = self._resolve_model_output_cap()
+        if model_cap is None:
+            raise ToolControllerError(
+                "tool protocol requires a trusted model output cap",
+                status=ExecutionStatus.FAILED,
+                reason="missing_model_output_cap",
+                protocol=self._protocol,
+            )
+
         started = self._clock()
         llm_calls = 0
         tool_calls = 0
@@ -546,7 +563,7 @@ class ToolController(object):
             remaining_output = (
                 self._limits.max_cumulative_output_tokens - output_used
             )
-            send_max = remaining_output
+            send_max = min(model_cap, remaining_output)
             if max_tokens is not None:
                 send_max = min(send_max, max_tokens)
             if send_max <= 0:
@@ -725,6 +742,20 @@ class ToolController(object):
                 tool_calls=tool_calls,
                 tool_names=tuple(executed_names),
             )
+
+    def _resolve_model_output_cap(self):
+        # type: () -> Optional[int]
+        if self._model_max_output_tokens is not None:
+            return self._model_max_output_tokens
+        config = getattr(self._llm, "_config", None)
+        value = getattr(config, "max_output_tokens", None) if config is not None else None
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, int)
+            or value <= 0
+        ):
+            return None
+        return value
 
     def _build_request(
         self,
