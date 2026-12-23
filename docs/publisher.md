@@ -26,7 +26,8 @@ CLI subcommand yet (see Limitations), and no built-in live transport.
   (`oar.result`) values; legacy engine severity names map onto them.
 - Summary and numbered findings. Each finding is an independent
   Markdown block with blank lines before/after, separating severity,
-  file/line, evidence and recommendation.
+  file/line, evidence and a neutral **問題及建議** section that
+  preserves the issue description and any suggested correction.
 - An idempotency marker (visible line plus an HTML comment):
   `oar-review:v1 source=<sha> target=<sha> digest=<…>` — the run ID
   itself is never embedded (only its digest), so a secret-bearing run

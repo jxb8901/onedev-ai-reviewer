@@ -37,7 +37,10 @@ until #13. Public examples stay synthetic.
    rules or output schema. A fixed Traditional Chinese locale
    instruction (#57) always appends so summary/finding text is
    Traditional Chinese (one finding per issue) inside the same
-   single request; original code and identifiers stay unchanged;
+   single request; reviewer-authored evidence explanations are
+   Traditional Chinese; original code, identifiers and literal
+   source excerpts stay unchanged; finding messages state the
+   problem and, where supported, a concise correction;
    JSON keys/enums stay English. There is no language config or
    `--language` flag. `measure_prompt_bytes` includes the
    instruction. Stderr discloses `review_text: zh-TW Chinese only`.

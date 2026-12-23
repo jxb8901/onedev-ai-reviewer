@@ -6,8 +6,9 @@ configuration, CLI flag, locale selection, bilingual mode, or other
 language. Canonical JSON schema keys/enums, paths, SHAs, evidence
 structure and the publication marker stay English/unchanged. Summary
 and finding string fields are Traditional Chinese in one LLM request
-(one finding per issue; no translation call). Original code,
-identifiers, evidence literals and model names may remain as supplied.
+(one finding per issue; no translation call). Reviewer-authored
+evidence explanations are Traditional Chinese. Original code,
+identifiers, literal source excerpts and model names stay as supplied.
 """
 
 from typing import Dict, Mapping
@@ -15,13 +16,20 @@ from typing import Dict, Mapping
 # Trusted; never PR-controlled. Always appended to the reviewer system prompt.
 CHINESE_LOCALE_INSTRUCTION = (
     "Write the JSON summary and each finding message in Traditional "
-    "Chinese (zh-TW). Keep original code snippets, identifiers, paths "
-    "and evidence literals unchanged; do not translate code or rewrite "
-    "identifiers. Do not add English translations, duplicated English "
-    "headings, a second language pass, or a translation request. "
-    "Keep every JSON key, severity enum value "
-    "(critical|major|minor|info), coverage enum value, path, line, "
-    "and identifier exactly as specified in English."
+    "Chinese (zh-TW). Each finding message must state the problem and, "
+    "when a reliable correction can be inferred, a concise actionable "
+    "recommendation, using this shape in the same message string: "
+    "問題：… then a blank line then 建議：…. If no reliable fix can "
+    "be inferred, say so honestly in Traditional Chinese and do not "
+    "invent a change. Write every reviewer-authored evidence "
+    "explanation in Traditional Chinese. Keep original code snippets, "
+    "identifiers, paths and literal source excerpts unchanged; do not "
+    "translate code or rewrite identifiers. Do not add English "
+    "translations of reviewer prose, duplicated English headings, a "
+    "second language pass, or a translation request. Keep every JSON "
+    "key, severity enum value (critical|major|minor|info), coverage "
+    "enum value, path, line, and identifier exactly as specified in "
+    "English."
 )
 
 # Compatibility alias for the previous bilingual instruction name.
@@ -67,7 +75,7 @@ _MARKDOWN = {
     "finding_heading": "#### {index}.",
     "severity_label": "**嚴重程度：** {label}",
     "location_label": "**位置：** {location}",
-    "recommendation_label": "**處理建議：**",
+    "recommendation_label": "**問題及建議：**",
     "no_summary": "（未記錄摘要）",
     "no_findings": "針對所審閱的差異未報告發現項。",
     "findings_none": "無",

@@ -112,7 +112,7 @@ def make_report(**overrides):
                 severity="major",
                 path="app.py",
                 line=1,
-                message="合成問題",
+                message="問題：合成缺陷\n\n建議：修正該缺陷",
                 evidence="print(1)",
             ),
         ),
@@ -141,6 +141,10 @@ class FixedChinesePromptTests(unittest.TestCase):
         system = system_prompt_for(_SYSTEM_PROMPT)
         self.assertTrue(system.startswith(_SYSTEM_PROMPT))
         self.assertIn(CHINESE_LOCALE_INSTRUCTION, system)
+        self.assertIn("reviewer-authored evidence", system)
+        self.assertIn("literal source excerpts unchanged", system)
+        self.assertIn("問題：", system)
+        self.assertIn("建議：", system)
         self.assertNotIn("paired bilingual text", system)
         self.assertGreater(len(system), len(_SYSTEM_PROMPT))
         base_only = len(_SYSTEM_PROMPT.encode("utf-8"))
@@ -193,7 +197,10 @@ class FixedChineseMarkdownTests(unittest.TestCase):
         self.assertIn("**合計 token：** 2", text)
         self.assertIn("**評審耗時：** 1.250 秒", text)
         self.assertIn("**證據：**", text)
-        self.assertIn("**處理建議：**", text)
+        self.assertIn("**問題及建議：**", text)
+        self.assertNotIn("**處理建議：**", text)
+        self.assertIn("問題：合成缺陷", text)
+        self.assertIn("建議：修正該缺陷", text)
         self.assertIn("print(1)", text)
         self.assertIn("oar-review:v1", text)
         self.assertIn(SOURCE, text)
@@ -223,7 +230,7 @@ class FixedChineseMarkdownTests(unittest.TestCase):
                 severity="minor",
                 path="app.py",
                 line=i,
-                message="問題 {0}".format(i),
+                message="問題：缺陷 {0}\n\n建議：修正缺陷 {0}".format(i),
                 evidence="code_{0} = {0}".format(i),
             )
             for i in range(1, 5)
@@ -235,9 +242,10 @@ class FixedChineseMarkdownTests(unittest.TestCase):
         self.assertEqual(len(blocks), 4)
         for index, block in enumerate(blocks, start=1):
             self.assertTrue(block.startswith("#### {0}.".format(index)))
-            self.assertIn("問題 {0}".format(index), block)
+            self.assertIn("問題：缺陷 {0}".format(index), block)
+            self.assertIn("建議：修正缺陷 {0}".format(index), block)
             self.assertIn("code_{0} = {0}".format(index), block)
-            self.assertNotIn("問題 {0}".format(index + 1), block)
+            self.assertNotIn("問題：缺陷 {0}".format(index + 1), block)
         self.assertIn("\n\n#### 2.\n\n", many)
         self.assertIn("\n\n#### 4.\n\n", many)
 
@@ -261,6 +269,52 @@ class FixedChineseMarkdownTests(unittest.TestCase):
         self.assertIn("第一段建議\n\n第二段建議", text)
         self.assertIn("def helper():\n    return `x`\n", text)
         self.assertNotIn("第一段摘要 第二段摘要", text)
+
+    def test_mixed_chinese_explanation_and_original_english_code(self):
+        report = make_report(
+            findings=(
+                Finding(
+                    severity="major",
+                    path="app.py",
+                    line=8,
+                    message=(
+                        "問題：重試分支可能重複執行\n\n"
+                        "建議：在重試前加入已處理標記"
+                    ),
+                    evidence=(
+                        "重試路徑可能執行兩次。\n"
+                        "if retry:\n"
+                        "    retry_request()\n"
+                    ),
+                ),
+            ),
+        )
+        text = render_markdown(report)
+        self.assertIn("問題：重試分支可能重複執行", text)
+        self.assertIn("建議：在重試前加入已處理標記", text)
+        self.assertIn("重試路徑可能執行兩次。", text)
+        self.assertIn("if retry:\n    retry_request()\n", text)
+        self.assertIn("**問題及建議：**", text)
+
+    def test_honest_no_fix_explanation_is_preserved(self):
+        report = make_report(
+            findings=(
+                Finding(
+                    severity="minor",
+                    path="app.py",
+                    line=3,
+                    message=(
+                        "問題：現有差異不足以推斷可靠修正\n\n"
+                        "建議：目前無法推斷可靠修正，需人工判斷"
+                    ),
+                    evidence="value = compute()\n",
+                ),
+            ),
+        )
+        text = render_markdown(report)
+        self.assertIn("問題：現有差異不足以推斷可靠修正", text)
+        self.assertIn("建議：目前無法推斷可靠修正，需人工判斷", text)
+        self.assertIn("value = compute()", text)
 
     def test_markdown_special_characters_escaped_in_prose(self):
         report = make_report(

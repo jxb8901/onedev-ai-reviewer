@@ -99,9 +99,11 @@ Optional `knowledge` object (when present):
 There is **no** `review.language` setting and **no** `--language` flag.
 Every human-facing review is fixed Traditional Chinese via one trusted
 system instruction and one LLM request. Built-in Markdown headings,
-verdict/severity labels, evidence labels, recommendations and the
-advisory notice are Traditional Chinese. Original code, identifiers,
-evidence literals and model names stay as supplied. Existing configs
+verdict/severity labels, evidence labels, problem/recommendation text
+and the advisory notice are Traditional Chinese. Finding messages ask
+for the issue and, where supported, a concise correction. Reviewer-
+authored evidence explanations are Traditional Chinese. Original code,
+identifiers, literal source excerpts and model names stay as supplied. Existing configs
 need no new keys (`review` is rejected as unknown). Stderr discloses
 `review_text: zh-TW Chinese only`. Bounds and safety guards are
 unchanged. Canonical JSON enums, paths, SHAs, publication marker and
