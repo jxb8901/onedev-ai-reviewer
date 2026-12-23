@@ -34,6 +34,14 @@ error or live-LLM unverified. Live probe success ≠ contract acceptance.
 
 Capability/limits probes never run during `oar review`.
 
+### Tool controller (#54)
+
+| Observation | Likely cause | What to do |
+|---|---|---|
+| Live/mock review still one LLM call | Expected | Review protocol stays `none`; native mode is not enabled |
+| Synthetic native/JSON tests pass | Controller fixtures only | Not live alias evidence; run #30 probes separately |
+| Multi-turn review tools not offered | #55 not delivered; live protocol disabled | Do not add ad-hoc tools or switch protocol |
+
 ## Review engine
 
 | Observation | Likely cause | What to do |

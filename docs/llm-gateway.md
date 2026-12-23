@@ -39,7 +39,10 @@ A response is a success only when **all** of these hold:
 
 - HTTP status is 2xx (redirects are errors, never followed);
 - `finish_reason` is exactly `stop` — `length` is truncated, and
-  `content_filter`, `tool_calls` or any unknown reason is an error;
+  `content_filter`, `tool_calls` or any unknown reason is an error
+  on the single-shot path. The controller may opt in to
+  `tool_calls` only for an explicit native tool request (#54);
+  live review does not opt in;
 - content is non-empty;
 - the actual model and request ID are present — they are never
   fabricated from the request;
@@ -197,3 +200,11 @@ no `/models`) together with OneDev identity, Git diff, and publisher
 (#33). Claiming enterprise completion / response fields / real PR write
 success remains **#13 manual acceptance**; synthetic HTTP/Git E2E proves
 CLI wiring only.
+
+## Tool controller adapter support (#54)
+
+The same non-streaming adapter can serialize optional `tools` /
+`tool_choice` and assistant/`tool` continuation messages when the
+controller requests them. Default `complete()` still omits tools and
+still treats `finish_reason=tool_calls` as failure. Live review does
+not send tools. See [tools.md](tools.md).

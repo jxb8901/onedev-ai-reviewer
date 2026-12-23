@@ -1429,16 +1429,20 @@ class ReviewEngine:
             else _system_prompt_for_review()
         )
         try:
-            response = self._llm.complete(
-                ChatRequest(
-                    model=model,
-                    messages=(
-                        Message("system", system),
-                        Message("user", prompt),
-                    ),
-                    run_id=run_id,
-                )
+            # Shared controller (#54). Live/mock review stays single-shot:
+            # protocol none, no tools offered, one completion.
+            from oar.tools import LIVE_REVIEW_PROTOCOL, ToolController, ToolControllerError
+
+            controller = ToolController(self._llm, protocol=LIVE_REVIEW_PROTOCOL)
+            result = controller.run(
+                model=model,
+                messages=(
+                    Message("system", system),
+                    Message("user", prompt),
+                ),
+                run_id=run_id,
             )
+            response = result.response
             # Attribute access inside the try: malformed injected
             # responses normalize instead of escaping raw.
             actual = response.actual_model
@@ -1452,6 +1456,17 @@ class ReviewEngine:
                 # Known response value: redact from diagnostics even
                 # if a later stage echoes it in an exception.
                 session.add_redaction_context(prompts=(content,))
+        except ToolControllerError as exc:
+            raise ReviewError(
+                "tool controller failed ({0})".format(exc.reason or "error"),
+                stage=exc.stage or "tools",
+                status=exc.status,
+                finish_reason=exc.finish_reason,
+                http_status=exc.http_status,
+                actual_model=exc.actual_model,
+                request_id=exc.request_id,
+                model=model,
+            ) from exc
         except LLMError as exc:
             attribution.update(
                 actual_model=exc.actual_model,
