@@ -135,6 +135,45 @@ transport probe is **not** full gateway contract acceptance (#13). A blank
 `--model` is a clean CLI error (exit 2). See [install.md](install.md) and
 [troubleshooting.md](troubleshooting.md).
 
+## Capability and limits probes (#30)
+
+Opt-in only; never during review. Requires explicit `--model ALIAS` and
+trusted live credentials. No `/models` call, no streaming, no config
+mutation, no model switch.
+
+```sh
+oar doctor --model qwen --probe-capabilities --config "$OAR_CONFIG"
+oar doctor --model deepseek --probe-capabilities --json --config "$OAR_CONFIG"
+oar doctor --model qwen --probe-limits --config "$OAR_CONFIG" \
+  --limits-max-requests 2 --limits-max-input-tokens 4096 \
+  --limits-max-output-tokens 1024
+```
+
+Capability mode: synthetic short completion; harmless `echo_nonce` tool
+with a strict schema; native `tool_calls` ID/name/arguments; assistant
+message plus matching `tool` result; final nonce and finish reason.
+Explicit JSON fallback is a separate round trip with the same synthetic
+tool. Native unsupported does not imply JSON supported. Reasoning field
+presence/type is recorded without content. Missing usage stays unknown;
+zero only when reported. Auth, TLS, timeout, 429, 5xx, malformed or
+ambiguous responses are `unknown`, not `verified_unsupported`.
+
+Defaults (implementation review, not measured gateway capacity): 6
+requests, 8192 estimated cumulative input tokens, 4096 reserved
+cumulative output tokens, 60s/request, 180s total. Preflight reserve
+before each request; stop on exhaustion; no hidden retries.
+
+`--probe-limits` is a separate expensive mode and requires explicit
+operator caps. Configured server ceiling, server-reported limit and
+empirical usable input/output stay distinct. Long marker retrieval and
+oversized `max_tokens` checks run only when the operator sets those
+flags. Retrieval failure is not proof of truncation. Limits are never
+increased automatically.
+
+Human-readable summary on stdout by default; `--json` writes sanitized
+JSON on stdout and the summary on stderr. Diagnostics stay on stderr.
+Raw prompts, reasoning, tool payloads and credentials are not logged.
+
 ## CLI review vs live adapter (#33 / #13)
 
 Synthetic `oar review` (explicit SHAs + `--diff-file`) stays **mock-only**

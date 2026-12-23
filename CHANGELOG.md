@@ -4,6 +4,20 @@ All notable changes to OneDev AI Reviewer (OAR) are documented here.
 Public entries describe synthetic/mock capabilities only; live OneDev and
 gateway contracts remain unverified until internal probes succeed.
 
+## [0.2.0.dev1] — V0.2.0 Phase 0 capability probe
+
+Issue #30 (parent #47): opt-in `oar doctor --model ALIAS --probe-capabilities`
+and explicit `--probe-limits` with operator caps. Synthetic native tool
+and JSON fallback round trips, reasoning/usage capture without raw
+content, capability matrix (`verified_supported` / `verified_unsupported`
+/ `unknown`), bounded budgets, and no automatic review probes or config
+mutation. Review presentation remains the 0.1.0.dev2 Traditional Chinese
+output from #57. Matching
+[acceptance guide](docs/acceptance/0.2.0.dev1.md). Repository identity
+uses PEP 440 `0.2.0.dev1` for issue shorthand `0.2.0-dev1`. Live gateway
+and OneDev contracts are not claimed. Not a V0.1 gate. Does not allocate
+`0.1.0.devN`.
+
 ## [0.1.0.dev2] — development acceptance candidate
 
 Issue #57: human-facing review Markdown is Traditional Chinese only
