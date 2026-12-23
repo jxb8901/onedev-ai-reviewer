@@ -1,0 +1,1516 @@
+"""Trusted read-only skill registry, catalog and manifest (#48).
+
+Evolves OAR-10 Markdown knowledge into skill directories under operator
+roots. Each skill is ``SKILL.md`` plus optional JSON metadata and bounded
+Markdown references. Catalog metadata is stdlib JSON; this is not a claim
+of full Agent Skills compatibility.
+
+Mandatory skills and required references load deterministically. Optional
+skills may be selected by explicit IDs and/or simple path/import matching.
+Optional retrieval during review is deferred to #55/#54; this module
+records an API for later dynamic supplies without adding tools.
+
+No scripts, embeddings, vector DB, PR-controlled roots, or writes.
+Stdlib only; Python 3.6.8 compatible.
+"""
+
+from __future__ import print_function
+
+import errno
+import fnmatch
+import hashlib
+import json
+import os
+import re
+import stat
+from oar.compat import dataclass, field
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+
+from oar.knowledge import (
+    ContextBudget,
+    DEFAULT_MAX_FILE_BYTES,
+    KnowledgeError,
+    KnowledgeManifest,
+    KnowledgeSelection,
+    KnowledgeSkip,
+    estimate_bytes,
+    open_trusted_root,
+    read_trusted_relative_file,
+)
+from oar.reviewer import (
+    MAX_KNOWLEDGE_BYTES,
+    MAX_KNOWLEDGE_ITEMS,
+    MAX_KNOWLEDGE_NAME_CHARS,
+    KnowledgeItem,
+    ReviewInput,
+    digest_knowledge,
+    measure_prompt_bytes,
+    prompt_fits_context,
+)
+
+__all__ = [
+    "CATALOG_ITEM_NAME",
+    "CombinedKnowledgeManifest",
+    "CombinedKnowledgeProvider",
+    "MAX_CATALOG_SKILLS",
+    "MAX_SKILL_JSON_BYTES",
+    "SkillCatalog",
+    "SkillCatalogEntry",
+    "SkillError",
+    "SkillKnowledgeProvider",
+    "SkillManifest",
+    "SkillReference",
+    "SkillSpec",
+    "build_skill_catalog",
+    "manifest_to_summary",
+    "validate_skill_id",
+]
+
+CATALOG_ITEM_NAME = "skills/catalog.json"
+MAX_CATALOG_SKILLS = 64
+MAX_SKILL_JSON_BYTES = 16 * 1024
+MAX_TAGS = 16
+MAX_MATCH_PATTERNS = 32
+MAX_REFERENCES = 16
+MAX_RULE_IDS = 32
+MAX_DESCRIPTION_CHARS = 512
+SKILL_JSON_NAME = "skill.json"
+SKILL_MD_NAME = "SKILL.md"
+REFERENCES_DIR = "references"
+
+_ID_RE = re.compile(r"^[a-z][a-z0-9_-]{0,63}$")
+_IMPORT_RE_TMPL = r"(^|[^A-Za-z0-9_]){0}([^A-Za-z0-9_]|$)"
+_SKILL_JSON_KEYS = frozenset(
+    {
+        "id",
+        "description",
+        "tags",
+        "match",
+        "references",
+        "rule_ids",
+    }
+)
+_MATCH_KEYS = frozenset({"paths", "imports"})
+_REF_KEYS = frozenset({"id", "path", "required", "description"})
+
+
+class SkillError(KnowledgeError):
+    """Skill registry/load failure. Same incomplete/FAILED mapping as knowledge."""
+
+    def __init__(self, message, **kwargs):
+        if "stage" not in kwargs:
+            kwargs["stage"] = "skills"
+        super(SkillError, self).__init__(message, **kwargs)
+
+
+def validate_skill_id(value, *, what="skill id"):
+    # type: (object, str) -> str
+    if not isinstance(value, str) or not _ID_RE.fullmatch(value):
+        raise SkillError(
+            "{0} must match [a-z][a-z0-9_-]{{0,63}}".format(what),
+            stage="validate_id",
+        )
+    return value
+
+
+def _validate_rule_id(value):
+    # type: (object) -> str
+    if not isinstance(value, str) or not _ID_RE.fullmatch(value):
+        raise SkillError(
+            "rule id must match [a-z][a-z0-9_-]{0,63}",
+            stage="validate_id",
+        )
+    return value
+
+
+def _bounded_text(value, *, what, limit, allow_empty=False):
+    # type: (object, str, int, bool) -> str
+    if not isinstance(value, str):
+        raise SkillError("{0} must be a string".format(what), stage="catalog")
+    if not allow_empty and not value.strip():
+        raise SkillError("{0} must be non-empty".format(what), stage="catalog")
+    if len(value) > limit:
+        raise SkillError("{0} exceeds {1} characters".format(what, limit), stage="catalog")
+    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in value):
+        raise SkillError("{0} must not contain control characters".format(what), stage="catalog")
+    return value
+
+
+def validate_skill_relative_path(path, *, json_ok=False):
+    # type: (object, bool) -> str
+    if not isinstance(path, str) or path == "":
+        raise SkillError(
+            "path must be a non-empty skill-relative path",
+            stage="validate_path",
+        )
+    if "\0" in path or "\\" in path:
+        raise SkillError(
+            "path must not contain NUL or backslash separators",
+            stage="validate_path",
+            path=path if isinstance(path, str) else "",
+        )
+    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in path):
+        raise SkillError(
+            "path must not contain control characters",
+            stage="validate_path",
+            path=path,
+        )
+    if path.startswith("/") or path.startswith("~"):
+        raise SkillError("absolute paths are not allowed", stage="validate_path", path=path)
+    if len(path) >= 2 and path[1] == ":" and path[0].isalpha():
+        raise SkillError("absolute paths are not allowed", stage="validate_path", path=path)
+    if len(path) > MAX_KNOWLEDGE_NAME_CHARS:
+        raise SkillError(
+            "path exceeds the skill name bound",
+            stage="validate_path",
+            path=path,
+        )
+    parts = path.split("/")
+    if any(part == "" for part in parts):
+        raise SkillError("path contains empty segments", stage="validate_path", path=path)
+    if any(part in (".", "..") for part in parts):
+        raise SkillError("path traversal is not allowed", stage="validate_path", path=path)
+    final = parts[-1]
+    if json_ok and final == SKILL_JSON_NAME and len(parts) == 1:
+        return path
+    if not final.endswith(".md") or final == ".md":
+        raise SkillError(
+            "skill path must end with a .md filename",
+            stage="validate_path",
+            path=path,
+        )
+    return path
+
+
+@dataclass(frozen=True)
+class SkillReference:
+    id: str
+    path: str
+    required: bool
+    description: str = ""
+
+    def to_public_dict(self):
+        # type: () -> Dict[str, Any]
+        return {
+            "id": self.id,
+            "path": self.path,
+            "required": self.required,
+            "description": self.description,
+        }
+
+
+@dataclass(frozen=True)
+class SkillCatalogEntry:
+    id: str
+    root: str
+    directory: str
+    description: str
+    tags: Tuple[str, ...]
+    path_patterns: Tuple[str, ...]
+    import_patterns: Tuple[str, ...]
+    references: Tuple[SkillReference, ...]
+    rule_ids: Tuple[str, ...]
+    skill_md_sha256: str
+    skill_md_bytes: int
+
+    def to_public_dict(self):
+        # type: () -> Dict[str, Any]
+        return {
+            "id": self.id,
+            "root": self.root,
+            "directory": self.directory,
+            "description": self.description,
+            "tags": list(self.tags),
+            "match": {
+                "paths": list(self.path_patterns),
+                "imports": list(self.import_patterns),
+            },
+            "references": [ref.to_public_dict() for ref in self.references],
+            "rule_ids": list(self.rule_ids),
+            "skill_md_sha256": self.skill_md_sha256,
+            "skill_md_bytes": self.skill_md_bytes,
+        }
+
+
+@dataclass(frozen=True)
+class SkillCatalog:
+    roots: Tuple[str, ...]
+    entries: Tuple[SkillCatalogEntry, ...]
+
+    def by_id(self):
+        # type: () -> Dict[str, SkillCatalogEntry]
+        return {entry.id: entry for entry in self.entries}
+
+    def to_public_dict(self):
+        # type: () -> Dict[str, Any]
+        return {
+            "roots": list(self.roots),
+            "skill_count": len(self.entries),
+            "skills": [entry.to_public_dict() for entry in self.entries],
+        }
+
+
+@dataclass(frozen=True)
+class SkillSpec:
+    """Trusted skill roots and ID selection. Compatible with later #37 profiles."""
+
+    roots: Tuple[str, ...]
+    mandatory: Tuple[str, ...] = ()
+    optional: Tuple[str, ...] = ()
+    match_optional: bool = True
+    max_file_bytes: int = DEFAULT_MAX_FILE_BYTES
+    max_total_bytes: int = MAX_KNOWLEDGE_BYTES
+
+    def __post_init__(self):
+        if not isinstance(self.roots, tuple) or not all(
+            isinstance(root, str) and root.strip() for root in self.roots
+        ):
+            raise SkillError("skill roots must be a tuple of non-empty path strings")
+        if type(self.match_optional) is not bool:
+            raise SkillError("match_optional must be a boolean")
+        if (
+            isinstance(self.max_file_bytes, bool)
+            or not isinstance(self.max_file_bytes, int)
+            or not 1 <= self.max_file_bytes <= MAX_KNOWLEDGE_BYTES
+        ):
+            raise SkillError(
+                "max_file_bytes must be an integer in 1..{0}".format(MAX_KNOWLEDGE_BYTES)
+            )
+        if (
+            isinstance(self.max_total_bytes, bool)
+            or not isinstance(self.max_total_bytes, int)
+            or not 1 <= self.max_total_bytes <= MAX_KNOWLEDGE_BYTES
+        ):
+            raise SkillError(
+                "max_total_bytes must be an integer in 1..{0}".format(MAX_KNOWLEDGE_BYTES)
+            )
+        if self.max_file_bytes > self.max_total_bytes:
+            raise SkillError("max_file_bytes must not exceed max_total_bytes")
+        for name, ids in (("mandatory", self.mandatory), ("optional", self.optional)):
+            if not isinstance(ids, tuple) or not all(isinstance(item, str) for item in ids):
+                raise SkillError("{0} skill IDs must be a tuple of strings".format(name))
+        seen = set()  # type: Set[str]
+        for skill_id in self.mandatory + self.optional:
+            validate_skill_id(skill_id)
+            if skill_id in seen:
+                raise SkillError(
+                    "duplicate skill id {0!r}".format(skill_id),
+                    stage="validate_id",
+                )
+            seen.add(skill_id)
+        if len(self.mandatory) + len(self.optional) > MAX_KNOWLEDGE_ITEMS:
+            raise SkillError(
+                "skill selection exceeds the item bound",
+                incomplete=True,
+            )
+
+
+@dataclass(frozen=True)
+class SkillSelection:
+    skill_id: str
+    reference_id: str
+    path: str
+    mandatory: bool
+    reason: str
+    byte_length: int
+    sha256: str
+    rule_ids: Tuple[str, ...] = ()
+
+    def to_public_dict(self):
+        # type: () -> Dict[str, Any]
+        return {
+            "skill_id": self.skill_id,
+            "reference_id": self.reference_id,
+            "path": self.path,
+            "mandatory": self.mandatory,
+            "reason": self.reason,
+            "byte_length": self.byte_length,
+            "sha256": self.sha256,
+            "rule_ids": list(self.rule_ids),
+        }
+
+    def as_knowledge_selection(self):
+        # type: () -> KnowledgeSelection
+        return KnowledgeSelection(
+            path=self.path,
+            mandatory=self.mandatory,
+            byte_length=self.byte_length,
+            sha256=self.sha256,
+        )
+
+
+@dataclass(frozen=True)
+class SkillSkip:
+    skill_id: str
+    reference_id: str
+    path: str
+    reason: str
+    estimated_bytes: Optional[int] = None
+    mandatory: bool = False
+
+    def to_public_dict(self):
+        # type: () -> Dict[str, Any]
+        return {
+            "skill_id": self.skill_id,
+            "reference_id": self.reference_id,
+            "path": self.path,
+            "reason": self.reason,
+            "estimated_bytes": self.estimated_bytes,
+            "mandatory": self.mandatory,
+        }
+
+    def as_knowledge_skip(self):
+        # type: () -> KnowledgeSkip
+        return KnowledgeSkip(
+            path=self.path,
+            reason=self.reason,
+            estimated_bytes=self.estimated_bytes,
+            mandatory=self.mandatory,
+        )
+
+
+@dataclass
+class SkillManifest:
+    """SHA256 manifest of catalog, initially loaded and dynamically supplied content."""
+
+    roots: Tuple[str, ...]
+    catalog: Tuple[SkillCatalogEntry, ...]
+    selected: Tuple[SkillSelection, ...]
+    skipped: Tuple[SkillSkip, ...]
+    content_digest: str
+    estimated_tokens: int
+    available_bytes: Optional[int]
+    output_reserve_tokens: int
+    safety_margin_tokens: int
+    already_used_bytes: int
+    max_file_bytes: int
+    max_total_bytes: int
+    prompt_bytes: Optional[int] = None
+    match_optional: bool = True
+
+    def to_public_dict(self):
+        # type: () -> Dict[str, Any]
+        return {
+            "kind": "skills",
+            "roots": list(self.roots),
+            "catalog": [entry.to_public_dict() for entry in self.catalog],
+            "selected": [item.to_public_dict() for item in self.selected],
+            "skipped": [item.to_public_dict() for item in self.skipped],
+            "content_digest": self.content_digest,
+            "estimated_tokens": self.estimated_tokens,
+            "available_bytes": self.available_bytes,
+            "output_reserve_tokens": self.output_reserve_tokens,
+            "safety_margin_tokens": self.safety_margin_tokens,
+            "already_used_bytes": self.already_used_bytes,
+            "max_file_bytes": self.max_file_bytes,
+            "max_total_bytes": self.max_total_bytes,
+            "prompt_bytes": self.prompt_bytes,
+            "match_optional": self.match_optional,
+            "selected_count": len(self.selected),
+            "skipped_count": len(self.skipped),
+        }
+
+    def skip_summaries(self):
+        # type: () -> Tuple[str, ...]
+        return tuple("{0}:{1}".format(item.path, item.reason) for item in self.skipped)
+
+
+@dataclass
+class CombinedKnowledgeManifest:
+    """Combined OAR-10 knowledge plus skill manifest for mixed roots."""
+
+    knowledge: Optional[KnowledgeManifest]
+    skills: Optional[SkillManifest]
+    selected: Tuple[Any, ...]
+    skipped: Tuple[Any, ...]
+    content_digest: str
+
+    def to_public_dict(self):
+        # type: () -> Dict[str, Any]
+        payload = {
+            "kind": "combined",
+            "content_digest": self.content_digest,
+            "selected_count": len(self.selected),
+            "skipped_count": len(self.skipped),
+        }
+        if self.knowledge is not None:
+            payload["knowledge"] = self.knowledge.to_public_dict()
+        if self.skills is not None:
+            payload["skills"] = self.skills.to_public_dict()
+        return payload
+
+    def skip_summaries(self):
+        # type: () -> Tuple[str, ...]
+        out = []  # type: List[str]
+        if self.knowledge is not None:
+            out.extend(self.knowledge.skip_summaries())
+        if self.skills is not None:
+            out.extend(self.skills.skip_summaries())
+        return tuple(out)
+
+
+def _json_no_duplicates(pairs):
+    # type: (List[Tuple[str, object]]) -> Dict[str, object]
+    out = {}  # type: Dict[str, object]
+    for key, value in pairs:
+        if key in out:
+            raise SkillError("duplicate JSON key {0!r}".format(key), stage="catalog")
+        out[key] = value
+    return out
+
+
+def _reject_json_constant(value):
+    raise SkillError("nonstandard JSON constant {0}".format(value), stage="catalog")
+
+
+def _listdir_nofollow(dir_fd):
+    # type: (int) -> List[str]
+    try:
+        names = os.listdir(dir_fd)
+    except OSError as exc:
+        raise SkillError(
+            "cannot list skill directory: {0}".format(exc.strerror or exc),
+            stage="catalog",
+        ) from exc
+    cleaned = []  # type: List[str]
+    for name in names:
+        if name in (".", ".."):
+            continue
+        if not isinstance(name, str):
+            raise SkillError("skill directory name is not text", stage="catalog")
+        if name.startswith("."):
+            continue
+        cleaned.append(name)
+    cleaned.sort()
+    return cleaned
+
+
+def _stat_at(dir_fd, name):
+    # type: (int, str) -> os.stat_result
+    try:
+        return os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    except OSError as exc:
+        raise SkillError(
+            "cannot stat skill path: {0}".format(exc.strerror or exc),
+            stage="catalog",
+            path=name,
+        ) from exc
+
+
+def _open_dir_at(dir_fd, name, *, root_display):
+    # type: (int, str, str) -> int
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    try:
+        return os.open(name, flags, dir_fd=dir_fd)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.EMLINK):
+            raise SkillError(
+                "symlink paths are not readable as skills",
+                stage="catalog",
+                path=name,
+                root=root_display,
+            ) from exc
+        raise SkillError(
+            "cannot open skill directory: {0}".format(exc.strerror or exc),
+            stage="catalog",
+            path=name,
+            root=root_display,
+        ) from exc
+
+
+def _parse_skill_json(raw_text, *, directory, root_display):
+    # type: (str, str, str) -> Dict[str, Any]
+    try:
+        raw = json.loads(
+            raw_text,
+            object_pairs_hook=_json_no_duplicates,
+            parse_constant=_reject_json_constant,
+        )
+    except SkillError:
+        raise
+    except (ValueError, RecursionError) as exc:
+        raise SkillError(
+            "skill.json is not valid JSON",
+            stage="catalog",
+            path=directory + "/" + SKILL_JSON_NAME,
+            root=root_display,
+        ) from exc
+    if not isinstance(raw, dict):
+        raise SkillError("skill.json must be an object", stage="catalog")
+    unknown = sorted(set(raw) - _SKILL_JSON_KEYS)
+    if unknown:
+        raise SkillError(
+            "skill.json unknown key(s): {0}".format(", ".join(unknown)),
+            stage="catalog",
+        )
+    return raw
+
+
+def _parse_string_list(raw, *, what, limit, validator):
+    # type: (object, str, int, Any) -> Tuple[str, ...]
+    if raw is None:
+        return ()
+    if not isinstance(raw, list):
+        raise SkillError("{0} must be an array".format(what), stage="catalog")
+    if len(raw) > limit:
+        raise SkillError("{0} exceeds {1} entries".format(what, limit), stage="catalog")
+    out = []  # type: List[str]
+    seen = set()  # type: Set[str]
+    for item in raw:
+        value = validator(item)
+        if value in seen:
+            raise SkillError("duplicate {0} {1!r}".format(what, value), stage="catalog")
+        seen.add(value)
+        out.append(value)
+    return tuple(out)
+
+
+def _parse_match(raw):
+    # type: (object) -> Tuple[Tuple[str, ...], Tuple[str, ...]]
+    if raw is None:
+        return (), ()
+    if not isinstance(raw, dict):
+        raise SkillError("match must be an object", stage="catalog")
+    unknown = sorted(set(raw) - _MATCH_KEYS)
+    if unknown:
+        raise SkillError(
+            "match unknown key(s): {0}".format(", ".join(unknown)),
+            stage="catalog",
+        )
+
+    def pattern(value):
+        text = _bounded_text(value, what="match pattern", limit=128)
+        if "\\" in text or ".." in text.split("/"):
+            raise SkillError("match pattern is not a simple path/import token", stage="catalog")
+        return text
+
+    paths = _parse_string_list(
+        raw.get("paths"), what="match.paths", limit=MAX_MATCH_PATTERNS, validator=pattern
+    )
+    imports = _parse_string_list(
+        raw.get("imports"), what="match.imports", limit=MAX_MATCH_PATTERNS, validator=pattern
+    )
+    return paths, imports
+
+
+def _parse_references(raw):
+    # type: (object) -> Tuple[SkillReference, ...]
+    if raw is None:
+        return ()
+    if not isinstance(raw, list):
+        raise SkillError("references must be an array", stage="catalog")
+    if len(raw) > MAX_REFERENCES:
+        raise SkillError("references exceed {0} entries".format(MAX_REFERENCES), stage="catalog")
+    out = []  # type: List[SkillReference]
+    seen_ids = set()  # type: Set[str]
+    seen_paths = set()  # type: Set[str]
+    for item in raw:
+        if not isinstance(item, dict):
+            raise SkillError("reference must be an object", stage="catalog")
+        unknown = sorted(set(item) - _REF_KEYS)
+        if unknown:
+            raise SkillError(
+                "reference unknown key(s): {0}".format(", ".join(unknown)),
+                stage="catalog",
+            )
+        ref_id = validate_skill_id(item.get("id"), what="reference id")
+        path = validate_skill_relative_path(item.get("path"))
+        if not path.startswith(REFERENCES_DIR + "/"):
+            raise SkillError(
+                "reference path must be under references/",
+                stage="validate_path",
+                path=path,
+            )
+        required = item.get("required", False)
+        if type(required) is not bool:
+            raise SkillError("reference.required must be a boolean", stage="catalog")
+        description = item.get("description", "")
+        if description is None:
+            description = ""
+        description = _bounded_text(
+            description, what="reference description", limit=MAX_DESCRIPTION_CHARS, allow_empty=True
+        )
+        if ref_id in seen_ids or path in seen_paths:
+            raise SkillError("duplicate reference id or path", stage="catalog")
+        seen_ids.add(ref_id)
+        seen_paths.add(path)
+        out.append(
+            SkillReference(
+                id=ref_id, path=path, required=required, description=description
+            )
+        )
+    return tuple(out)
+
+
+def _load_one_skill(root_fd, directory, *, root_display, max_file_bytes):
+    # type: (int, str, str, int) -> SkillCatalogEntry
+    st = _stat_at(root_fd, directory)
+    if stat.S_ISLNK(st.st_mode):
+        raise SkillError(
+            "symlink paths are not readable as skills",
+            stage="catalog",
+            path=directory,
+            root=root_display,
+        )
+    if not stat.S_ISDIR(st.st_mode):
+        raise SkillError(
+            "skill catalog ignores non-directories only when listing; unexpected file",
+            stage="catalog",
+            path=directory,
+            root=root_display,
+        )
+    skill_fd = _open_dir_at(root_fd, directory, root_display=root_display)
+    try:
+        names = set(_listdir_nofollow(skill_fd))
+        allowed = {SKILL_MD_NAME, SKILL_JSON_NAME, REFERENCES_DIR}
+        extra = sorted(names - allowed)
+        if extra:
+            raise SkillError(
+                "skill directory contains unapproved entries: {0}".format(", ".join(extra)),
+                stage="catalog",
+                path=directory,
+                root=root_display,
+            )
+        if SKILL_MD_NAME not in names:
+            raise SkillError(
+                "skill directory is missing SKILL.md",
+                stage="catalog",
+                path=directory,
+                root=root_display,
+            )
+        md_rel = directory + "/" + SKILL_MD_NAME
+        try:
+            content, nbytes, digest = read_trusted_relative_file(
+                root_fd,
+                md_rel,
+                max_file_bytes=max_file_bytes,
+                mandatory=True,
+                root_display=root_display,
+                validate_path=validate_skill_relative_path,
+            )
+        except KnowledgeError as exc:
+            raise SkillError(
+                str(exc),
+                stage=getattr(exc, "stage", "skills") or "skills",
+                incomplete=True,
+                path=md_rel,
+                root=root_display,
+            ) from exc
+        del content
+        meta = {
+            "id": directory,
+            "description": "",
+            "tags": [],
+            "match": {},
+            "references": [],
+            "rule_ids": [],
+        }  # type: Dict[str, Any]
+        if SKILL_JSON_NAME in names:
+            json_rel = directory + "/" + SKILL_JSON_NAME
+            try:
+                raw_text, json_bytes, _json_digest = read_trusted_relative_file(
+                    root_fd,
+                    json_rel,
+                    max_file_bytes=MAX_SKILL_JSON_BYTES,
+                    mandatory=True,
+                    root_display=root_display,
+                    validate_path=lambda p: _validate_skill_json_path(p),
+                )
+            except KnowledgeError as exc:
+                raise SkillError(
+                    str(exc),
+                    stage=getattr(exc, "stage", "skills") or "skills",
+                    incomplete=True,
+                    path=json_rel,
+                    root=root_display,
+                ) from exc
+            del json_bytes
+            meta = _parse_skill_json(
+                raw_text, directory=directory, root_display=root_display
+            )
+        skill_id = validate_skill_id(meta.get("id", directory))
+        if skill_id != directory:
+            raise SkillError(
+                "skill.json id must match the directory name",
+                stage="catalog",
+                path=directory,
+                root=root_display,
+            )
+        description = meta.get("description", "")
+        if description is None:
+            description = ""
+        description = _bounded_text(
+            description, what="description", limit=MAX_DESCRIPTION_CHARS, allow_empty=True
+        )
+        tags = _parse_string_list(
+            meta.get("tags"),
+            what="tags",
+            limit=MAX_TAGS,
+            validator=lambda v: _bounded_text(v, what="tag", limit=64),
+        )
+        path_patterns, import_patterns = _parse_match(meta.get("match"))
+        references = _parse_references(meta.get("references"))
+        rule_ids = _parse_string_list(
+            meta.get("rule_ids"),
+            what="rule_ids",
+            limit=MAX_RULE_IDS,
+            validator=_validate_rule_id,
+        )
+        if REFERENCES_DIR in names:
+            ref_st = _stat_at(skill_fd, REFERENCES_DIR)
+            if stat.S_ISLNK(ref_st.st_mode) or not stat.S_ISDIR(ref_st.st_mode):
+                raise SkillError(
+                    "references must be a real directory",
+                    stage="catalog",
+                    path=directory + "/" + REFERENCES_DIR,
+                    root=root_display,
+                )
+            ref_fd = _open_dir_at(skill_fd, REFERENCES_DIR, root_display=root_display)
+            try:
+                ref_names = _listdir_nofollow(ref_fd)
+                declared = {ref.path.split("/", 1)[1] for ref in references}
+                for ref_name in ref_names:
+                    ref_stat = _stat_at(ref_fd, ref_name)
+                    if stat.S_ISLNK(ref_stat.st_mode):
+                        raise SkillError(
+                            "symlink paths are not readable as skills",
+                            stage="catalog",
+                            path=directory + "/references/" + ref_name,
+                            root=root_display,
+                        )
+                    if not stat.S_ISREG(ref_stat.st_mode) or not ref_name.endswith(".md"):
+                        raise SkillError(
+                            "references may contain only regular .md files",
+                            stage="catalog",
+                            path=directory + "/references/" + ref_name,
+                            root=root_display,
+                        )
+                    if references and ref_name not in declared:
+                        raise SkillError(
+                            "undeclared reference file",
+                            stage="catalog",
+                            path=directory + "/references/" + ref_name,
+                            root=root_display,
+                        )
+                if not references:
+                    auto = []  # type: List[SkillReference]
+                    for ref_name in ref_names:
+                        ref_id = ref_name[:-3]
+                        validate_skill_id(ref_id, what="reference id")
+                        auto.append(
+                            SkillReference(
+                                id=ref_id,
+                                path=REFERENCES_DIR + "/" + ref_name,
+                                required=False,
+                                description="",
+                            )
+                        )
+                    references = tuple(auto)
+            finally:
+                os.close(ref_fd)
+        return SkillCatalogEntry(
+            id=skill_id,
+            root=root_display,
+            directory=directory,
+            description=description,
+            tags=tags,
+            path_patterns=path_patterns,
+            import_patterns=import_patterns,
+            references=references,
+            rule_ids=rule_ids,
+            skill_md_sha256=digest,
+            skill_md_bytes=nbytes,
+        )
+    finally:
+        os.close(skill_fd)
+
+
+def _validate_skill_json_path(path):
+    # type: (str) -> str
+    parts = path.split("/")
+    if len(parts) != 2 or parts[1] != SKILL_JSON_NAME:
+        raise SkillError(
+            "skill metadata path must be <skill-id>/skill.json",
+            stage="validate_path",
+            path=path,
+        )
+    validate_skill_id(parts[0])
+    return path
+
+
+def build_skill_catalog(roots, *, max_file_bytes=DEFAULT_MAX_FILE_BYTES):
+    # type: (Sequence[str], int) -> SkillCatalog
+    if not roots:
+        return SkillCatalog(roots=(), entries=())
+    entries = []  # type: List[SkillCatalogEntry]
+    seen_ids = {}  # type: Dict[str, str]
+    seen_rules = {}  # type: Dict[str, str]
+    resolved_roots = []  # type: List[str]
+    for root in roots:
+        try:
+            root_path, root_fd = open_trusted_root(Path(root))
+        except KnowledgeError as exc:
+            raise SkillError(
+                str(exc),
+                stage=getattr(exc, "stage", "skills") or "skills",
+                incomplete=bool(getattr(exc, "incomplete", False)),
+                path=getattr(exc, "path", "") or "",
+                root=str(root),
+            ) from exc
+        root_display = str(root_path)
+        resolved_roots.append(root_display)
+        try:
+            names = _listdir_nofollow(root_fd)
+            skill_dirs = []  # type: List[str]
+            for name in names:
+                st = _stat_at(root_fd, name)
+                if stat.S_ISLNK(st.st_mode):
+                    raise SkillError(
+                        "symlink paths are not readable as skills",
+                        stage="catalog",
+                        path=name,
+                        root=root_display,
+                    )
+                if stat.S_ISDIR(st.st_mode):
+                    skill_dirs.append(name)
+                elif name == "README.md" and stat.S_ISREG(st.st_mode):
+                    continue
+                else:
+                    raise SkillError(
+                        "skill root contains unapproved entries",
+                        stage="catalog",
+                        path=name,
+                        root=root_display,
+                    )
+            if len(entries) + len(skill_dirs) > MAX_CATALOG_SKILLS:
+                raise SkillError(
+                    "skill catalog exceeds {0} skills".format(MAX_CATALOG_SKILLS),
+                    stage="catalog",
+                    incomplete=True,
+                )
+            for directory in skill_dirs:
+                validate_skill_id(directory)
+                entry = _load_one_skill(
+                    root_fd,
+                    directory,
+                    root_display=root_display,
+                    max_file_bytes=max_file_bytes,
+                )
+                if entry.id in seen_ids:
+                    raise SkillError(
+                        "duplicate skill id {0!r}".format(entry.id),
+                        stage="catalog",
+                    )
+                seen_ids[entry.id] = root_display
+                for rule_id in entry.rule_ids:
+                    if rule_id in seen_rules:
+                        raise SkillError(
+                            "duplicate rule id {0!r}".format(rule_id),
+                            stage="catalog",
+                        )
+                    seen_rules[rule_id] = entry.id
+                entries.append(entry)
+        finally:
+            os.close(root_fd)
+    return SkillCatalog(roots=tuple(resolved_roots), entries=tuple(entries))
+
+
+def _changed_paths(review):
+    # type: (Optional[ReviewInput]) -> Tuple[str, ...]
+    if review is None:
+        return ()
+    return tuple(review.changed_paths or ())
+
+
+def _added_diff_text(review):
+    # type: (Optional[ReviewInput]) -> str
+    if review is None or not review.diff:
+        return ""
+    lines = []  # type: List[str]
+    for line in review.diff.splitlines():
+        if line.startswith("+") and not line.startswith("+++"):
+            lines.append(line[1:])
+    return "\n".join(lines)
+
+
+def _path_matches(changed, patterns):
+    # type: (Sequence[str], Sequence[str]) -> bool
+    if not patterns:
+        return False
+    for path in changed:
+        base = path.rsplit("/", 1)[-1]
+        for pattern in patterns:
+            if (
+                fnmatch.fnmatch(path, pattern)
+                or fnmatch.fnmatch(base, pattern)
+                or path == pattern
+            ):
+                return True
+            if pattern.endswith("/") and path.startswith(pattern):
+                return True
+    return False
+
+
+def _import_matches(diff_text, patterns):
+    # type: (str, Sequence[str]) -> bool
+    if not patterns or not diff_text:
+        return False
+    for pattern in patterns:
+        try:
+            regex = re.compile(_IMPORT_RE_TMPL.format(re.escape(pattern)))
+        except re.error:
+            continue
+        if regex.search(diff_text):
+            return True
+    return False
+
+
+def skill_matches_review(entry, review):
+    # type: (SkillCatalogEntry, Optional[ReviewInput]) -> bool
+    if not entry.path_patterns and not entry.import_patterns:
+        return False
+    if _path_matches(_changed_paths(review), entry.path_patterns):
+        return True
+    if _import_matches(_added_diff_text(review), entry.import_patterns):
+        return True
+    return False
+
+
+def _item_name(skill_id, rel):
+    # type: (str, str) -> str
+    name = "skill/{0}/{1}".format(skill_id, rel)
+    if len(name) > MAX_KNOWLEDGE_NAME_CHARS:
+        raise SkillError("skill item name exceeds the bound", path=name)
+    return name
+
+
+def _catalog_item(catalog):
+    # type: (SkillCatalog) -> KnowledgeItem
+    payload = json.dumps(catalog.to_public_dict(), ensure_ascii=False, sort_keys=True)
+    return KnowledgeItem(name=CATALOG_ITEM_NAME, content=payload, mandatory=True)
+
+
+def manifest_to_summary(manifest):
+    # type: (SkillManifest) -> str
+    lines = [
+        "oar skill-load",
+        "roots={0}".format(",".join(manifest.roots)),
+        "catalog_count={0}".format(len(manifest.catalog)),
+        "selected_count={0}".format(len(manifest.selected)),
+        "skipped_count={0}".format(len(manifest.skipped)),
+        "content_digest={0}".format(manifest.content_digest),
+        "estimated_tokens={0}".format(manifest.estimated_tokens),
+        "available_bytes={0}".format(manifest.available_bytes),
+        "prompt_bytes={0}".format(manifest.prompt_bytes),
+        "match_optional={0}".format("true" if manifest.match_optional else "false"),
+    ]
+    for entry in manifest.catalog:
+        lines.append(
+            "catalog id={0} tags={1} refs={2}".format(
+                entry.id, ",".join(entry.tags) or "-", len(entry.references)
+            )
+        )
+    for sel in manifest.selected:
+        kind = "mandatory" if sel.mandatory else "optional"
+        lines.append(
+            "selected skill={0} ref={1} path={2} kind={3} reason={4} "
+            "bytes={5} sha256={6}".format(
+                sel.skill_id,
+                sel.reference_id or "-",
+                sel.path,
+                kind,
+                sel.reason,
+                sel.byte_length,
+                sel.sha256,
+            )
+        )
+    for skip in manifest.skipped:
+        kind = "mandatory" if skip.mandatory else "optional"
+        est = str(skip.estimated_bytes) if skip.estimated_bytes is not None else "-"
+        lines.append(
+            "skipped skill={0} ref={1} path={2} kind={3} reason={4} "
+            "estimated_bytes={5}".format(
+                skip.skill_id,
+                skip.reference_id or "-",
+                skip.path,
+                kind,
+                skip.reason,
+                est,
+            )
+        )
+    return "\n".join(lines) + "\n"
+
+
+@dataclass
+class SkillKnowledgeProvider:
+    """Load mandatory skills and deterministically selected optional skills."""
+
+    spec: SkillSpec
+    budget: ContextBudget = field(default_factory=ContextBudget)
+    _last_manifest: Optional[SkillManifest] = field(default=None, init=False, repr=False)
+    _catalog: Optional[SkillCatalog] = field(default=None, init=False, repr=False)
+    _items: Tuple[KnowledgeItem, ...] = field(default=(), init=False, repr=False)
+
+    @property
+    def last_manifest(self):
+        return self._last_manifest
+
+    @property
+    def catalog(self):
+        return self._catalog
+
+    def load(self, review):
+        # type: (ReviewInput) -> Tuple[KnowledgeItem, ...]
+        items, _manifest = self.load_with_manifest(review)
+        return items
+
+    def load_with_manifest(
+        self,
+        review=None,  # type: Optional[ReviewInput]
+        prior_items=(),  # type: Tuple[KnowledgeItem, ...]
+    ):
+        # type: (...) -> Tuple[Tuple[KnowledgeItem, ...], SkillManifest]
+        self._last_manifest = None
+        catalog = build_skill_catalog(
+            self.spec.roots, max_file_bytes=self.spec.max_file_bytes
+        )
+        self._catalog = catalog
+        by_id = catalog.by_id()
+        selected_items = list(prior_items)  # type: List[KnowledgeItem]
+        skill_items = []  # type: List[KnowledgeItem]
+        selections = []  # type: List[SkillSelection]
+        skipped = []  # type: List[SkillSkip]
+        used = 0
+
+        catalog_item = _catalog_item(catalog)
+        catalog_bytes = estimate_bytes(catalog_item.content)
+
+        def would_fit(item, nbytes):
+            if used + nbytes > self.spec.max_total_bytes:
+                return False
+            if len(selected_items) + 1 > MAX_KNOWLEDGE_ITEMS:
+                return False
+            candidate = tuple(selected_items) + (item,)
+            if review is not None:
+                try:
+                    prompt_bytes = measure_prompt_bytes(review, candidate)
+                except ValueError:
+                    return False
+                return prompt_fits_context(
+                    prompt_bytes,
+                    self.budget.context_limit_tokens,
+                    **self.budget.fit_kwargs()
+                )
+            available = self.budget.available_bytes()
+            if available is None:
+                return True
+            return used + nbytes <= available
+
+        def read_skill_file(entry, rel, *, mandatory):
+            root_path, root_fd = open_trusted_root(Path(entry.root))
+            try:
+                full = entry.directory + "/" + rel
+                return read_trusted_relative_file(
+                    root_fd,
+                    full,
+                    max_file_bytes=self.spec.max_file_bytes,
+                    mandatory=mandatory,
+                    root_display=str(root_path),
+                    validate_path=validate_skill_relative_path,
+                )
+            finally:
+                os.close(root_fd)
+
+        def select_file(
+            entry,
+            rel,
+            reference_id,
+            *,
+            mandatory,
+            reason,
+        ):
+            nonlocal used
+            path_label = _item_name(entry.id, rel)
+            try:
+                content, nbytes, digest = read_skill_file(
+                    entry, rel, mandatory=mandatory
+                )
+            except KnowledgeError as exc:
+                if mandatory:
+                    raise SkillError(
+                        str(exc),
+                        stage=getattr(exc, "stage", "skills") or "skills",
+                        incomplete=True,
+                        path=path_label,
+                        root=entry.root,
+                    ) from exc
+                skipped.append(
+                    SkillSkip(
+                        skill_id=entry.id,
+                        reference_id=reference_id,
+                        path=path_label,
+                        reason="missing"
+                        if "missing" in str(exc)
+                        else "unreadable",
+                        mandatory=False,
+                    )
+                )
+                return False
+            item = KnowledgeItem(name=path_label, content=content, mandatory=mandatory)
+            if not would_fit(item, nbytes):
+                if mandatory:
+                    estimated_input = None  # type: Optional[int]
+                    estimated_mandatory = None  # type: Optional[int]
+                    if review is not None:
+                        try:
+                            candidate = tuple(selected_items) + (item,)
+                            estimated_input = measure_prompt_bytes(review, candidate)
+                            estimated_mandatory = measure_prompt_bytes(
+                                review,
+                                tuple(k for k in candidate if k.mandatory),
+                            )
+                        except ValueError:
+                            estimated_input = None
+                            estimated_mandatory = None
+                    raise SkillError(
+                        "mandatory skill exceeds remaining context budget; not truncated",
+                        stage="budget",
+                        incomplete=True,
+                        path=path_label,
+                        root=entry.root,
+                        estimated_input_tokens=estimated_input,
+                        estimated_mandatory_tokens=estimated_mandatory,
+                    )
+                skipped.append(
+                    SkillSkip(
+                        skill_id=entry.id,
+                        reference_id=reference_id,
+                        path=path_label,
+                        reason="budget",
+                        estimated_bytes=nbytes,
+                        mandatory=False,
+                    )
+                )
+                return False
+            selected_items.append(item)
+            skill_items.append(item)
+            selections.append(
+                SkillSelection(
+                    skill_id=entry.id,
+                    reference_id=reference_id,
+                    path=path_label,
+                    mandatory=mandatory,
+                    reason=reason,
+                    byte_length=nbytes,
+                    sha256=digest,
+                    rule_ids=entry.rule_ids,
+                )
+            )
+            used += nbytes
+            return True
+
+        def select_skill(entry, *, mandatory, reason):
+            ok = select_file(
+                entry,
+                SKILL_MD_NAME,
+                "",
+                mandatory=mandatory,
+                reason=reason,
+            )
+            if not ok:
+                return
+            for ref in entry.references:
+                if ref.required:
+                    select_file(
+                        entry,
+                        ref.path,
+                        ref.id,
+                        mandatory=mandatory,
+                        reason="required_reference",
+                    )
+                else:
+                    skipped.append(
+                        SkillSkip(
+                            skill_id=entry.id,
+                            reference_id=ref.id,
+                            path=_item_name(entry.id, ref.path),
+                            reason="deferred_retrieval",
+                            mandatory=False,
+                        )
+                    )
+
+        # Catalog metadata is mandatory supplied context when skills are configured.
+        if not would_fit(catalog_item, catalog_bytes):
+            raise SkillError(
+                "mandatory skill catalog exceeds remaining context budget; not truncated",
+                stage="budget",
+                incomplete=True,
+                path=CATALOG_ITEM_NAME,
+            )
+        selected_items.append(catalog_item)
+        skill_items.append(catalog_item)
+        selections.append(
+            SkillSelection(
+                skill_id="",
+                reference_id="",
+                path=CATALOG_ITEM_NAME,
+                mandatory=True,
+                reason="catalog",
+                byte_length=catalog_bytes,
+                sha256=hashlib.sha256(catalog_item.content.encode("utf-8")).hexdigest(),
+            )
+        )
+        used += catalog_bytes
+
+        for skill_id in self.spec.mandatory:
+            entry = by_id.get(skill_id)
+            if entry is None:
+                raise SkillError(
+                    "mandatory skill is missing from the catalog",
+                    stage="catalog",
+                    incomplete=True,
+                    path=skill_id,
+                )
+            select_skill(entry, mandatory=True, reason="mandatory")
+
+        optional_ids = list(self.spec.optional)
+        if not optional_ids and self.spec.match_optional:
+            optional_ids = [
+                entry.id
+                for entry in catalog.entries
+                if entry.id not in self.spec.mandatory
+                and (entry.path_patterns or entry.import_patterns)
+            ]
+        seen_optional = set(self.spec.mandatory)
+        for skill_id in optional_ids:
+            if skill_id in seen_optional:
+                continue
+            seen_optional.add(skill_id)
+            entry = by_id.get(skill_id)
+            if entry is None:
+                skipped.append(
+                    SkillSkip(
+                        skill_id=skill_id,
+                        reference_id="",
+                        path=skill_id,
+                        reason="missing",
+                        mandatory=False,
+                    )
+                )
+                continue
+            has_match_rules = bool(entry.path_patterns or entry.import_patterns)
+            if (
+                self.spec.match_optional
+                and has_match_rules
+                and not skill_matches_review(entry, review)
+            ):
+                skipped.append(
+                    SkillSkip(
+                        skill_id=entry.id,
+                        reference_id="",
+                        path=_item_name(entry.id, SKILL_MD_NAME),
+                        reason="no_match",
+                        mandatory=False,
+                    )
+                )
+                continue
+            reason = "optional"
+            if has_match_rules and skill_matches_review(entry, review):
+                reason = "path_or_import_match"
+            elif not self.spec.optional and has_match_rules:
+                reason = "path_or_import_match"
+            select_skill(entry, mandatory=False, reason=reason)
+
+        # Unselected catalog skills remain available for later #55 retrieval.
+        selected_ids = {item.skill_id for item in selections if item.skill_id}
+        skipped_ids = {item.skill_id for item in skipped if item.skill_id}
+        for entry in catalog.entries:
+            if entry.id in selected_ids or entry.id in skipped_ids:
+                continue
+            if entry.id in self.spec.mandatory:
+                continue
+            skipped.append(
+                SkillSkip(
+                    skill_id=entry.id,
+                    reference_id="",
+                    path=_item_name(entry.id, SKILL_MD_NAME),
+                    reason="not_selected",
+                    mandatory=False,
+                )
+            )
+
+        items = tuple(skill_items)
+        prompt_bytes = None  # type: Optional[int]
+        if review is not None:
+            try:
+                prompt_bytes = measure_prompt_bytes(review, tuple(selected_items))
+            except ValueError as exc:
+                raise SkillError(
+                    "selected skills are not encodable in the prompt",
+                    stage="budget",
+                    incomplete=True,
+                ) from exc
+            if not prompt_fits_context(
+                prompt_bytes,
+                self.budget.context_limit_tokens,
+                **self.budget.fit_kwargs()
+            ):
+                raise SkillError(
+                    "mandatory skill exceeds remaining context budget; not truncated",
+                    stage="budget",
+                    incomplete=True,
+                    estimated_input_tokens=prompt_bytes,
+                )
+
+        available_reported = self.budget.available_bytes() if review is None else None
+        if review is not None and self.budget.context_limit_tokens is not None:
+            available_reported = max(
+                0,
+                self.budget.context_limit_tokens
+                - self.budget.output_reserve_tokens
+                - self.budget.safety_margin_tokens
+                - (prompt_bytes or 0),
+            )
+
+        digest_items = tuple(skill_items)
+        manifest = SkillManifest(
+            roots=catalog.roots,
+            catalog=catalog.entries,
+            selected=tuple(selections),
+            skipped=tuple(skipped),
+            content_digest=digest_knowledge(digest_items),
+            estimated_tokens=used,
+            available_bytes=available_reported,
+            output_reserve_tokens=self.budget.output_reserve_tokens,
+            safety_margin_tokens=self.budget.safety_margin_tokens,
+            already_used_bytes=self.budget.already_used_bytes,
+            max_file_bytes=self.spec.max_file_bytes,
+            max_total_bytes=self.spec.max_total_bytes,
+            prompt_bytes=prompt_bytes,
+            match_optional=self.spec.match_optional,
+        )
+        self._items = items
+        self._last_manifest = manifest
+        return items, manifest
+
+    def record_supplied(
+        self,
+        *,
+        skill_id,
+        content,
+        reference_id="",
+        reason="dynamic_retrieval",
+        mandatory=False,
+    ):
+        """Record later #55-supplied content on the current manifest.
+
+        Does not retrieve files and does not call a model. Unknown IDs fail
+        closed. Duplicate supplies of the same path are rejected.
+        """
+        if self._last_manifest is None or self._catalog is None:
+            raise SkillError("cannot record supply before a catalog load")
+        validate_skill_id(skill_id)
+        entry = self._catalog.by_id().get(skill_id)
+        if entry is None:
+            raise SkillError("unknown skill id", path=skill_id)
+        if reference_id:
+            validate_skill_id(reference_id, what="reference id")
+            refs = {ref.id: ref for ref in entry.references}
+            if reference_id not in refs:
+                raise SkillError("unknown reference id", path=reference_id)
+            rel = refs[reference_id].path
+        else:
+            rel = SKILL_MD_NAME
+        if not isinstance(content, str):
+            raise SkillError("supplied content must be text")
+        path_label = _item_name(skill_id, rel)
+        for existing in self._last_manifest.selected:
+            if existing.path == path_label:
+                raise SkillError("duplicate supplied skill content", path=path_label)
+        nbytes = estimate_bytes(content)
+        digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
+        selection = SkillSelection(
+            skill_id=skill_id,
+            reference_id=reference_id,
+            path=path_label,
+            mandatory=bool(mandatory),
+            reason=reason,
+            byte_length=nbytes,
+            sha256=digest,
+            rule_ids=entry.rule_ids,
+        )
+        item = KnowledgeItem(name=path_label, content=content, mandatory=bool(mandatory))
+        self._items = self._items + (item,)
+        selected = self._last_manifest.selected + (selection,)
+        skipped = tuple(
+            skip
+            for skip in self._last_manifest.skipped
+            if skip.path != path_label
+        )
+        self._last_manifest.selected = selected
+        self._last_manifest.skipped = skipped
+        self._last_manifest.content_digest = digest_knowledge(self._items)
+        self._last_manifest.estimated_tokens += nbytes
+        return selection
+
+
+@dataclass
+class CombinedKnowledgeProvider:
+    """Load legacy knowledge files, then skills, sharing the prompt budget."""
+
+    knowledge: Any = None
+    skills: Optional[SkillKnowledgeProvider] = None
+    _last_manifest: Optional[CombinedKnowledgeManifest] = field(
+        default=None, init=False, repr=False
+    )
+
+    @property
+    def last_manifest(self):
+        return self._last_manifest
+
+    def load(self, review):
+        # type: (ReviewInput) -> Tuple[KnowledgeItem, ...]
+        items, _manifest = self.load_with_manifest(review)
+        return items
+
+    def load_with_manifest(self, review=None):
+        # type: (Optional[ReviewInput]) -> Tuple[Tuple[KnowledgeItem, ...], CombinedKnowledgeManifest]
+        knowledge_items = ()  # type: Tuple[KnowledgeItem, ...]
+        knowledge_manifest = None  # type: Optional[KnowledgeManifest]
+        skill_items = ()  # type: Tuple[KnowledgeItem, ...]
+        skill_manifest = None  # type: Optional[SkillManifest]
+        if self.knowledge is not None:
+            if hasattr(self.knowledge, "load_with_manifest"):
+                knowledge_items, knowledge_manifest = self.knowledge.load_with_manifest(
+                    review
+                )
+            else:
+                knowledge_items = tuple(self.knowledge.load(review))
+        if self.skills is not None:
+            skill_items, skill_manifest = self.skills.load_with_manifest(
+                review, prior_items=tuple(knowledge_items)
+            )
+        items = tuple(knowledge_items) + tuple(skill_items)
+        if len(items) > MAX_KNOWLEDGE_ITEMS:
+            raise SkillError(
+                "combined knowledge and skills exceed the item bound",
+                incomplete=True,
+            )
+        selected = []  # type: List[Any]
+        skipped = []  # type: List[Any]
+        if knowledge_manifest is not None:
+            selected.extend(knowledge_manifest.selected)
+            skipped.extend(knowledge_manifest.skipped)
+        if skill_manifest is not None:
+            selected.extend(skill_manifest.selected)
+            skipped.extend(skill_manifest.skipped)
+        manifest = CombinedKnowledgeManifest(
+            knowledge=knowledge_manifest,
+            skills=skill_manifest,
+            selected=tuple(selected),
+            skipped=tuple(skipped),
+            content_digest=digest_knowledge(items),
+        )
+        self._last_manifest = manifest
+        return items, manifest

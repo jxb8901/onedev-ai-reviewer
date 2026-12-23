@@ -48,6 +48,8 @@ __all__ = [
     "KnowledgeSpec",
     "estimate_bytes",
     "manifest_to_summary",
+    "open_trusted_root",
+    "read_trusted_relative_file",
     "validate_knowledge_relative_path",
 ]
 
@@ -443,6 +445,11 @@ def validate_knowledge_relative_path(path: str) -> str:
     return path
 
 
+def open_trusted_root(root: Path) -> Tuple[Path, int]:
+    """Return (resolved root path, directory fd). Caller must close fd."""
+    return _open_knowledge_root(root)
+
+
 def _open_knowledge_root(root: Path) -> Tuple[Path, int]:
     """Return (resolved root path, directory fd). Caller must close fd."""
     if os.path.lexists(root) and os.path.islink(root):
@@ -473,6 +480,26 @@ def _open_knowledge_root(root: Path) -> Tuple[Path, int]:
     return resolved, root_fd
 
 
+def read_trusted_relative_file(
+    root_fd: int,
+    rel: str,
+    *,
+    max_file_bytes: int,
+    mandatory: bool,
+    root_display: str,
+    validate_path=None,
+) -> Tuple[str, int, str]:
+    """Bounded trusted read of a root-relative file (no symlink follow)."""
+    return _read_via_openat(
+        root_fd,
+        rel,
+        max_file_bytes=max_file_bytes,
+        mandatory=mandatory,
+        root_display=root_display,
+        validate_path=validate_path,
+    )
+
+
 def _read_via_openat(
     root_fd: int,
     rel: str,
@@ -480,6 +507,7 @@ def _read_via_openat(
     max_file_bytes: int,
     mandatory: bool,
     root_display: str,
+    validate_path=None,
 ) -> Tuple[str, int, str]:
     """Read ``rel`` under ``root_fd`` without following symlinks.
 
@@ -487,7 +515,10 @@ def _read_via_openat(
     leaf/parent cannot be swapped to a symlink or FIFO between check and
     read. Never truncates; oversized files fail closed.
     """
-    validate_knowledge_relative_path(rel)
+    if validate_path is None:
+        validate_knowledge_relative_path(rel)
+    else:
+        validate_path(rel)
     parts = rel.split("/")
     dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     file_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK

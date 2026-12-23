@@ -24,6 +24,7 @@ from unset — it does not fall back to built-in defaults.
 See [`config.example.json`](../config.example.json) (mock/fictional).
 Top level: `version` (must be `1`), optional `default_model`, optional
 `knowledge` (OAR-10; see [knowledge.md](knowledge.md)), optional
+`skills` (#48; see [skills.md](skills.md)), optional
 `repository` (#33 live Git mapping), and a non-empty `models` object.
 Each model entry may set:
 
@@ -93,6 +94,18 @@ Optional `knowledge` object (when present):
   when a model `max_output_tokens` is set, CLI/engine use the unified
   reserve `max_output_tokens + reasoning_reserve_tokens` instead)
 - `reasoning_reserve_tokens` (non-negative int; default `2048`)
+
+Optional `skills` object (#48; later #37 profiles should select the same
+roots and IDs):
+
+- `roots` (array of trusted skill root paths, ≤8; empty = unset)
+- `mandatory` / `optional` (arrays of skill IDs matching
+  `[a-z][a-z0-9_-]{0,63}`, ≤64)
+- `match_optional` (boolean, default `true`)
+- `max_file_bytes` / `max_total_bytes` (positive ints; file ≤ total ≤ 128 KiB)
+
+`roots` is required when any skill ID list is non-empty. Unknown keys
+are rejected. PR content cannot set skill roots.
 
 ### Review text language (#57)
 

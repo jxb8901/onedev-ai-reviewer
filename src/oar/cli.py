@@ -7,8 +7,10 @@ selection to ``doctor``, OAR-06 adds ``diagnostics-demo``, OAR-07 adds
 ``review`` (synthetic mock path), OAR-08 adds ``validate-result``,
 OAR-09 adds the publisher library, OAR-10 adds ``knowledge-load``,
 OAR-11 expands ``doctor`` with prerequisites, config and optional OneDev
-checks plus offline packaging, and #33 wires live ``review`` (project +
-PR number, trusted config/model, dry-run default, explicit ``--publish``).
+checks plus offline packaging, #33 wires live ``review`` (project +
+PR number, trusted config/model, dry-run default, explicit ``--publish``),
+#54 adds the shared tool controller, and #48 adds
+``skill-catalog`` / ``skill-load``.
 """
 
 
@@ -42,6 +44,7 @@ from oar.config import (
     Config,
     ConfigError,
     KnowledgeConfig,
+    SkillsConfig,
     load_config,
     resolve_model,
 )
@@ -62,6 +65,14 @@ from oar.knowledge import (
     manifest_to_summary,
 )
 from oar.reviewer import MAX_DIFF_BYTES, ReviewEngine, ReviewInput
+from oar.skills import (
+    CombinedKnowledgeProvider,
+    SkillError,
+    SkillKnowledgeProvider,
+    SkillSpec,
+    build_skill_catalog,
+    manifest_to_summary as skill_manifest_to_summary,
+)
 from oar.doctor import CHECK_NAMES, run_doctor_suite
 from oar.live_review import LiveReviewAdapters, LiveReviewError, run_live_review
 from oar.llm import MockLLMClient
@@ -553,6 +564,117 @@ def build_parser() -> argparse.ArgumentParser:
         help="Write manifest JSON to this path",
     )
 
+    skill_catalog = subparsers.add_parser(
+        "skill-catalog",
+        help=(
+            "List trusted skill catalog metadata under operator roots "
+            "(#48). No model call; bodies are not printed."
+        ),
+        description=(
+            "Scan trusted skill roots, validate SKILL.md / skill.json / "
+            "references, and print bounded catalog metadata (IDs, "
+            "descriptions, tags, match rules). Does not load skill bodies "
+            "into a review prompt."
+        ),
+    )
+    skill_catalog.add_argument(
+        "--root",
+        action="append",
+        default=[],
+        dest="skill_roots",
+        help="trusted skill root directory (repeatable; overrides config)",
+    )
+    skill_catalog.add_argument(
+        "--config",
+        default=None,
+        help="trusted JSON config path (skills section)",
+    )
+    skill_catalog.add_argument(
+        "--json",
+        action="store_true",
+        help="Print catalog JSON on stdout",
+    )
+
+    skill_load = subparsers.add_parser(
+        "skill-load",
+        help=(
+            "Select and load trusted skills with context budget (#48). "
+            "Synthetic fixtures only; no network."
+        ),
+        description=(
+            "Build the skill catalog, load mandatory skills and required "
+            "references, apply optional ID / path / import selection, "
+            "reject oversized mandatory context (never truncate), and "
+            "print a SHA256 manifest of supplied content."
+        ),
+    )
+    skill_load.add_argument(
+        "--root",
+        action="append",
+        default=[],
+        dest="skill_roots",
+        help="trusted skill root directory (repeatable; overrides config)",
+    )
+    skill_load.add_argument(
+        "--mandatory",
+        action="append",
+        default=[],
+        dest="skill_mandatory",
+        help="mandatory skill id (repeatable)",
+    )
+    skill_load.add_argument(
+        "--optional",
+        action="append",
+        default=[],
+        dest="skill_optional",
+        help="optional skill id (repeatable)",
+    )
+    skill_load.add_argument(
+        "--changed-path",
+        action="append",
+        default=[],
+        help="changed path used for match.paths (repeatable)",
+    )
+    skill_load.add_argument(
+        "--diff-file",
+        type=Path,
+        default=None,
+        help="optional unified diff used for match.imports",
+    )
+    skill_load.add_argument(
+        "--config",
+        default=None,
+        help="trusted JSON config path (skills section + model limit)",
+    )
+    skill_load.add_argument(
+        "--model",
+        default=None,
+        help="model alias whose context_limit_tokens feeds the budget",
+    )
+    skill_load.add_argument(
+        "--context-limit-tokens",
+        type=int,
+        default=None,
+        help="override context limit for budget planning",
+    )
+    skill_load.add_argument(
+        "--already-used-bytes",
+        type=int,
+        default=0,
+        help="bytes already consumed by non-skill context (default 0)",
+    )
+    skill_load.add_argument(
+        "--json",
+        action="store_true",
+        help="Print manifest JSON on stdout (in addition to summary)",
+    )
+    skill_load.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="Write manifest JSON to this path",
+    )
+
     review = subparsers.add_parser(
         "review",
         help=(
@@ -700,6 +822,27 @@ def build_parser() -> argparse.ArgumentParser:
         help="root-relative optional .md path (repeatable; OAR-10)",
     )
     review.add_argument(
+        "--skill-root",
+        action="append",
+        default=[],
+        dest="skill_roots",
+        help="trusted skill root (repeatable; overrides config; #48)",
+    )
+    review.add_argument(
+        "--skill-mandatory",
+        action="append",
+        default=[],
+        dest="skill_mandatory",
+        help="mandatory skill id (repeatable; #48)",
+    )
+    review.add_argument(
+        "--skill-optional",
+        action="append",
+        default=[],
+        dest="skill_optional",
+        help="optional skill id (repeatable; #48)",
+    )
+    review.add_argument(
         "--debug",
         action="store_true",
         help=(
@@ -787,6 +930,105 @@ def _build_knowledge_provider(
         safety_margin_ratio=safety_margin_ratio,
     )
     return FileKnowledgeProvider(spec=spec, budget=budget)
+
+
+def _merge_skills_config(
+    config: Config,
+    *,
+    roots: List[str],
+    mandatory: List[str],
+    optional: List[str],
+) -> SkillsConfig:
+    """CLI overrides layered on trusted config skills section."""
+    base = config.skills
+    chosen_roots = tuple(str(root) for root in roots) if roots else base.roots
+    chosen_mandatory = tuple(mandatory) if mandatory else base.mandatory
+    chosen_optional = tuple(optional) if optional else base.optional
+    if not chosen_roots and (chosen_mandatory or chosen_optional):
+        raise ConfigError(
+            "skill roots are required when mandatory or optional "
+            "skill IDs are set"
+        )
+    return SkillsConfig(
+        roots=chosen_roots,
+        mandatory=chosen_mandatory,
+        optional=chosen_optional,
+        match_optional=base.match_optional,
+        max_file_bytes=base.max_file_bytes,
+        max_total_bytes=base.max_total_bytes,
+    )
+
+
+def _build_skill_provider(
+    skills,  # type: SkillsConfig
+    context_limit_tokens,  # type: Optional[int]
+    already_used_bytes=0,  # type: int
+    output_reserve_tokens=None,  # type: Optional[int]
+    safety_margin_tokens=512,  # type: int
+    max_context_length=None,  # type: Optional[int]
+    server_context_limit=None,  # type: Optional[int]
+    safety_margin_ratio=None,  # type: Optional[float]
+):
+    # type: (...) -> Optional[SkillKnowledgeProvider]
+    if not skills.roots:
+        return None
+    reserve = 4096 if output_reserve_tokens is None else output_reserve_tokens
+    spec = SkillSpec(
+        roots=skills.roots,
+        mandatory=skills.mandatory,
+        optional=skills.optional,
+        match_optional=skills.match_optional,
+        max_file_bytes=skills.max_file_bytes,
+        max_total_bytes=skills.max_total_bytes,
+    )
+    budget = ContextBudget(
+        context_limit_tokens=context_limit_tokens,
+        output_reserve_tokens=reserve,
+        safety_margin_tokens=safety_margin_tokens,
+        already_used_bytes=already_used_bytes,
+        max_context_length=max_context_length,
+        server_context_limit=server_context_limit,
+        safety_margin_ratio=safety_margin_ratio,
+    )
+    return SkillKnowledgeProvider(spec=spec, budget=budget)
+
+
+def _build_review_provider(
+    knowledge,  # type: KnowledgeConfig
+    skills,  # type: SkillsConfig
+    context_limit_tokens,  # type: Optional[int]
+    already_used_bytes=0,  # type: int
+    output_reserve_tokens=None,  # type: Optional[int]
+    max_context_length=None,  # type: Optional[int]
+    server_context_limit=None,  # type: Optional[int]
+    safety_margin_ratio=None,  # type: Optional[float]
+):
+    knowledge_provider = _build_knowledge_provider(
+        knowledge,
+        context_limit_tokens,
+        already_used_bytes=already_used_bytes,
+        output_reserve_tokens=output_reserve_tokens,
+        max_context_length=max_context_length,
+        server_context_limit=server_context_limit,
+        safety_margin_ratio=safety_margin_ratio,
+    )
+    skill_provider = _build_skill_provider(
+        skills,
+        context_limit_tokens,
+        already_used_bytes=already_used_bytes,
+        output_reserve_tokens=output_reserve_tokens,
+        safety_margin_tokens=knowledge.safety_margin_tokens,
+        max_context_length=max_context_length,
+        server_context_limit=server_context_limit,
+        safety_margin_ratio=safety_margin_ratio,
+    )
+    if knowledge_provider is None:
+        return skill_provider
+    if skill_provider is None:
+        return knowledge_provider
+    return CombinedKnowledgeProvider(
+        knowledge=knowledge_provider, skills=skill_provider
+    )
 
 
 def _run_onedev_probe(args: argparse.Namespace) -> int:
@@ -1275,6 +1517,140 @@ def _run_knowledge_load(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_skill_catalog(args: argparse.Namespace) -> int:
+    try:
+        config = load_config(args.config)
+        skills_cfg = _merge_skills_config(
+            config,
+            roots=args.skill_roots,
+            mandatory=[],
+            optional=[],
+        )
+        if not skills_cfg.roots:
+            raise ConfigError(
+                "skill roots are required (--root or config skills.roots)"
+            )
+        catalog = build_skill_catalog(
+            skills_cfg.roots, max_file_bytes=skills_cfg.max_file_bytes
+        )
+    except (ConfigError, SkillError, KnowledgeError, ValueError, OSError) as exc:
+        stage = getattr(exc, "stage", "skills")
+        sys.stderr.write("skill-catalog failed stage={0}: {1}\n".format(stage, exc))
+        return 1 if bool(getattr(exc, "incomplete", False)) else 2
+    payload = catalog.to_public_dict()
+    if args.json:
+        sys.stdout.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+    else:
+        sys.stdout.write("oar skill-catalog\n")
+        sys.stdout.write("roots={0}\n".format(",".join(catalog.roots)))
+        sys.stdout.write("skill_count={0}\n".format(len(catalog.entries)))
+        for entry in catalog.entries:
+            sys.stdout.write(
+                "skill id={0} tags={1} refs={2} desc={3}\n".format(
+                    entry.id,
+                    ",".join(entry.tags) or "-",
+                    len(entry.references),
+                    entry.description or "-",
+                )
+            )
+    return 0
+
+
+def _skill_review_stub(args):
+    # type: (argparse.Namespace) -> Optional[ReviewInput]
+    changed = tuple(getattr(args, "changed_path", []) or [])
+    diff = ""
+    diff_file = getattr(args, "diff_file", None)
+    if diff_file is not None:
+        diff = _read_bounded(diff_file, MAX_DIFF_BYTES)
+    if not changed and not diff:
+        return None
+    dummy = "a" * 40
+    return ReviewInput(
+        project="skill-load",
+        pr_number=1,
+        title="",
+        description="",
+        source_sha=dummy,
+        target_sha=dummy,
+        merge_base_sha=dummy,
+        diff=diff or "diff --git a/x b/x\n",
+        changed_paths=changed or ("x",),
+        diff_complete=True,
+        diff_truncated=False,
+        diff_empty=not bool(diff.strip()) if diff else False,
+        diff_byte_length=len((diff or "diff --git a/x b/x\n").encode("utf-8")),
+        diff_evidence_source="skill-load match fixture",
+    )
+
+
+def _run_skill_load(args: argparse.Namespace) -> int:
+    try:
+        config = load_config(args.config)
+        selected = resolve_model(config, explicit=args.model)
+        skills_cfg = _merge_skills_config(
+            config,
+            roots=args.skill_roots,
+            mandatory=args.skill_mandatory,
+            optional=args.skill_optional,
+        )
+        if not skills_cfg.roots:
+            raise ConfigError(
+                "skill roots are required (--root or config skills.roots)"
+            )
+        from oar.config import unified_reserve_for
+
+        limit = (
+            args.context_limit_tokens
+            if args.context_limit_tokens is not None
+            else selected.model.context_limit_tokens
+        )
+        if args.already_used_bytes < 0:
+            raise ConfigError("--already-used-bytes must be non-negative")
+        reserve = unified_reserve_for(selected.model, config.knowledge)
+        provider = _build_skill_provider(
+            skills_cfg,
+            context_limit_tokens=limit,
+            already_used_bytes=args.already_used_bytes,
+            output_reserve_tokens=reserve,
+            safety_margin_tokens=config.knowledge.safety_margin_tokens,
+            max_context_length=selected.model.max_context_length,
+            server_context_limit=selected.model.server_context_limit,
+            safety_margin_ratio=selected.model.safety_margin_ratio,
+        )
+        assert provider is not None
+        review = _skill_review_stub(args)
+        _items, manifest = provider.load_with_manifest(review)
+    except (ConfigError, SkillError, KnowledgeError, ValueError, OSError) as exc:
+        stage = getattr(exc, "stage", "skills")
+        incomplete = bool(getattr(exc, "incomplete", False))
+        sys.stderr.write("skill-load failed stage={0}: {1}\n".format(stage, exc))
+        return 1 if incomplete else 2
+
+    sys.stdout.write(skill_manifest_to_summary(manifest))
+    payload = manifest.to_public_dict()
+    if args.json:
+        sys.stdout.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+    if args.output is not None:
+        try:
+            args.output.write_text(
+                json.dumps(payload, indent=2, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+        except OSError as exc:
+            path_s = safe_message(str(args.output), limit=200)
+            reason = safe_message(exc, limit=160)
+            sys.stderr.write(
+                "skill-load failed to write output "
+                "path={0} error={1}: {2}\n".format(
+                    path_s, type(exc).__name__, reason
+                )
+            )
+            return 2
+        sys.stdout.write("wrote_manifest={0}\n".format(args.output))
+    return 0
+
+
 # Test-only injection for synthetic HTTP/Git CLI E2E (#33). Production
 # CLI leaves this None; never set from untrusted PR content.
 _LIVE_ADAPTERS_FOR_TESTS = None  # type: Optional[LiveReviewAdapters]
@@ -1421,11 +1797,18 @@ def _run_synthetic_review(args: argparse.Namespace) -> int:
             mandatory=args.knowledge_mandatory,
             optional=args.knowledge_optional,
         )
+        skills_cfg = _merge_skills_config(
+            config,
+            roots=args.skill_roots,
+            mandatory=args.skill_mandatory,
+            optional=args.skill_optional,
+        )
         from oar.config import unified_reserve_for
 
         reserve = unified_reserve_for(selected.model, knowledge_cfg)
-        provider = _build_knowledge_provider(
+        provider = _build_review_provider(
             knowledge_cfg,
+            skills_cfg,
             context_limit_tokens=selected.model.context_limit_tokens,
             already_used_bytes=0,
             output_reserve_tokens=reserve,
@@ -1436,6 +1819,7 @@ def _run_synthetic_review(args: argparse.Namespace) -> int:
     except (
         ConfigError,
         KnowledgeError,
+        SkillError,
         ValueError,
         OSError,
         UnicodeDecodeError,
@@ -1510,12 +1894,19 @@ def _run_live_review(args: argparse.Namespace) -> int:
             mandatory=args.knowledge_mandatory,
             optional=args.knowledge_optional,
         )
+        skills_cfg = _merge_skills_config(
+            config,
+            roots=args.skill_roots,
+            mandatory=args.skill_mandatory,
+            optional=args.skill_optional,
+        )
         report = run_live_review(
             project=args.project,
             pr_number=args.pr_number,
             config=config,
             selected=selected,
             knowledge=knowledge_cfg,
+            skills=skills_cfg,
             repo_override=args.repo,
             publish=bool(args.publish),
             allow_http=bool(args.allow_http),
@@ -1652,6 +2043,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return _run_validate_result(args)
     if args.command == "knowledge-load":
         return _run_knowledge_load(args)
+    if args.command == "skill-catalog":
+        return _run_skill_catalog(args)
+    if args.command == "skill-load":
+        return _run_skill_load(args)
     if args.command == "review":
         return _run_review(args)
     parser.error(f"unknown command: {args.command}")

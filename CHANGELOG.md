@@ -4,6 +4,23 @@ All notable changes to OneDev AI Reviewer (OAR) are documented here.
 Public entries describe synthetic/mock capabilities only; live OneDev and
 gateway contracts remain unverified until internal probes succeed.
 
+## [0.2.0.dev3] — V0.2.0 skill registry, catalog and manifest
+
+Issue #48 (parent #47): trusted read-only skill directories with
+`SKILL.md`, optional `skill.json` metadata, bounded catalog IDs, tags
+and simple path/import matching. Mandatory skills and required
+references load deterministically; optional skills may be selected by
+ID and match rules. SHA256 manifests record supplied content, selection
+and omission reasons, and estimated tokens. Legacy `knowledge` file
+lists remain supported. Catalog/load CLI: `oar skill-catalog` and
+`oar skill-load`. Skill-root and ID fields are the contract later #37
+profiles should select. This build includes the merged 0.2.0.dev2 tool
+controller (#54). It does not implement #37, #55 or #56, does not add
+an AI selector call, and does not change Traditional Chinese review
+presentation. Matching
+[acceptance guide](docs/acceptance/0.2.0.dev3.md). Does not reuse
+`0.2.0.dev1` or `0.2.0.dev2`.
+
 ## [0.2.0.dev2] — V0.2.0 Phase 1 tool controller
 
 Issue #54 (parent #47): shared bounded read-only tool controller with

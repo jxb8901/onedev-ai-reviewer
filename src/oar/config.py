@@ -71,7 +71,15 @@ _SECRET_KEYS = frozenset(
     }
 )
 _TOP_KEYS = frozenset(
-    {"version", "default_model", "models", "knowledge", "tls", "repository"}
+    {
+        "version",
+        "default_model",
+        "models",
+        "knowledge",
+        "skills",
+        "tls",
+        "repository",
+    }
 )
 _REPOSITORY_KEYS = frozenset(
     {"root", "allow_fetch", "remote", "git_executable", "projects"}
@@ -103,6 +111,17 @@ _KNOWLEDGE_KEYS = frozenset(
         "reasoning_reserve_tokens",
     }
 )
+_SKILLS_KEYS = frozenset(
+    {
+        "roots",
+        "mandatory",
+        "optional",
+        "match_optional",
+        "max_file_bytes",
+        "max_total_bytes",
+    }
+)
+_SKILL_ID_RE = re.compile(r"^[a-z][a-z0-9_-]{0,63}$")
 _TLS_KEYS = frozenset({"onedev", "llm"})
 # Defaults aligned with oar.knowledge / oar.reviewer bounds.
 _DEFAULT_MAX_FILE_BYTES = 64 * 1024
@@ -259,6 +278,32 @@ class KnowledgeConfig:
 
 
 @dataclass(frozen=True)
+class SkillsConfig:
+    """Trusted skill roots and IDs (#48). Later #37 profiles select these."""
+
+    roots: Tuple[str, ...] = ()
+    mandatory: Tuple[str, ...] = ()
+    optional: Tuple[str, ...] = ()
+    match_optional: bool = True
+    max_file_bytes: int = _DEFAULT_MAX_FILE_BYTES
+    max_total_bytes: int = _DEFAULT_MAX_TOTAL_BYTES
+
+    def redacted_summary(self) -> Dict[str, object]:
+        return {
+            "roots": list(self.roots),
+            "mandatory": list(self.mandatory),
+            "optional": list(self.optional),
+            "match_optional": self.match_optional,
+            "max_file_bytes": self.max_file_bytes,
+            "max_total_bytes": self.max_total_bytes,
+        }
+
+    @property
+    def configured(self) -> bool:
+        return bool(self.roots)
+
+
+@dataclass(frozen=True)
 class RepositoryConfig:
     """Trusted Git repository root / fetch policy (#33).
 
@@ -295,6 +340,7 @@ class Config:
     models: Mapping[str, ModelConfig]
     default_model: Optional[str] = None
     knowledge: KnowledgeConfig = KnowledgeConfig()
+    skills: SkillsConfig = SkillsConfig()
     tls: ServiceTlsConfig = ServiceTlsConfig()
     repository: RepositoryConfig = RepositoryConfig()
     source: str = "built-in defaults"
@@ -307,6 +353,7 @@ class Config:
             "source": self.source,
             "default_model": self.default_model,
             "knowledge": self.knowledge.redacted_summary(),
+            "skills": self.skills.redacted_summary(),
             "tls": self.tls.redacted_summary(),
             "repository": self.repository.redacted_summary(),
             "models": {
@@ -337,7 +384,7 @@ def builtin_config() -> Config:
     }
     knowledge = KnowledgeConfig()
     _cross_validate_unified_budgets(models, knowledge)
-    return Config(models=models, knowledge=knowledge)
+    return Config(models=models, knowledge=knowledge, skills=SkillsConfig())
 
 
 def unified_reserve_for(model, knowledge):
@@ -657,6 +704,109 @@ def _parse_knowledge(raw: object) -> KnowledgeConfig:
     )
 
 
+def _parse_skill_id_list(raw: object, where: str) -> Tuple[str, ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, list) or not all(isinstance(p, str) for p in raw):
+        raise ConfigError(f"{where}: must be an array of strings")
+    if len(raw) > 64:
+        raise ConfigError(f"{where}: exceeds 64 entries")
+    seen = set()  # type: Set[str]
+    out = []  # type: List[str]
+    for skill_id in raw:
+        if not _SKILL_ID_RE.fullmatch(skill_id):
+            raise ConfigError(
+                f"{where}: each id must match [a-z][a-z0-9_-]{{0,63}}"
+            )
+        if skill_id in seen:
+            raise ConfigError(f"{where}: duplicate id {skill_id!r}")
+        seen.add(skill_id)
+        out.append(skill_id)
+    return tuple(out)
+
+
+def _parse_skill_roots(raw: object, where: str) -> Tuple[str, ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, list) or not all(isinstance(p, str) for p in raw):
+        raise ConfigError(f"{where}: must be an array of path strings")
+    if len(raw) > 8:
+        raise ConfigError(f"{where}: exceeds 8 roots")
+    out = []  # type: List[str]
+    seen = set()  # type: Set[str]
+    for root in raw:
+        if (
+            not root.strip()
+            or len(root) > 4096
+            or any(ord(c) < 0x20 for c in root)
+        ):
+            raise ConfigError(f"{where}: each root must be a non-empty path string")
+        if root in seen:
+            raise ConfigError(f"{where}: duplicate root")
+        seen.add(root)
+        out.append(root)
+    return tuple(out)
+
+
+def _parse_skills(raw: object) -> SkillsConfig:
+    where = "skills"
+    if raw is None:
+        return SkillsConfig()
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{where}: must be an object")
+    _check_unknown(set(raw), _SKILLS_KEYS, where)
+    roots = _parse_skill_roots(raw.get("roots"), f"{where}.roots")
+    mandatory = _parse_skill_id_list(raw.get("mandatory"), f"{where}.mandatory")
+    optional = _parse_skill_id_list(raw.get("optional"), f"{where}.optional")
+    overlap = set(mandatory) & set(optional)
+    if overlap:
+        raise ConfigError(
+            "{0}: skill id listed as both mandatory and optional: {1}".format(
+                where, ", ".join(sorted(overlap))
+            )
+        )
+    match_optional = raw.get("match_optional", True)
+    if type(match_optional) is not bool:
+        raise ConfigError(f"{where}.match_optional: must be a boolean")
+
+    def bound_int(key: str, default: int, *, lo: int, hi: int) -> int:
+        value = raw.get(key, default)
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, int)
+            or not lo <= value <= hi
+        ):
+            raise ConfigError(
+                f"{where}.{key}: must be an integer in {lo}..{hi}"
+            )
+        return value
+
+    max_file = bound_int(
+        "max_file_bytes", _DEFAULT_MAX_FILE_BYTES, lo=1, hi=_DEFAULT_MAX_TOTAL_BYTES
+    )
+    max_total = bound_int(
+        "max_total_bytes", _DEFAULT_MAX_TOTAL_BYTES, lo=1, hi=_DEFAULT_MAX_TOTAL_BYTES
+    )
+    if max_file > max_total:
+        raise ConfigError(
+            f"{where}.max_file_bytes: must not exceed max_total_bytes"
+        )
+    if not roots and (mandatory or optional):
+        raise ConfigError(
+            "{0}.roots: required when mandatory or optional skill IDs are set".format(
+                where
+            )
+        )
+    return SkillsConfig(
+        roots=roots,
+        mandatory=mandatory,
+        optional=optional,
+        match_optional=match_optional,
+        max_file_bytes=max_file,
+        max_total_bytes=max_total,
+    )
+
+
 def _parse_repository(raw: object) -> RepositoryConfig:
     if raw is None:
         return RepositoryConfig()
@@ -762,6 +912,7 @@ def parse_config(raw: object, *, source: str) -> Config:
         raise ConfigError("config.models: must be a non-empty object")
     models = {alias: _parse_model(alias, entry) for alias, entry in raw_models.items()}
     knowledge = _parse_knowledge(raw.get("knowledge"))
+    skills = _parse_skills(raw.get("skills"))
     tls = _parse_tls(raw.get("tls"))
     repository = _parse_repository(raw.get("repository"))
     _cross_validate_unified_budgets(models, knowledge)
@@ -769,6 +920,7 @@ def parse_config(raw: object, *, source: str) -> Config:
         models=models,
         default_model=default_model,
         knowledge=knowledge,
+        skills=skills,
         tls=tls,
         repository=repository,
         source=source,

@@ -17,6 +17,7 @@ V1 goals: external knowledge, shared PR memory, bounded read-only source expansi
 - [Structured diagnostics](docs/diagnostics.md)
 - [Review result validation](docs/review-result.md)
 - [Knowledge loader & context budget](docs/knowledge.md) (samples: `samples/knowledge/`)
+- [Skill registry, catalog and manifest](docs/skills.md) (samples: `samples/skills/`)
 - [Review engine](docs/review-engine.md) (live project+PR or synthetic mock; dry-run default)
 - [Bounded tool controller](docs/tools.md) (synthetic native/JSON loop; live review stays single-shot)
 - [PR summary publisher](docs/publisher.md) (advisory Markdown; live CLI `--publish` wired)
@@ -43,6 +44,8 @@ PYTHONPATH=src python3 -m oar doctor --help
 PYTHONPATH=src python3 -m oar diagnostics-demo --help
 PYTHONPATH=src python3 -m oar validate-result --help
 PYTHONPATH=src python3 -m oar knowledge-load --help
+PYTHONPATH=src python3 -m oar skill-catalog --help
+PYTHONPATH=src python3 -m oar skill-load --help
 PYTHONPATH=src python3 -m oar review --help
 ```
 

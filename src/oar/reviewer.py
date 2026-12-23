@@ -1048,7 +1048,7 @@ class ReviewEngine:
             bound_kind = ""
             if getattr(exc, "diag_extra", None):
                 bound_kind = str(exc.diag_extra.get("bound_kind") or "")
-            if exc.stage in ("context", "knowledge", "budget"):
+            if exc.stage in ("context", "knowledge", "skills", "budget"):
                 if bound_kind in ("fixed_input", "evidence"):
                     # Fixed engine input bounds / evidence gates only — do
                     # not imply adaptive context overflow.
@@ -2054,7 +2054,7 @@ class ReviewEngine:
             # failures without importing oar.knowledge (cycle avoidance).
             # Preserve cause so OAR-06 can read public_dict/trusted_dict
             # (path/root/stage) without logging file bodies.
-            if type(exc).__name__ == "KnowledgeError" and hasattr(
+            if type(exc).__name__ in ("KnowledgeError", "SkillError") and hasattr(
                 exc, "incomplete"
             ):
                 status = (
