@@ -54,6 +54,8 @@ DEFAULT_MAX_RESULT_BYTES = 32 * 1024
 DEFAULT_MAX_CUMULATIVE_INPUT_TOKENS = 262144
 DEFAULT_MAX_CUMULATIVE_OUTPUT_TOKENS = 64000
 DEFAULT_FINAL_OUTPUT_RESERVE_TOKENS = 4096
+REQUEST_FRAMING_BYTES = 64
+TOOLS_FRAMING_BYTES = 16
 
 _TOOL_NAME_OK = frozenset(
     "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-"
@@ -244,9 +246,67 @@ def estimate_messages_tokens(messages):
     return total
 
 
+def estimate_request_tokens(messages, tools=()):
+    # type: (Sequence[Message], Sequence[Mapping[str, object]]) -> int
+    """Estimate messages plus serialized native tools and request framing."""
+    total = estimate_messages_tokens(messages) + REQUEST_FRAMING_BYTES
+    if tools:
+        encoded = json.dumps(
+            [dict(item) for item in tools],
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        total += len(encoded) + TOOLS_FRAMING_BYTES
+    return total
+
+
 def _canonical_arguments(arguments):
     # type: (Mapping[str, object]) -> str
     return json.dumps(arguments, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def _reject_json_constant(name):
+    # type: (str) -> object
+    raise ValueError("nonstandard JSON constant: {0}".format(name))
+
+
+def _no_duplicate_keys(pairs):
+    # type: (List[Tuple[str, object]]) -> Dict[str, object]
+    obj = {}  # type: Dict[str, object]
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError("duplicate object key")
+        obj[key] = value
+    return obj
+
+
+def strict_json_loads(text):
+    # type: (str) -> object
+    return json.loads(
+        text,
+        object_pairs_hook=_no_duplicate_keys,
+        parse_constant=_reject_json_constant,
+    )
+
+
+def _contains_nonfinite(value):
+    # type: (object) -> bool
+    if isinstance(value, float) and not math.isfinite(value):
+        return True
+    if isinstance(value, Mapping):
+        return any(_contains_nonfinite(item) for item in value.values())
+    if isinstance(value, list):
+        return any(_contains_nonfinite(item) for item in value)
+    return False
+
+
+def _looks_like_tool_envelope(text):
+    # type: (str) -> bool
+    stripped = text.strip()
+    if stripped.startswith("{") or stripped.startswith("["):
+        return True
+    return '"name"' in stripped or '"arguments"' in stripped
 
 
 def parse_json_tool_request(content):
@@ -255,15 +315,17 @@ def parse_json_tool_request(content):
     if not isinstance(content, str) or not content.strip():
         return None, ""
     text = content.strip()
-    if not (text.startswith("{") and text.endswith("}")):
+    looks_tool = _looks_like_tool_envelope(text)
+    if not looks_tool:
         return None, ""
     try:
-        parsed = json.loads(text)
+        parsed = strict_json_loads(text)
     except (ValueError, RecursionError):
-        return None, ""
+        return None, "malformed_json_tool"
     if not isinstance(parsed, Mapping):
-        return None, ""
+        return None, "malformed_json_tool"
     if "name" not in parsed and "arguments" not in parsed:
+        # Review-result JSON is a final response, not a tool request.
         return None, ""
     extra = [key for key in parsed.keys() if key not in ("name", "arguments")]
     if extra or "name" not in parsed or "arguments" not in parsed:
@@ -272,7 +334,7 @@ def parse_json_tool_request(content):
     arguments = parsed.get("arguments")
     if not isinstance(name, str) or not name.strip():
         return None, "malformed_json_tool"
-    if not isinstance(arguments, Mapping):
+    if not isinstance(arguments, Mapping) or _contains_nonfinite(arguments):
         return None, "malformed_tool_arguments"
     return {"name": name.strip(), "arguments": dict(arguments)}, ""
 
@@ -430,8 +492,18 @@ class ToolController(object):
         if not history or not all(isinstance(item, Message) for item in history):
             raise ValueError("messages must not be empty")
 
+        # Explicit native/json with no tools is invalid; do not silently
+        # downgrade to protocol none.
+        if self._protocol in (PROTOCOL_JSON, PROTOCOL_NATIVE) and not self._registry.names():
+            raise ToolControllerError(
+                "explicit tool protocol requires a non-empty registry",
+                status=ExecutionStatus.FAILED,
+                reason="empty_registry",
+                protocol=self._protocol,
+            )
+
         # Default / live review: one completion, no tools offered.
-        if self._protocol == PROTOCOL_NONE or not self._registry.names():
+        if self._protocol == PROTOCOL_NONE:
             request = ChatRequest(
                 model=model,
                 messages=tuple(history),
@@ -456,6 +528,11 @@ class ToolController(object):
         seen_calls = set()  # type: set
         seen_ids = set()  # type: set
         executed_names = []  # type: List[str]
+        tools_payload = (
+            self._registry.native_tools()
+            if self._protocol == PROTOCOL_NATIVE
+            else ()
+        )
 
         while True:
             self._guard_cancel_and_time(started, llm_calls, tool_calls)
@@ -469,11 +546,10 @@ class ToolController(object):
             remaining_output = (
                 self._limits.max_cumulative_output_tokens - output_used
             )
-            # Keep a final-response reserve until the model actually stops.
-            reserve = self._limits.final_output_reserve_tokens
-            if remaining_output <= 0 or (
-                llm_calls > 0 and remaining_output < reserve
-            ):
+            send_max = remaining_output
+            if max_tokens is not None:
+                send_max = min(send_max, max_tokens)
+            if send_max <= 0:
                 raise self._fail(
                     "output token budget exhausted",
                     "output_token_budget",
@@ -481,7 +557,7 @@ class ToolController(object):
                     tool_calls,
                 )
 
-            estimated_input = estimate_messages_tokens(history)
+            estimated_input = estimate_request_tokens(history, tools_payload)
             if input_used + estimated_input > self._limits.max_cumulative_input_tokens:
                 raise self._fail(
                     "input token budget exhausted",
@@ -489,15 +565,56 @@ class ToolController(object):
                     llm_calls,
                     tool_calls,
                 )
-            self._plan_budget(estimated_input, llm_calls, tool_calls)
+            context_output_cap = self._plan_budget(
+                estimated_input, llm_calls, tool_calls
+            )
+            if context_output_cap is not None:
+                send_max = min(send_max, context_output_cap)
+            if send_max <= 0:
+                raise self._fail(
+                    "output token budget exhausted",
+                    "output_token_budget",
+                    llm_calls,
+                    tool_calls,
+                )
 
+            remaining_time = float(self._limits.max_total_seconds) - (
+                self._clock() - started
+            )
+            if remaining_time <= 0:
+                raise self._fail(
+                    "tool controller timed out",
+                    "timeout",
+                    llm_calls,
+                    tool_calls,
+                )
             request = self._build_request(
-                model, history, run_id, max_tokens, temperature
+                model,
+                history,
+                run_id,
+                send_max,
+                temperature,
+                timeout_seconds=remaining_time,
             )
             response = self._llm.complete(request)
             llm_calls += 1
-            input_used += self._account_input(response, estimated_input)
-            output_used += self._account_output(response, max_tokens)
+            self._guard_cancel_and_time(started, llm_calls, tool_calls)
+            accounted_input = self._account_input(response, estimated_input)
+            accounted_output = self._account_output(response, send_max)
+            input_used += accounted_input
+            output_used += accounted_output
+            if (
+                input_used > self._limits.max_cumulative_input_tokens
+                or output_used > self._limits.max_cumulative_output_tokens
+                or accounted_output > send_max
+            ):
+                raise self._fail(
+                    "response exceeded the remaining token budget",
+                    "response_budget_overflow",
+                    llm_calls,
+                    tool_calls,
+                    response,
+                )
 
             if self._is_native_tool_turn(response):
                 if self._protocol != PROTOCOL_NATIVE:
@@ -509,19 +626,14 @@ class ToolController(object):
                         response,
                         status=ExecutionStatus.FAILED,
                     )
+                self._reserve_final_before_tools(
+                    started, llm_calls, tool_calls, rounds, output_used, response
+                )
                 rounds += 1
                 if rounds > self._limits.max_rounds:
                     raise self._fail(
                         "tool round budget exhausted",
                         "tool_round_budget",
-                        llm_calls,
-                        tool_calls,
-                        response,
-                    )
-                if llm_calls >= self._limits.max_llm_calls:
-                    raise self._fail(
-                        "final response budget exhausted",
-                        "final_response_reserve",
                         llm_calls,
                         tool_calls,
                         response,
@@ -540,6 +652,7 @@ class ToolController(object):
                         tool_calls,
                         llm_calls,
                         native_id=call.id,
+                        started=started,
                     )
                 continue
 
@@ -578,19 +691,14 @@ class ToolController(object):
                     )
 
             if json_request is not None:
+                self._reserve_final_before_tools(
+                    started, llm_calls, tool_calls, rounds, output_used, response
+                )
                 rounds += 1
                 if rounds > self._limits.max_rounds:
                     raise self._fail(
                         "tool round budget exhausted",
                         "tool_round_budget",
-                        llm_calls,
-                        tool_calls,
-                        response,
-                    )
-                if llm_calls >= self._limits.max_llm_calls:
-                    raise self._fail(
-                        "final response budget exhausted",
-                        "final_response_reserve",
                         llm_calls,
                         tool_calls,
                         response,
@@ -605,9 +713,11 @@ class ToolController(object):
                     tool_calls,
                     llm_calls,
                     native_id="",
+                    started=started,
                 )
                 continue
 
+            self._guard_cancel_and_time(started, llm_calls, tool_calls)
             return ControllerResult(
                 response=response,
                 protocol=self._protocol,
@@ -616,8 +726,16 @@ class ToolController(object):
                 tool_names=tuple(executed_names),
             )
 
-    def _build_request(self, model, history, run_id, max_tokens, temperature):
-        # type: (str, List[Message], str, Optional[int], Optional[float]) -> ChatRequest
+    def _build_request(
+        self,
+        model,
+        history,
+        run_id,
+        max_tokens,
+        temperature,
+        timeout_seconds=None,
+    ):
+        # type: (str, List[Message], str, Optional[int], Optional[float], Optional[float]) -> ChatRequest
         if self._protocol == PROTOCOL_NATIVE:
             return ChatRequest(
                 model=model,
@@ -628,6 +746,7 @@ class ToolController(object):
                 tools=self._registry.native_tools(),
                 tool_choice="auto",
                 accept_tool_calls=True,
+                timeout_seconds=timeout_seconds,
             )
         return ChatRequest(
             model=model,
@@ -635,7 +754,39 @@ class ToolController(object):
             run_id=run_id,
             max_tokens=max_tokens,
             temperature=temperature,
+            timeout_seconds=timeout_seconds,
         )
+
+    def _reserve_final_before_tools(
+        self, started, llm_calls, tool_calls, rounds, output_used, response
+    ):
+        # type: (float, int, int, int, int, ChatResponse) -> None
+        self._guard_cancel_and_time(started, llm_calls, tool_calls)
+        if llm_calls >= self._limits.max_llm_calls:
+            raise self._fail(
+                "final response budget exhausted",
+                "final_response_reserve",
+                llm_calls,
+                tool_calls,
+                response,
+            )
+        remaining_output = self._limits.max_cumulative_output_tokens - output_used
+        if remaining_output < self._limits.final_output_reserve_tokens:
+            raise self._fail(
+                "final response budget exhausted",
+                "final_response_reserve",
+                llm_calls,
+                tool_calls,
+                response,
+            )
+        if rounds + 1 > self._limits.max_rounds:
+            raise self._fail(
+                "tool round budget exhausted",
+                "tool_round_budget",
+                llm_calls,
+                tool_calls,
+                response,
+            )
 
     def _is_native_tool_turn(self, response):
         # type: (ChatResponse) -> bool
@@ -675,7 +826,7 @@ class ToolController(object):
                     response,
                 )
             try:
-                arguments = json.loads(call.arguments)
+                arguments = strict_json_loads(call.arguments)
             except (ValueError, RecursionError):
                 raise self._fail(
                     "tool arguments are malformed",
@@ -685,7 +836,7 @@ class ToolController(object):
                     response,
                     status=ExecutionStatus.FAILED,
                 )
-            if not isinstance(arguments, dict):
+            if not isinstance(arguments, dict) or _contains_nonfinite(arguments):
                 raise self._fail(
                     "tool arguments are malformed",
                     "malformed_tool_arguments",
@@ -707,8 +858,12 @@ class ToolController(object):
         tool_calls,
         llm_calls,
         native_id,
+        started,
     ):
-        # type: (str, Mapping[str, object], List[Message], set, List[str], int, int, str) -> int
+        # type: (str, Mapping[str, object], List[Message], set, List[str], int, int, str, float) -> int
+        # Handlers are synchronous and cannot be preempted; cancellation and
+        # the deadline are checked immediately before and after each handler.
+        self._guard_cancel_and_time(started, llm_calls, tool_calls)
         fingerprint = name + "\n" + _canonical_arguments(arguments)
         if fingerprint in seen_calls:
             raise self._fail(
@@ -735,6 +890,7 @@ class ToolController(object):
             exc.llm_calls = llm_calls
             exc.tool_calls = tool_calls
             raise
+        self._guard_cancel_and_time(started, llm_calls, tool_calls)
         seen_calls.add(fingerprint)
         executed_names.append(name)
         if self._protocol == PROTOCOL_NATIVE:
@@ -780,9 +936,9 @@ class ToolController(object):
         )
 
     def _plan_budget(self, estimated_input, llm_calls, tool_calls):
-        # type: (int, int, int) -> None
+        # type: (int, int, int) -> Optional[int]
         if self._budget is None:
-            return
+            return None
         try:
             plan = plan_adaptive_budget(
                 estimated_input,
@@ -808,6 +964,7 @@ class ToolController(object):
                 llm_calls,
                 tool_calls,
             )
+        return plan.output_reserve_tokens
 
     def _guard_cancel_and_time(self, started, llm_calls, tool_calls):
         # type: (float, int, int) -> None
@@ -834,14 +991,12 @@ class ToolController(object):
             return usage.prompt_tokens
         return estimated
 
-    def _account_output(self, response, max_tokens):
-        # type: (ChatResponse, Optional[int]) -> int
+    def _account_output(self, response, sent_max_tokens):
+        # type: (ChatResponse, int) -> int
         usage = response.usage if isinstance(response.usage, Usage) else Usage()
         if usage.completion_tokens is not None:
             return usage.completion_tokens
-        if max_tokens is not None:
-            return max_tokens
-        return self._limits.final_output_reserve_tokens
+        return sent_max_tokens
 
     def _fail(
         self,

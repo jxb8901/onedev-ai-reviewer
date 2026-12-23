@@ -136,6 +136,7 @@ class ChatRequest:
     tools: Tuple[Mapping[str, object], ...] = field(default=(), repr=False)
     tool_choice: Optional[str] = None
     accept_tool_calls: bool = False
+    timeout_seconds: Optional[float] = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.model, str) or not self.model.strip():
@@ -166,6 +167,13 @@ class ChatRequest:
             raise ValueError("tool_choice must be a non-empty string or null")
         if not isinstance(self.accept_tool_calls, bool):
             raise ValueError("accept_tool_calls must be a boolean")
+        if self.timeout_seconds is not None and (
+            isinstance(self.timeout_seconds, bool)
+            or not isinstance(self.timeout_seconds, (int, float))
+            or not math.isfinite(float(self.timeout_seconds))
+            or float(self.timeout_seconds) <= 0
+        ):
+            raise ValueError("timeout_seconds must be a finite positive number")
 
 
 @dataclass(frozen=True)
@@ -713,10 +721,13 @@ class SimulatedGatewayClient:
         ctx = {"run_id": request.run_id, "model": request.model}
         body_obj = serialize_chat_request(request)
         started = time.monotonic()
+        timeout = self._timeout
+        if request.timeout_seconds is not None:
+            timeout = min(timeout, float(request.timeout_seconds))
         try:
             # Single attempt only — no automatic retries on timeout/transport.
             result = self._transport(
-                json.dumps(body_obj).encode(), self._timeout
+                json.dumps(body_obj).encode(), timeout
             )
         except Exception as exc:
             # Normalize to a fixed public message (never echo raw exception
@@ -727,7 +738,7 @@ class SimulatedGatewayClient:
 
                 raise LLMTimeoutError(
                     "gateway request timed out",
-                    timeout_seconds=self._timeout,
+                    timeout_seconds=timeout,
                     elapsed_ms=int((time.monotonic() - started) * 1000),
                     timeout_kind=classify_timeout_kind(exc),
                     retries=0,
@@ -911,7 +922,10 @@ class OpenAICompatibleClient(object):
                     continue
                 body_obj[key] = value
         status, raw, latency_ms = self._post_chat_raw(
-            body_obj, run_id=request.run_id, requested_model=request.model
+            body_obj,
+            run_id=request.run_id,
+            requested_model=request.model,
+            timeout_seconds=request.timeout_seconds,
         )
         return parse_chat_response(
             raw,

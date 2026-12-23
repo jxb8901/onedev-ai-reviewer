@@ -10,7 +10,13 @@ Issue #54 (parent #47): shared bounded read-only tool controller with
 explicit `none` / `json` / `native` protocols, allowlisted registry,
 strict arguments, cumulative call/tool/token/time/result bounds,
 duplicate detection, cancellation, final-response reserve, and
-fail-closed protocol mismatch. The OpenAI-compatible adapter can
+fail-closed protocol mismatch. Review follow-up clamps each request
+`max_tokens` to the remaining cumulative and context budget, accounts
+missing usage with the sent cap, reserves final capacity before tools,
+rechecks cancellation and deadlines around completions and handlers,
+includes native schemas in the input estimate, rejects explicit
+protocols with an empty registry, and treats malformed JSON tool
+envelopes as failures. The OpenAI-compatible adapter can
 serialize tool messages when the controller opts in; default parse
 still rejects `finish_reason=tool_calls`. Live and mock `oar review`
 stay single-shot. Native mode is not enabled. JSON review fallback is

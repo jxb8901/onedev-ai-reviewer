@@ -48,13 +48,14 @@ def _response(
     tool_calls=(),
     reasoning=None,
     request_id="req-1",
+    usage=None,
 ):
     return ChatResponse(
         content=content,
         requested_model=model,
         actual_model="mock:" + model,
         finish_reason=finish_reason,
-        usage=_usage(),
+        usage=_usage() if usage is None else usage,
         request_id=request_id,
         latency_ms=1,
         mode="mock",
@@ -332,23 +333,29 @@ class ToolControllerTests(unittest.TestCase):
         self.assertEqual(len(client.requests), 1)
 
     def test_timeout_before_call(self):
-        ticks = [0.0, 200.0]
+        state = {"now": 0.0}
 
         def clock():
-            if ticks:
-                return ticks.pop(0)
-            return 200.0
+            return state["now"]
 
         client = ScriptedClient([_response("unused")])
         limits = ToolLimits(max_total_seconds=30.0)
+        controller = ToolController(
+            client,
+            protocol=PROTOCOL_JSON,
+            registry=_echo_registry(),
+            limits=limits,
+            clock=clock,
+        )
+
+        def jumping_clock():
+            current = state["now"]
+            state["now"] = 200.0
+            return current
+
+        controller._clock = jumping_clock
         with self.assertRaises(ToolControllerError) as ctx:
-            ToolController(
-                client,
-                protocol=PROTOCOL_JSON,
-                registry=_echo_registry(),
-                limits=limits,
-                clock=clock,
-            ).run("qwen", (Message("user", "x"),))
+            controller.run("qwen", (Message("user", "x"),))
         self.assertEqual(ctx.exception.reason, "timeout")
         self.assertEqual(client.requests, [])
 
@@ -508,6 +515,237 @@ class ToolControllerTests(unittest.TestCase):
         self.assertFalse(client.requests[0].accept_tool_calls)
         self.assertEqual(report.status.value, "COMPLETED")
         self.assertEqual(report.verdict.value, "NO_FINDINGS")
+
+    def test_empty_registry_rejects_explicit_protocol(self):
+        for protocol in (PROTOCOL_JSON, PROTOCOL_NATIVE):
+            with self.subTest(protocol=protocol):
+                client = ScriptedClient([_response("unused")])
+                with self.assertRaises(ToolControllerError) as ctx:
+                    ToolController(
+                        client, protocol=protocol, registry=ToolRegistry()
+                    ).run("qwen", (Message("user", "x"),))
+                self.assertEqual(ctx.exception.reason, "empty_registry")
+                self.assertEqual(client.requests, [])
+
+    def test_request_max_tokens_clamped_for_both_protocols(self):
+        for protocol in (PROTOCOL_JSON, PROTOCOL_NATIVE):
+            with self.subTest(protocol=protocol):
+                client = ScriptedClient([_response("done")])
+                limits = ToolLimits(
+                    max_cumulative_output_tokens=100,
+                    final_output_reserve_tokens=40,
+                    max_llm_calls=4,
+                )
+                ToolController(
+                    client,
+                    protocol=protocol,
+                    registry=_echo_registry(),
+                    limits=limits,
+                ).run("qwen", (Message("user", "x"),), max_tokens=80)
+                self.assertEqual(client.requests[0].max_tokens, 80)
+                omitted = ScriptedClient([_response("done")])
+                ToolController(
+                    omitted,
+                    protocol=protocol,
+                    registry=_echo_registry(),
+                    limits=limits,
+                ).run("qwen", (Message("user", "x"),))
+                self.assertEqual(omitted.requests[0].max_tokens, 100)
+
+    def test_missing_usage_accounts_sent_cap(self):
+        for protocol in (PROTOCOL_JSON, PROTOCOL_NATIVE):
+            with self.subTest(protocol=protocol):
+                client = ScriptedClient(
+                    [_response("done", usage=Usage())]
+                )
+                limits = ToolLimits(
+                    max_cumulative_output_tokens=50,
+                    final_output_reserve_tokens=10,
+                    max_llm_calls=1,
+                )
+                result = ToolController(
+                    client,
+                    protocol=protocol,
+                    registry=_echo_registry(),
+                    limits=limits,
+                ).run("qwen", (Message("user", "x"),))
+                self.assertEqual(result.response.content, "done")
+                self.assertEqual(client.requests[0].max_tokens, 50)
+
+    def test_final_turn_overflow_rejected(self):
+        for protocol in (PROTOCOL_JSON, PROTOCOL_NATIVE):
+            with self.subTest(protocol=protocol):
+                client = ScriptedClient(
+                    [_response("done", usage=Usage(8, 40, 48))]
+                )
+                limits = ToolLimits(
+                    max_cumulative_output_tokens=20,
+                    final_output_reserve_tokens=4,
+                    max_llm_calls=1,
+                )
+                with self.assertRaises(ToolControllerError) as ctx:
+                    ToolController(
+                        client,
+                        protocol=protocol,
+                        registry=_echo_registry(),
+                        limits=limits,
+                    ).run("qwen", (Message("user", "x"),), max_tokens=20)
+                self.assertEqual(ctx.exception.reason, "response_budget_overflow")
+                self.assertEqual(len(client.requests), 1)
+
+    def test_reserve_final_capacity_before_tools(self):
+        client = ScriptedClient(
+            [
+                _response(
+                    "",
+                    finish_reason="tool_calls",
+                    tool_calls=(_native_call(),),
+                    usage=Usage(8, 25, 33),
+                )
+            ]
+        )
+        limits = ToolLimits(
+            max_cumulative_output_tokens=40,
+            final_output_reserve_tokens=20,
+            max_llm_calls=4,
+        )
+        with self.assertRaises(ToolControllerError) as ctx:
+            ToolController(
+                client,
+                protocol=PROTOCOL_NATIVE,
+                registry=_echo_registry(),
+                limits=limits,
+            ).run("qwen", (Message("user", "x"),))
+        self.assertEqual(ctx.exception.reason, "final_response_reserve")
+        self.assertEqual(len(client.requests), 1)
+
+    def test_timeout_after_slow_completion(self):
+        state = {"now": 0.0}
+
+        def clock():
+            return state["now"]
+
+        class SlowClient(ScriptedClient):
+            def complete(self, request):
+                state["now"] = 90.0
+                return ScriptedClient.complete(self, request)
+
+        client = SlowClient([_response("done")])
+        limits = ToolLimits(max_total_seconds=30.0)
+        with self.assertRaises(ToolControllerError) as ctx:
+            ToolController(
+                client,
+                protocol=PROTOCOL_JSON,
+                registry=_echo_registry(),
+                limits=limits,
+                clock=clock,
+            ).run("qwen", (Message("user", "x"),))
+        self.assertEqual(ctx.exception.reason, "timeout")
+        self.assertEqual(len(client.requests), 1)
+        self.assertIsNotNone(client.requests[0].timeout_seconds)
+
+    def test_cancellation_stops_after_first_of_multiple_tools(self):
+        state = {"cancel": False, "calls": 0}
+        registry = ToolRegistry()
+
+        def handler(arguments):
+            state["calls"] += 1
+            state["cancel"] = True
+            return json.dumps({"ok": True})
+
+        registry.register(
+            ToolSpec(
+                name="echo_nonce",
+                description="Return the supplied nonce.",
+                parameters={"type": "object"},
+                required=("nonce",),
+                allowed=("nonce",),
+                arg_types={"nonce": str},
+            ),
+            handler,
+        )
+        client = ScriptedClient(
+            [
+                _response(
+                    "",
+                    finish_reason="tool_calls",
+                    tool_calls=(
+                        _native_call("a", "call_1"),
+                        _native_call("b", "call_2"),
+                    ),
+                )
+            ]
+        )
+        with self.assertRaises(ToolControllerError) as ctx:
+            ToolController(
+                client,
+                protocol=PROTOCOL_NATIVE,
+                registry=registry,
+                cancel_check=lambda: state["cancel"],
+            ).run("qwen", (Message("user", "x"),))
+        self.assertEqual(ctx.exception.reason, "cancelled")
+        self.assertEqual(state["calls"], 1)
+
+    def test_large_native_schema_blocks_gateway_call(self):
+        registry = ToolRegistry()
+        registry.register(
+            ToolSpec(
+                name="echo_nonce",
+                description="D" * 400,
+                parameters={"type": "object"},
+                required=("nonce",),
+                allowed=("nonce",),
+                arg_types={"nonce": str},
+            ),
+            lambda arguments: "ok",
+        )
+        client = ScriptedClient([_response("unused")])
+        budget = BudgetSettings(
+            context_length=64,
+            max_context_length=64,
+            safety_margin_ratio=0.0,
+            output_reserve_tokens=8,
+        )
+        with self.assertRaises(ToolControllerError) as ctx:
+            ToolController(
+                client,
+                protocol=PROTOCOL_NATIVE,
+                registry=registry,
+                budget=budget,
+            ).run("qwen", (Message("user", "x"),))
+        self.assertEqual(ctx.exception.reason, "mandatory_overflow")
+        self.assertEqual(client.requests, [])
+
+    def test_truncated_json_tool_envelope_is_not_final(self):
+        client = ScriptedClient(
+            [_response('{"name":"lookup","arguments":')]
+        )
+        with self.assertRaises(ToolControllerError) as ctx:
+            ToolController(
+                client, protocol=PROTOCOL_JSON, registry=_echo_registry()
+            ).run("qwen", (Message("user", "x"),))
+        self.assertEqual(ctx.exception.reason, "malformed_json_tool")
+
+    def test_duplicate_keys_and_nonfinite_json_rejected(self):
+        client = ScriptedClient(
+            [_response('{"name":"echo_nonce","name":"echo_nonce","arguments":{"nonce":"n1"}}')]
+        )
+        with self.assertRaises(ToolControllerError) as ctx:
+            ToolController(
+                client, protocol=PROTOCOL_JSON, registry=_echo_registry()
+            ).run("qwen", (Message("user", "x"),))
+        self.assertEqual(ctx.exception.reason, "malformed_json_tool")
+        client = ScriptedClient(
+            [_response('{"name":"echo_nonce","arguments":{"nonce":NaN}}')]
+        )
+        with self.assertRaises(ToolControllerError) as ctx:
+            ToolController(
+                client, protocol=PROTOCOL_JSON, registry=_echo_registry()
+            ).run("qwen", (Message("user", "x"),))
+        self.assertIn(
+            ctx.exception.reason,
+            ("malformed_json_tool", "malformed_tool_arguments"),
+        )
 
 
 class AdapterToolParseTests(unittest.TestCase):

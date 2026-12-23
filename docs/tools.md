@@ -50,10 +50,17 @@ The production review registry is empty until #55.
 Each tool-enabled run enforces:
 
 - per-request adaptive context budget when budget settings are supplied
+- serialized native tool schemas and request framing in the input estimate
+- an explicit request `max_tokens` clamped to the remaining cumulative
+  output budget and the context output reserve
 - cumulative LLM calls, tool calls, rounds, time, input tokens and
-  output tokens
-- a reserved final LLM call after a tool request
+  output tokens, using the sent `max_tokens` cap when usage is missing
+- a reserved final LLM call and output capacity **before** tools execute
 - a maximum tool-result size
+
+An over-budget response is rejected before tool execution or success.
+Explicit `json` or `native` with an empty registry fails before any
+gateway call.
 
 Mandatory context is never dropped to make a later turn fit. Overflow,
 timeout, cancellation, or an unresolved required continuation is
@@ -61,6 +68,12 @@ timeout, cancellation, or an unresolved required continuation is
 
 When the model returns a final answer without requesting a tool, the
 controller stops. It does not add a call.
+
+Cancellation and the total deadline are checked after each completion,
+before and after each tool handler, and before success. Remaining time
+is passed to the adapter as `timeout_seconds` when the client supports
+it. Tool handlers are synchronous and cannot be preempted; a handler
+that ignores the deadline is detected only after it returns.
 
 ## Diagnostics
 
