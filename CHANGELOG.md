@@ -4,7 +4,7 @@ All notable changes to OneDev AI Reviewer (OAR) are documented here.
 Public entries describe synthetic/mock capabilities only; live OneDev and
 gateway contracts remain unverified until internal probes succeed.
 
-## [0.2.0.dev5] — V0.2.0 Phase 1 LLM observability
+## [0.2.0.dev2] — V0.2.0 Phase 1 LLM observability
 
 Issue #56 (parent #47): non-streaming LLM interaction telemetry.
 Default review runs emit concise progress and a usage summary on
@@ -22,12 +22,13 @@ transient memory only when that evidence says `required`. Debug
 `est_instructions` includes trusted profile/instruction text and
 `est_skills` counts supplied #48 skill registry content, including
 profile-selected skills. No extra LLM calls and no streaming. Live and
-mock `oar review` stay single-shot. This build includes the merged
-0.2.0.dev2 tool controller (#54), 0.2.0.dev3 skill registry (#48), and
+mock `oar review` stay single-shot. This delivery reuses the
+`0.2.0.dev2` package identity by explicit request and includes the
+merged #54 tool controller, 0.2.0.dev3 skill registry (#48), and
 0.2.0.dev4 trusted profiles (#37). Matching
-[acceptance guide](docs/acceptance/0.2.0.dev5.md). Live gateway and
-OneDev contracts are not claimed. Does not reuse `0.2.0.dev2`,
-`0.2.0.dev3` or `0.2.0.dev4`.
+[acceptance guide](docs/acceptance/0.2.0.dev2.md). Live gateway and
+OneDev contracts are not claimed. The earlier #54 `0.2.0.dev2`
+changelog entry is retained below as historical record.
 
 ## [0.2.0.dev4] — V0.2.0 trusted profiles and review instructions
 
@@ -66,7 +67,7 @@ presentation. Matching
 [acceptance guide](docs/acceptance/0.2.0.dev3.md). Does not reuse
 `0.2.0.dev1` or `0.2.0.dev2`.
 
-## [0.2.0.dev2] — V0.2.0 Phase 1 tool controller
+## [0.2.0.dev2 / #54 historical] — V0.2.0 Phase 1 tool controller
 
 Issue #54 (parent #47): shared bounded read-only tool controller with
 explicit `none` / `json` / `native` protocols, allowlisted registry,
