@@ -1,16 +1,13 @@
 """OneDev AI Reviewer (OAR).
 
-V0.1.0 foundation package. This release adds the CLI entry point, OneDev
-REST client/probe (OAR-02), LLM gateway interface/mock plus OpenAI-
-compatible adapter (OAR-03 / OAR-29), local Git merge-base diff access
-(OAR-04), trusted configuration/model aliases (OAR-05), structured
-diagnostics (OAR-06), review engine (OAR-07), structured review result
-validation (OAR-08), PR summary publisher (OAR-09), basic knowledge
-loader/context budget (OAR-10), offline packaging plus expanded host
-doctor / automated acceptance (OAR-11), and live CLI PR review wiring
-(#33) with dry-run default and explicit publish.
+V0.2.0 Phase 0 development package. Builds on the V0.1.0 foundation,
+including the 0.1.0.dev2 Traditional Chinese review presentation, and
+adds the opt-in per-alias gateway capability probe and explicit limits
+probe (#30). This package does not change review comment presentation.
+Live gateway contracts remain unverified until human probes.
 """
 
-__version__ = "0.1.0.dev2"
+__version__ = "0.2.0.dev1"
 
 __all__ = ["__version__"]
+

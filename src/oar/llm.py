@@ -752,6 +752,79 @@ class OpenAICompatibleClient(object):
                 if key in body_obj:
                     continue
                 body_obj[key] = value
+        status, raw, latency_ms = self._post_chat_raw(
+            body_obj, run_id=request.run_id, requested_model=request.model
+        )
+        return parse_chat_response(
+            raw,
+            requested_model=request.model,
+            run_id=request.run_id,
+            mode="live",
+            latency_ms=latency_ms,
+            http_status=status,
+        )
+
+    def post_chat_json(
+        self, body_obj, run_id="", requested_model="", timeout_seconds=None
+    ):
+        # type: (Mapping[str, object], str, str, Optional[float]) -> Tuple[int, Mapping[str, object], int]
+        """POST a non-streaming chat body and return parsed JSON.
+
+        Used by the opt-in capability probe (#30). Does not apply the
+        review success policy (``finish_reason=stop`` and non-empty
+        content). Never streams. Never retries. Never calls ``/models``.
+        """
+        if not isinstance(body_obj, Mapping):
+            raise ValueError("chat body must be a mapping")
+        payload = dict(body_obj)
+        payload["stream"] = False
+        if "model" not in payload or not payload.get("model"):
+            payload["model"] = self._config.model_id or requested_model
+        if self._config.reasoning_params:
+            for key, value in self._config.reasoning_params.items():
+                if key in payload:
+                    continue
+                payload[key] = value
+        status, raw, latency_ms = self._post_chat_raw(
+            body_obj=payload,
+            run_id=run_id,
+            requested_model=requested_model or str(payload.get("model") or ""),
+            timeout_seconds=timeout_seconds,
+        )
+        ctx = {
+            "run_id": run_id,
+            "model": requested_model,
+            "http_status": status,
+        }
+        if len(raw) > MAX_RESPONSE_BYTES:
+            raise MalformedResponseError(
+                "gateway response exceeds size limit", **ctx
+            )
+        try:
+            parsed = json.loads(raw)
+        except (ValueError, UnicodeDecodeError, RecursionError) as exc:
+            raise MalformedResponseError(
+                "gateway response is not valid JSON", **ctx
+            ) from exc
+        if not isinstance(parsed, Mapping):
+            raise MalformedResponseError(
+                "gateway response is not a JSON object", **ctx
+            )
+        return status, parsed, latency_ms
+
+    def _post_chat_raw(
+        self, body_obj, run_id="", requested_model="", timeout_seconds=None
+    ):
+        # type: (Mapping[str, object], str, str, Optional[float]) -> Tuple[int, bytes, int]
+        """Single non-streaming POST; returns status, raw body, latency."""
+        from oar.http import (
+            HttpError,
+            HttpRedirectError,
+            HttpTimeoutError,
+            request_json,
+        )
+
+        ctx = {"run_id": run_id, "model": requested_model}
         headers = {
             "Accept": "application/json",
             "Content-Type": "application/json",
@@ -760,6 +833,15 @@ class OpenAICompatibleClient(object):
         }
         started = time.monotonic()
         configured_timeout = float(self._config.timeout_seconds)
+        if timeout_seconds is not None:
+            if (
+                isinstance(timeout_seconds, bool)
+                or not isinstance(timeout_seconds, (int, float))
+                or not math.isfinite(float(timeout_seconds))
+                or float(timeout_seconds) <= 0
+            ):
+                raise ValueError("timeout_seconds must be a finite positive number")
+            configured_timeout = min(configured_timeout, float(timeout_seconds))
 
         def _timeout_kwargs(exc):
             # type: (BaseException) -> Dict[str, object]
@@ -842,14 +924,7 @@ class OpenAICompatibleClient(object):
                 ) from exc
             raise LLMTransportError("gateway transport failed", **ctx) from exc
         latency_ms = int((time.monotonic() - started) * 1000)
-        return parse_chat_response(
-            raw,
-            requested_model=request.model,
-            run_id=request.run_id,
-            mode="live",
-            latency_ms=latency_ms,
-            http_status=status,
-        )
+        return status, raw, latency_ms
 
 
 # Doctor live/synthetic probe budget: bounded, model-aware, one request.
@@ -1210,12 +1285,15 @@ def build_openai_client(
     tls,  # type: Any
     environ=None,  # type: Optional[Mapping[str, str]]
     opener=None,  # type: Optional[Any]
+    timeout_seconds=None,  # type: Optional[float]
 ):
     # type: (...) -> OpenAICompatibleClient
     """Build a live-transport client from trusted model + TLS settings.
 
     Credentials are read from the named environment variable. Insecure TLS
     settings emit stderr warnings. Never accepts PR content as configuration.
+    Optional ``timeout_seconds`` overrides the model timeout for a bounded
+    probe run; it does not mutate trusted configuration.
     """
     import os
     import sys
@@ -1246,7 +1324,11 @@ def build_openai_client(
     cfg = OpenAIClientConfig(
         endpoint=model.endpoint,
         api_key=api_key,
-        timeout_seconds=float(model.timeout_seconds),
+        timeout_seconds=(
+            float(model.timeout_seconds)
+            if timeout_seconds is None
+            else float(timeout_seconds)
+        ),
         model_id=model.model_id,
         max_output_tokens=max_out,
         context_limit_tokens=context,

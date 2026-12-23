@@ -20,6 +20,20 @@ prompt bodies into public issues.
 Exit codes: `0` all non-skipped checks ok; `1` failed check; `2` config
 error or live-LLM unverified. Live probe success ≠ contract acceptance.
 
+### Capability / limits probes (#30)
+
+| Observation | Likely cause | What to do |
+|---|---|---|
+| `error: probe requires explicit --model ALIAS` | Missing `--model` | Pass the alias; no silent default probe |
+| `limits mode requires explicit operator caps` | `--probe-limits` without caps | Set `--limits-max-requests`, `--limits-max-input-tokens`, `--limits-max-output-tokens` |
+| `native_tools=unknown` after 401/429/timeout/5xx/TLS | Transport failure | Not proof the protocol is unsupported; fix auth/network and rerun |
+| `native_tools=verified_unsupported` and JSON also unsupported | Neither protocol verified | Block live multi-turn for that alias; do not enable native mode |
+| Probe budget exhausted | Default 6 requests / token / time caps | Raise caps only with operator approval; no hidden retries |
+| `--output path already exists` or exclusive create fails | Report path exists or appeared during the probe | Choose a new path; never point `--output` at the trusted config |
+| limits flags require `--probe-limits` / probe flags require `--probe-capabilities` | Cross-mode flags | Use only the flags for the selected probe mode |
+
+Capability/limits probes never run during `oar review`.
+
 ## Review engine
 
 | Observation | Likely cause | What to do |

@@ -88,6 +88,9 @@ credentials). LLM probe defaults to **live** (fails closed /
 PYTHONPATH=src python3 -m oar doctor --llm mock
 PYTHONPATH=src python3 -m oar doctor --llm mock \
   --config config.example.json --model qwen
+# Opt-in live capability probe (#30); consumes tokens; not a V0.1 gate.
+# PYTHONPATH=src python3 -m oar doctor --model qwen --probe-capabilities \
+#   --config "$OAR_CONFIG"
 PYTHONPATH=src python3 -m oar diagnostics-demo --scenario failed
 PYTHONPATH=src python3 -m oar validate-result --fixture empty-completed
 PYTHONPATH=src python3 -m oar knowledge-load \

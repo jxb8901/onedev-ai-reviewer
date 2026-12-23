@@ -12,7 +12,7 @@ PR number, trusted config/model, dry-run default, explicit ``--publish``).
 """
 
 
-from typing import List, Optional, Sequence, Tuple
+from typing import Any, List, Optional, Sequence, Tuple
 
 import argparse
 import json
@@ -283,6 +283,121 @@ def build_parser() -> argparse.ArgumentParser:
             "include full redacted exception traceback chains in trusted "
             "local doctor diagnostics (never prints Authorization or "
             "response bodies)"
+        ),
+    )
+    doctor.add_argument(
+        "--probe-capabilities",
+        action="store_true",
+        help=(
+            "opt-in bounded synthetic capability probe for --model ALIAS "
+            "(native tools and explicit JSON fallback; consumes tokens; "
+            "never runs during review)"
+        ),
+    )
+    doctor.add_argument(
+        "--probe-limits",
+        action="store_true",
+        help=(
+            "explicit expensive limits probe for --model ALIAS; requires "
+            "separate --limits-max-requests/--limits-max-input-tokens/"
+            "--limits-max-output-tokens caps"
+        ),
+    )
+    doctor.add_argument(
+        "--json",
+        action="store_true",
+        help="print sanitized probe JSON on stdout (probe modes)",
+    )
+    doctor.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="write sanitized probe JSON to this path (probe modes)",
+    )
+    doctor.add_argument(
+        "--probe-max-requests",
+        type=int,
+        default=None,
+        help="capability-mode request cap (default: 6)",
+    )
+    doctor.add_argument(
+        "--probe-max-input-tokens",
+        type=int,
+        default=None,
+        help="capability-mode estimated cumulative input cap (default: 8192)",
+    )
+    doctor.add_argument(
+        "--probe-max-output-tokens",
+        type=int,
+        default=None,
+        help="capability-mode reserved cumulative output cap (default: 4096)",
+    )
+    doctor.add_argument(
+        "--probe-timeout",
+        type=float,
+        default=None,
+        help="capability-mode per-request timeout seconds (default: 60)",
+    )
+    doctor.add_argument(
+        "--probe-total-timeout",
+        type=float,
+        default=None,
+        help="capability-mode total timeout seconds (default: 180)",
+    )
+    doctor.add_argument(
+        "--probe-reasoning-omit",
+        action="store_true",
+        help=(
+            "optional separately bounded native continuation without "
+            "returned reasoning, to distinguish required/optional"
+        ),
+    )
+    doctor.add_argument(
+        "--limits-max-requests",
+        type=int,
+        default=None,
+        help="required in limits mode: maximum probe requests",
+    )
+    doctor.add_argument(
+        "--limits-max-input-tokens",
+        type=int,
+        default=None,
+        help="required in limits mode: estimated cumulative input cap",
+    )
+    doctor.add_argument(
+        "--limits-max-output-tokens",
+        type=int,
+        default=None,
+        help="required in limits mode: reserved cumulative output cap",
+    )
+    doctor.add_argument(
+        "--limits-request-timeout",
+        type=float,
+        default=None,
+        help="limits-mode per-request timeout seconds (default: 60)",
+    )
+    doctor.add_argument(
+        "--limits-total-timeout",
+        type=float,
+        default=None,
+        help="limits-mode total timeout seconds (default: 180)",
+    )
+    doctor.add_argument(
+        "--limits-input-tokens",
+        type=int,
+        default=None,
+        help=(
+            "optional limits-mode long-input marker probe size; bounded by "
+            "the explicit input cap; omitted by default"
+        ),
+    )
+    doctor.add_argument(
+        "--limits-probe-max-tokens",
+        type=int,
+        default=None,
+        help=(
+            "optional limits-mode oversized max_tokens validation with "
+            "short synthetic input; bounded by the explicit output cap"
         ),
     )
 
@@ -752,7 +867,262 @@ def _run_git_diff(args: argparse.Namespace) -> int:
     return 1 if result.truncated else 0
 
 
+# Test-only opener injection for synthetic capability/limits probes.
+# Production CLI leaves this None; never set from untrusted PR content.
+_PROBE_OPENER_FOR_TESTS = None  # type: Optional[Any]
+
+
+def _same_path(left: Path, right: Path) -> bool:
+    try:
+        if left.exists() and right.exists():
+            return left.samefile(right)
+    except OSError:
+        pass
+    try:
+        return left.resolve() == right.resolve()
+    except OSError:
+        return str(left) == str(right)
+
+
+def _refuse_unsafe_probe_output(output, config) -> None:
+    # type: (Optional[Path], Any) -> None
+    if output is None:
+        return
+    from oar.capability_probe import ProbeConfigError
+
+    out = Path(output)
+    candidates = []
+    source = getattr(config, "source", "") or ""
+    if source and source != "built-in defaults":
+        candidates.append(Path(source))
+    env_cfg = (os.environ.get(ENV_CONFIG) or "").strip()
+    if env_cfg:
+        candidates.append(Path(env_cfg))
+    for candidate in candidates:
+        if _same_path(out, candidate):
+            raise ProbeConfigError(
+                "--output must not overwrite the trusted config"
+            )
+    if out.exists():
+        raise ProbeConfigError(
+            "--output path already exists; refusing to overwrite"
+        )
+
+
+def _run_doctor_probe(args: argparse.Namespace) -> int:
+    from oar.capability_probe import (
+        ProbeConfigError,
+        capability_budget_from_args,
+        limits_budget_from_args,
+        load_probe_config,
+        render_probe_summary,
+        run_capability_probe,
+        run_limits_probe,
+        sanitized_report_json,
+        validate_positive_int,
+    )
+    from oar.diagnostics import expand_credential_secrets
+
+    if args.llm == "mock":
+        print(
+            "error: capability/limits probes require live transport; "
+            "omit --llm mock",
+            file=sys.stderr,
+        )
+        return 2
+    if args.checks:
+        print(
+            "error: --check cannot be combined with --probe-capabilities "
+            "or --probe-limits",
+            file=sys.stderr,
+        )
+        return 2
+    try:
+        config, alias = load_probe_config(args.config, args.model)
+        _refuse_unsafe_probe_output(args.output, config)
+        selected = resolve_model(config, explicit=alias)
+        api_key = ""
+        if selected.model.api_key_env:
+            api_key = (os.environ.get(selected.model.api_key_env) or "").strip()
+        secrets = expand_credential_secrets(api_key=api_key)
+        if args.probe_capabilities:
+            if any(
+                getattr(args, name) is not None
+                for name in (
+                    "limits_max_requests",
+                    "limits_max_input_tokens",
+                    "limits_max_output_tokens",
+                    "limits_request_timeout",
+                    "limits_total_timeout",
+                    "limits_input_tokens",
+                    "limits_probe_max_tokens",
+                )
+            ):
+                raise ProbeConfigError(
+                    "limits flags require --probe-limits, not --probe-capabilities"
+                )
+            budget = capability_budget_from_args(args)
+            sys.stderr.write(
+                "capability_probe: alias={0} max_requests={1} "
+                "max_input_tokens={2} max_output_tokens={3} "
+                "request_timeout_s={4} total_timeout_s={5}\n".format(
+                    alias,
+                    budget.max_requests,
+                    budget.max_input_tokens,
+                    budget.max_output_tokens,
+                    budget.request_timeout_s,
+                    budget.total_timeout_s,
+                )
+            )
+            report = run_capability_probe(
+                config,
+                alias,
+                budget,
+                opener=_PROBE_OPENER_FOR_TESTS,
+                debug=bool(args.debug),
+                reasoning_omit=bool(args.probe_reasoning_omit),
+            )
+        else:
+            stray_probe = []
+            if getattr(args, "probe_reasoning_omit", False):
+                stray_probe.append("--probe-reasoning-omit")
+            for name, flag in (
+                ("probe_max_requests", "--probe-max-requests"),
+                ("probe_max_input_tokens", "--probe-max-input-tokens"),
+                ("probe_max_output_tokens", "--probe-max-output-tokens"),
+                ("probe_timeout", "--probe-timeout"),
+                ("probe_total_timeout", "--probe-total-timeout"),
+            ):
+                if getattr(args, name, None) is not None:
+                    stray_probe.append(flag)
+            if stray_probe:
+                raise ProbeConfigError(
+                    "{0} require --probe-capabilities, not --probe-limits".format(
+                        ", ".join(stray_probe)
+                    )
+                )
+            budget = limits_budget_from_args(args)
+            input_tokens = args.limits_input_tokens
+            probe_max_tokens = args.limits_probe_max_tokens
+            if input_tokens is not None:
+                input_tokens = validate_positive_int(
+                    "limits input tokens", int(input_tokens), 1, 10000000
+                )
+                if input_tokens > budget.max_input_tokens:
+                    raise ProbeConfigError(
+                        "--limits-input-tokens exceeds --limits-max-input-tokens"
+                    )
+            if probe_max_tokens is not None:
+                probe_max_tokens = validate_positive_int(
+                    "limits probe max tokens",
+                    int(probe_max_tokens),
+                    1,
+                    10000000,
+                )
+                if probe_max_tokens > budget.max_output_tokens:
+                    raise ProbeConfigError(
+                        "--limits-probe-max-tokens exceeds "
+                        "--limits-max-output-tokens"
+                    )
+            sys.stderr.write(
+                "limits_probe: alias={0} max_requests={1} "
+                "max_input_tokens={2} max_output_tokens={3}\n".format(
+                    alias,
+                    budget.max_requests,
+                    budget.max_input_tokens,
+                    budget.max_output_tokens,
+                )
+            )
+            report = run_limits_probe(
+                config,
+                alias,
+                budget,
+                opener=_PROBE_OPENER_FOR_TESTS,
+                debug=bool(args.debug),
+                input_tokens=input_tokens,
+                probe_max_tokens=probe_max_tokens,
+            )
+    except (ProbeConfigError, ConfigError, ValueError) as exc:
+        print("error: {0}".format(exc), file=sys.stderr)
+        return 2
+    summary = render_probe_summary(report, secrets_list=secrets)
+    payload = sanitized_report_json(report, secrets_list=secrets)
+    if args.json:
+        sys.stderr.write(summary)
+        sys.stdout.write(payload)
+    else:
+        sys.stdout.write(summary)
+        if args.output is None:
+            pass
+    if args.output is not None:
+        try:
+            # Recheck after the probe: a concurrent create or symlink must
+            # not truncate an existing report or the trusted config.
+            _refuse_unsafe_probe_output(args.output, config)
+            with args.output.open("x", encoding="utf-8") as handle:
+                handle.write(payload)
+        except (FileExistsError, OSError, ProbeConfigError) as exc:
+            path_s = safe_message(str(args.output), limit=200)
+            reason = safe_message(exc, limit=160)
+            sys.stderr.write(
+                "doctor probe failed to write report "
+                "path={0} error={1}: {2}\n".format(
+                    path_s, type(exc).__name__, reason
+                )
+            )
+            return 2
+        if not args.json:
+            sys.stdout.write("wrote_sanitized_report={0}\n".format(args.output))
+    if report.get("ok"):
+        return 0
+    error_code = report.get("error_code")
+    if error_code in ("auth", "tls"):
+        return 2
+    return 1
+
+
 def _run_doctor(args: argparse.Namespace) -> int:
+    probe_capabilities = bool(getattr(args, "probe_capabilities", False))
+    probe_limits = bool(getattr(args, "probe_limits", False))
+    if probe_capabilities and probe_limits:
+        print(
+            "error: --probe-capabilities and --probe-limits are mutually exclusive",
+            file=sys.stderr,
+        )
+        return 2
+    if probe_capabilities or probe_limits:
+        return _run_doctor_probe(args)
+    stray = []
+    if getattr(args, "json", False):
+        stray.append("--json")
+    if getattr(args, "output", None) is not None:
+        stray.append("--output")
+    if getattr(args, "probe_reasoning_omit", False):
+        stray.append("--probe-reasoning-omit")
+    for name, flag in (
+        ("probe_max_requests", "--probe-max-requests"),
+        ("probe_max_input_tokens", "--probe-max-input-tokens"),
+        ("probe_max_output_tokens", "--probe-max-output-tokens"),
+        ("probe_timeout", "--probe-timeout"),
+        ("probe_total_timeout", "--probe-total-timeout"),
+        ("limits_max_requests", "--limits-max-requests"),
+        ("limits_max_input_tokens", "--limits-max-input-tokens"),
+        ("limits_max_output_tokens", "--limits-max-output-tokens"),
+        ("limits_request_timeout", "--limits-request-timeout"),
+        ("limits_total_timeout", "--limits-total-timeout"),
+        ("limits_input_tokens", "--limits-input-tokens"),
+        ("limits_probe_max_tokens", "--limits-probe-max-tokens"),
+    ):
+        if getattr(args, name, None) is not None:
+            stray.append(flag)
+    if stray:
+        print(
+            "error: {0} require --probe-capabilities or --probe-limits".format(
+                ", ".join(stray)
+            ),
+            file=sys.stderr,
+        )
+        return 2
     checks = tuple(args.checks) if args.checks else CHECK_NAMES
     try:
         report = run_doctor_suite(
