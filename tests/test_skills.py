@@ -12,11 +12,16 @@ from pathlib import Path
 
 from oar.cli import main
 from oar.config import ConfigError, parse_config
-from oar.knowledge import ContextBudget
+from oar.knowledge import (
+    ContextBudget,
+    FileKnowledgeProvider,
+    KnowledgeSpec,
+)
 from oar.llm import MockLLMClient
-from oar.reviewer import ReviewEngine, ReviewInput
+from oar.reviewer import ReviewEngine, ReviewInput, measure_prompt_bytes
 from oar.skills import (
     CATALOG_ITEM_NAME,
+    CombinedKnowledgeProvider,
     SkillError,
     SkillKnowledgeProvider,
     SkillSpec,
@@ -269,8 +274,8 @@ class SelectionTests(unittest.TestCase):
                     roots=(str(root),),
                     mandatory=("need",),
                     optional=("maybe",),
-                    max_file_bytes=800,
-                    max_total_bytes=900,
+                    max_file_bytes=550,
+                    max_total_bytes=550,
                 ),
                 budget=ContextBudget(already_used_bytes=0),
             )
@@ -424,9 +429,7 @@ class EngineIntegrationTests(unittest.TestCase):
         engine = ReviewEngine(MockLLMClient(content=result_json()), knowledge=provider)
         report = engine.run(make_input(), model="mock")
         self.assertEqual(report.status.value, "COMPLETED")
-        self.assertTrue(
-            any(name.startswith("skill/always-on/") for name in report.knowledge_names)
-        )
+        self.assertIn("skill/always-on/SKILL.md", report.knowledge_names)
 
         missing = SkillKnowledgeProvider(
             SkillSpec(roots=(str(SAMPLE_ROOT),), mandatory=("nope",))
@@ -449,3 +452,207 @@ class EngineIntegrationTests(unittest.TestCase):
             )
         self.assertEqual(code, 0)
         self.assertIn("always.md", stdout.getvalue())
+
+    def test_mock_review_supplies_mandatory_body_and_required_reference(self) -> None:
+        provider = SkillKnowledgeProvider(
+            SkillSpec(
+                roots=(str(SAMPLE_ROOT),),
+                mandatory=("always-on",),
+                optional=("python-style",),
+            )
+        )
+        client = MockLLMClient(content=result_json())
+        engine = ReviewEngine(client, knowledge=provider)
+        report = engine.run(make_input(), model="mock")
+        self.assertEqual(report.status.value, "COMPLETED")
+        self.assertIn("skill/always-on/SKILL.md", report.knowledge_names)
+        self.assertIn("skill/python-style/SKILL.md", report.knowledge_names)
+        self.assertIn(
+            "skill/python-style/references/naming.md", report.knowledge_names
+        )
+        prompt = "\n".join(msg.content for msg in client.requests[0].messages)
+        self.assertIn("Always prefer explicit bounds", prompt)
+        self.assertIn("Use descriptive function names", prompt)
+        self.assertNotIn(str(SAMPLE_ROOT.resolve()), prompt)
+        catalog_item = None
+        for name in report.knowledge_names:
+            if name == CATALOG_ITEM_NAME:
+                catalog_item = name
+        self.assertEqual(catalog_item, CATALOG_ITEM_NAME)
+        self.assertNotIn("skill_md_sha256", prompt)
+        self.assertNotIn('"roots"', prompt)
+
+    def test_legacy_optional_cannot_starve_mandatory_skill(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            kroot = Path(tmp) / "knowledge"
+            sroot = Path(tmp) / "skills"
+            kroot.mkdir()
+            sroot.mkdir()
+            (kroot / "always.md").write_text("legacy mandatory\n", encoding="utf-8")
+            (kroot / "bulk.md").write_text("L" * 4000, encoding="utf-8")
+            write_skill(sroot, "need", body="# mandatory skill body\n")
+            review = make_input()
+            mandatory_only = CombinedKnowledgeProvider(
+                knowledge=FileKnowledgeProvider(
+                    KnowledgeSpec(
+                        root=kroot,
+                        mandatory=("always.md",),
+                        optional=(),
+                    )
+                ),
+                skills=SkillKnowledgeProvider(
+                    SkillSpec(roots=(str(sroot),), mandatory=("need",))
+                ),
+            )
+            mandatory_items = mandatory_only.load(review)
+            mandatory_bytes = measure_prompt_bytes(review, mandatory_items)
+            budget = ContextBudget(
+                context_limit_tokens=mandatory_bytes + 200,
+                output_reserve_tokens=0,
+                safety_margin_tokens=0,
+            )
+            knowledge = FileKnowledgeProvider(
+                KnowledgeSpec(
+                    root=kroot,
+                    mandatory=("always.md",),
+                    optional=("bulk.md",),
+                ),
+                budget=budget,
+            )
+            skills = SkillKnowledgeProvider(
+                SkillSpec(roots=(str(sroot),), mandatory=("need",)),
+                budget=budget,
+            )
+            combined = CombinedKnowledgeProvider(knowledge=knowledge, skills=skills)
+            items = combined.load(review)
+            names = [item.name for item in items]
+            self.assertIn("always.md", names)
+            self.assertIn("skill/need/SKILL.md", names)
+            self.assertNotIn("bulk.md", names)
+            self.assertTrue(
+                any(
+                    skip.path == "bulk.md" and skip.reason == "budget"
+                    for skip in combined.last_manifest.skipped
+                )
+            )
+
+    def test_optional_skill_required_reference_is_atomic(self) -> None:
+        review = make_input()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            skill = write_skill(root, "opt", body="# optional skill\n")
+            (skill / "skill.json").write_text(
+                json.dumps(
+                    {
+                        "id": "opt",
+                        "references": [
+                            {
+                                "id": "needref",
+                                "path": "references/needref.md",
+                                "required": True,
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            provider = SkillKnowledgeProvider(
+                SkillSpec(roots=(str(root),), optional=("opt",), match_optional=False)
+            )
+            items, manifest = provider.load_with_manifest(review)
+            names = [item.name for item in items]
+            self.assertNotIn("skill/opt/SKILL.md", names)
+            self.assertTrue(
+                any(
+                    skip.reason == "required_reference_missing"
+                    for skip in manifest.skipped
+                )
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            skill = write_skill(root, "opt", body="# optional skill\n")
+            ref_dir = skill / "references"
+            ref_dir.mkdir()
+            (ref_dir / "needref.md").write_text("R" * 80, encoding="utf-8")
+            (skill / "skill.json").write_text(
+                json.dumps(
+                    {
+                        "id": "opt",
+                        "references": [
+                            {
+                                "id": "needref",
+                                "path": "references/needref.md",
+                                "required": True,
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            provider = SkillKnowledgeProvider(
+                SkillSpec(
+                    roots=(str(root),),
+                    optional=("opt",),
+                    match_optional=False,
+                    max_file_bytes=40,
+                    max_total_bytes=4096,
+                )
+            )
+            items, manifest = provider.load_with_manifest(review)
+            names = [item.name for item in items]
+            self.assertNotIn("skill/opt/SKILL.md", names)
+            self.assertTrue(
+                any(
+                    skip.reason == "required_reference_oversized_file"
+                    for skip in manifest.skipped
+                )
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            skill = write_skill(root, "opt", body="# optional skill body\n")
+            ref_dir = skill / "references"
+            ref_dir.mkdir()
+            (ref_dir / "needref.md").write_text("required-ref-body\n", encoding="utf-8")
+            (skill / "skill.json").write_text(
+                json.dumps(
+                    {
+                        "id": "opt",
+                        "references": [
+                            {
+                                "id": "needref",
+                                "path": "references/needref.md",
+                                "required": True,
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            catalog = build_skill_catalog((str(root),))
+            catalog_bytes = len(
+                json.dumps(
+                    catalog.to_prompt_dict(), ensure_ascii=False, sort_keys=True
+                ).encode("utf-8")
+            )
+            provider = SkillKnowledgeProvider(
+                SkillSpec(
+                    roots=(str(root),),
+                    optional=("opt",),
+                    match_optional=False,
+                    max_file_bytes=min(1024, catalog_bytes + 30),
+                    max_total_bytes=catalog_bytes + 30,
+                )
+            )
+            items, manifest = provider.load_with_manifest(review)
+            names = [item.name for item in items]
+            self.assertIn(CATALOG_ITEM_NAME, names)
+            self.assertNotIn("skill/opt/SKILL.md", names)
+            self.assertNotIn("skill/opt/references/needref.md", names)
+            self.assertTrue(
+                any(
+                    skip.reason in ("budget", "required_reference_budget")
+                    for skip in manifest.skipped
+                )
+            )

@@ -46,15 +46,21 @@ Symlinks are rejected.
 3. Optional IDs load as optional content when listed. If a skill has
    `match.paths` or `match.imports` and `match_optional` is true, it
    loads only when a changed path or added diff token matches.
-4. Optional references are recorded as `deferred_retrieval` until #55.
-5. Unselected catalog skills are recorded as `not_selected`.
-6. Catalog metadata is supplied as the mandatory item
-   `skills/catalog.json` (IDs, descriptions, tags, match rules; no
-   bodies).
+4. An optional skill and its required references are selected
+   atomically. If a required reference is missing, oversized, or does
+   not fit, the whole optional group is omitted with a manifest reason.
+5. Optional references are recorded as `deferred_retrieval` until #55.
+6. Unselected catalog skills are recorded as `not_selected`.
+7. Catalog metadata is supplied as the mandatory item
+   `skills/catalog.json` (IDs, descriptions, tags, match rules and
+   reference IDs). The model-facing catalog omits absolute operator
+   roots, directory paths and content hashes; those stay on the local
+   manifest.
 
 Legacy `knowledge` file lists remain supported. When both are
-configured, knowledge loads first and skills share the remaining prompt
-budget.
+configured, all mandatory knowledge and skill content is selected
+before any optional content. Optional legacy files cannot exhaust the
+shared budget ahead of a mandatory skill.
 
 Standalone AI catalog selection is not implemented; #55 retrieval
 replaces that earlier POC.

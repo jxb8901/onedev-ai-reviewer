@@ -232,6 +232,28 @@ class SkillCatalogEntry:
             "skill_md_bytes": self.skill_md_bytes,
         }
 
+    def to_prompt_dict(self):
+        # type: () -> Dict[str, Any]
+        """Model-facing catalog: IDs and match metadata only."""
+        return {
+            "id": self.id,
+            "description": self.description,
+            "tags": list(self.tags),
+            "match": {
+                "paths": list(self.path_patterns),
+                "imports": list(self.import_patterns),
+            },
+            "references": [
+                {
+                    "id": ref.id,
+                    "required": ref.required,
+                    "description": ref.description,
+                }
+                for ref in self.references
+            ],
+            "rule_ids": list(self.rule_ids),
+        }
+
 
 @dataclass(frozen=True)
 class SkillCatalog:
@@ -248,6 +270,13 @@ class SkillCatalog:
             "roots": list(self.roots),
             "skill_count": len(self.entries),
             "skills": [entry.to_public_dict() for entry in self.entries],
+        }
+
+    def to_prompt_dict(self):
+        # type: () -> Dict[str, Any]
+        return {
+            "skill_count": len(self.entries),
+            "skills": [entry.to_prompt_dict() for entry in self.entries],
         }
 
 
@@ -987,7 +1016,7 @@ def _item_name(skill_id, rel):
 
 def _catalog_item(catalog):
     # type: (SkillCatalog) -> KnowledgeItem
-    payload = json.dumps(catalog.to_public_dict(), ensure_ascii=False, sort_keys=True)
+    payload = json.dumps(catalog.to_prompt_dict(), ensure_ascii=False, sort_keys=True)
     return KnowledgeItem(name=CATALOG_ITEM_NAME, content=payload, mandatory=True)
 
 
@@ -1069,19 +1098,26 @@ class SkillKnowledgeProvider:
         self,
         review=None,  # type: Optional[ReviewInput]
         prior_items=(),  # type: Tuple[KnowledgeItem, ...]
+        include_mandatory=True,  # type: bool
+        include_optional=True,  # type: bool
     ):
         # type: (...) -> Tuple[Tuple[KnowledgeItem, ...], SkillManifest]
         self._last_manifest = None
-        catalog = build_skill_catalog(
-            self.spec.roots, max_file_bytes=self.spec.max_file_bytes
-        )
-        self._catalog = catalog
+        catalog = self._catalog
+        if catalog is None or include_mandatory:
+            catalog = build_skill_catalog(
+                self.spec.roots, max_file_bytes=self.spec.max_file_bytes
+            )
+            self._catalog = catalog
         by_id = catalog.by_id()
         selected_items = list(prior_items)  # type: List[KnowledgeItem]
         skill_items = []  # type: List[KnowledgeItem]
         selections = []  # type: List[SkillSelection]
         skipped = []  # type: List[SkillSkip]
         used = 0
+        for prior in prior_items:
+            if prior.name == CATALOG_ITEM_NAME or prior.name.startswith("skill/"):
+                used += estimate_bytes(prior.content)
 
         catalog_item = _catalog_item(catalog)
         catalog_bytes = estimate_bytes(catalog_item.content)
@@ -1210,12 +1246,37 @@ class SkillKnowledgeProvider:
             used += nbytes
             return True
 
-        def select_skill(entry, *, mandatory, reason):
+        def classify_read_error(exc):
+            msg = str(exc)
+            if "exceeds max_file_bytes" in msg:
+                return "oversized_file"
+            if "missing" in msg:
+                return "missing"
+            if "symlink" in msg:
+                return "symlink"
+            if "UTF-8" in msg:
+                return "invalid_encoding"
+            return "unreadable"
+
+        def defer_optional_refs(entry):
+            for ref in entry.references:
+                if not ref.required:
+                    skipped.append(
+                        SkillSkip(
+                            skill_id=entry.id,
+                            reference_id=ref.id,
+                            path=_item_name(entry.id, ref.path),
+                            reason="deferred_retrieval",
+                            mandatory=False,
+                        )
+                    )
+
+        def select_mandatory_skill(entry, reason):
             ok = select_file(
                 entry,
                 SKILL_MD_NAME,
                 "",
-                mandatory=mandatory,
+                mandatory=True,
                 reason=reason,
             )
             if not ok:
@@ -1226,7 +1287,7 @@ class SkillKnowledgeProvider:
                         entry,
                         ref.path,
                         ref.id,
-                        mandatory=mandatory,
+                        mandatory=True,
                         reason="required_reference",
                     )
                 else:
@@ -1240,105 +1301,181 @@ class SkillKnowledgeProvider:
                         )
                     )
 
-        # Catalog metadata is mandatory supplied context when skills are configured.
-        if not would_fit(catalog_item, catalog_bytes):
-            raise SkillError(
-                "mandatory skill catalog exceeds remaining context budget; not truncated",
-                stage="budget",
-                incomplete=True,
-                path=CATALOG_ITEM_NAME,
-            )
-        selected_items.append(catalog_item)
-        skill_items.append(catalog_item)
-        selections.append(
-            SkillSelection(
-                skill_id="",
-                reference_id="",
-                path=CATALOG_ITEM_NAME,
-                mandatory=True,
-                reason="catalog",
-                byte_length=catalog_bytes,
-                sha256=hashlib.sha256(catalog_item.content.encode("utf-8")).hexdigest(),
-            )
-        )
-        used += catalog_bytes
-
-        for skill_id in self.spec.mandatory:
-            entry = by_id.get(skill_id)
-            if entry is None:
-                raise SkillError(
-                    "mandatory skill is missing from the catalog",
-                    stage="catalog",
-                    incomplete=True,
-                    path=skill_id,
-                )
-            select_skill(entry, mandatory=True, reason="mandatory")
-
-        optional_ids = list(self.spec.optional)
-        if not optional_ids and self.spec.match_optional:
-            optional_ids = [
-                entry.id
-                for entry in catalog.entries
-                if entry.id not in self.spec.mandatory
-                and (entry.path_patterns or entry.import_patterns)
-            ]
-        seen_optional = set(self.spec.mandatory)
-        for skill_id in optional_ids:
-            if skill_id in seen_optional:
-                continue
-            seen_optional.add(skill_id)
-            entry = by_id.get(skill_id)
-            if entry is None:
-                skipped.append(
-                    SkillSkip(
-                        skill_id=skill_id,
-                        reference_id="",
-                        path=skill_id,
-                        reason="missing",
-                        mandatory=False,
+        def select_optional_skill_group(entry, reason):
+            nonlocal used
+            group = [(SKILL_MD_NAME, "", reason)]
+            for ref in entry.references:
+                if ref.required:
+                    group.append((ref.path, ref.id, "required_reference"))
+            loaded = []
+            fail_reason = None
+            fail_bytes = None
+            for rel, ref_id, file_reason in group:
+                path_label = _item_name(entry.id, rel)
+                try:
+                    content, nbytes, digest = read_skill_file(
+                        entry, rel, mandatory=False
                     )
+                except KnowledgeError as exc:
+                    kind = classify_read_error(exc)
+                    if ref_id:
+                        fail_reason = "required_reference_{0}".format(kind)
+                    else:
+                        fail_reason = kind
+                    fail_bytes = None
+                    break
+                item = KnowledgeItem(
+                    name=path_label, content=content, mandatory=False
                 )
-                continue
-            has_match_rules = bool(entry.path_patterns or entry.import_patterns)
-            if (
-                self.spec.match_optional
-                and has_match_rules
-                and not skill_matches_review(entry, review)
-            ):
+                loaded.append((item, nbytes, digest, ref_id, path_label, file_reason))
+            if fail_reason is None:
+                snapshot_selected = list(selected_items)
+                snapshot_used = used
+                for item, nbytes, digest, ref_id, path_label, file_reason in loaded:
+                    if not would_fit(item, nbytes):
+                        fail_reason = (
+                            "required_reference_budget"
+                            if ref_id
+                            else "budget"
+                        )
+                        fail_bytes = nbytes
+                        break
+                    selected_items.append(item)
+                    used += nbytes
+                selected_items[:] = snapshot_selected
+                used = snapshot_used
+            if fail_reason is not None:
                 skipped.append(
                     SkillSkip(
                         skill_id=entry.id,
                         reference_id="",
                         path=_item_name(entry.id, SKILL_MD_NAME),
-                        reason="no_match",
+                        reason=fail_reason,
+                        estimated_bytes=fail_bytes,
                         mandatory=False,
                     )
                 )
-                continue
-            reason = "optional"
-            if has_match_rules and skill_matches_review(entry, review):
-                reason = "path_or_import_match"
-            elif not self.spec.optional and has_match_rules:
-                reason = "path_or_import_match"
-            select_skill(entry, mandatory=False, reason=reason)
+                return
+            for item, nbytes, digest, ref_id, path_label, file_reason in loaded:
+                selected_items.append(item)
+                skill_items.append(item)
+                selections.append(
+                    SkillSelection(
+                        skill_id=entry.id,
+                        reference_id=ref_id,
+                        path=path_label,
+                        mandatory=False,
+                        reason=file_reason,
+                        byte_length=nbytes,
+                        sha256=digest,
+                        rule_ids=entry.rule_ids,
+                    )
+                )
+                used += nbytes
+            defer_optional_refs(entry)
+
+        if include_mandatory:
+            # Catalog metadata is mandatory supplied context when skills are configured.
+            if not would_fit(catalog_item, catalog_bytes):
+                raise SkillError(
+                    "mandatory skill catalog exceeds remaining context budget; not truncated",
+                    stage="budget",
+                    incomplete=True,
+                    path=CATALOG_ITEM_NAME,
+                )
+            selected_items.append(catalog_item)
+            skill_items.append(catalog_item)
+            selections.append(
+                SkillSelection(
+                    skill_id="",
+                    reference_id="",
+                    path=CATALOG_ITEM_NAME,
+                    mandatory=True,
+                    reason="catalog",
+                    byte_length=catalog_bytes,
+                    sha256=hashlib.sha256(catalog_item.content.encode("utf-8")).hexdigest(),
+                )
+            )
+            used += catalog_bytes
+
+            for skill_id in self.spec.mandatory:
+                entry = by_id.get(skill_id)
+                if entry is None:
+                    raise SkillError(
+                        "mandatory skill is missing from the catalog",
+                        stage="catalog",
+                        incomplete=True,
+                        path=skill_id,
+                    )
+                select_mandatory_skill(entry, "mandatory")
+
+        if include_optional:
+            optional_ids = list(self.spec.optional)
+            if not optional_ids and self.spec.match_optional:
+                optional_ids = [
+                    entry.id
+                    for entry in catalog.entries
+                    if entry.id not in self.spec.mandatory
+                    and (entry.path_patterns or entry.import_patterns)
+                ]
+            seen_optional = set(self.spec.mandatory)
+            for skill_id in optional_ids:
+                if skill_id in seen_optional:
+                    continue
+                seen_optional.add(skill_id)
+                entry = by_id.get(skill_id)
+                if entry is None:
+                    skipped.append(
+                        SkillSkip(
+                            skill_id=skill_id,
+                            reference_id="",
+                            path=skill_id,
+                            reason="missing",
+                            mandatory=False,
+                        )
+                    )
+                    continue
+                has_match_rules = bool(entry.path_patterns or entry.import_patterns)
+                if (
+                    self.spec.match_optional
+                    and has_match_rules
+                    and not skill_matches_review(entry, review)
+                ):
+                    skipped.append(
+                        SkillSkip(
+                            skill_id=entry.id,
+                            reference_id="",
+                            path=_item_name(entry.id, SKILL_MD_NAME),
+                            reason="no_match",
+                            mandatory=False,
+                        )
+                    )
+                    continue
+                reason = "optional"
+                if has_match_rules and skill_matches_review(entry, review):
+                    reason = "path_or_import_match"
+                elif not self.spec.optional and has_match_rules:
+                    reason = "path_or_import_match"
+                select_optional_skill_group(entry, reason)
 
         # Unselected catalog skills remain available for later #55 retrieval.
         selected_ids = {item.skill_id for item in selections if item.skill_id}
         skipped_ids = {item.skill_id for item in skipped if item.skill_id}
-        for entry in catalog.entries:
-            if entry.id in selected_ids or entry.id in skipped_ids:
-                continue
-            if entry.id in self.spec.mandatory:
-                continue
-            skipped.append(
-                SkillSkip(
-                    skill_id=entry.id,
-                    reference_id="",
-                    path=_item_name(entry.id, SKILL_MD_NAME),
-                    reason="not_selected",
-                    mandatory=False,
+        if include_optional:
+            for entry in catalog.entries:
+                if entry.id in selected_ids or entry.id in skipped_ids:
+                    continue
+                if entry.id in self.spec.mandatory:
+                    continue
+                skipped.append(
+                    SkillSkip(
+                        skill_id=entry.id,
+                        reference_id="",
+                        path=_item_name(entry.id, SKILL_MD_NAME),
+                        reason="not_selected",
+                        mandatory=False,
+                    )
                 )
-            )
 
         items = tuple(skill_items)
         prompt_bytes = None  # type: Optional[int]
@@ -1455,6 +1592,53 @@ class SkillKnowledgeProvider:
         return selection
 
 
+def _merge_knowledge_manifests(first, second):
+    # type: (Optional[KnowledgeManifest], Optional[KnowledgeManifest]) -> Optional[KnowledgeManifest]
+    if first is None:
+        return second
+    if second is None:
+        return first
+    # Digest is recomputed by the combined provider from loaded items.
+    return KnowledgeManifest(
+        root=first.root,
+        selected=tuple(first.selected) + tuple(second.selected),
+        skipped=tuple(first.skipped) + tuple(second.skipped),
+        content_digest=second.content_digest or first.content_digest,
+        estimated_tokens=first.estimated_tokens + second.estimated_tokens,
+        available_bytes=second.available_bytes,
+        output_reserve_tokens=first.output_reserve_tokens,
+        safety_margin_tokens=first.safety_margin_tokens,
+        already_used_bytes=first.already_used_bytes,
+        max_file_bytes=first.max_file_bytes,
+        max_total_bytes=first.max_total_bytes,
+        prompt_bytes=second.prompt_bytes,
+    )
+
+
+def _merge_skill_manifests(first, second):
+    # type: (Optional[SkillManifest], Optional[SkillManifest]) -> Optional[SkillManifest]
+    if first is None:
+        return second
+    if second is None:
+        return first
+    return SkillManifest(
+        roots=first.roots,
+        catalog=first.catalog,
+        selected=tuple(first.selected) + tuple(second.selected),
+        skipped=tuple(first.skipped) + tuple(second.skipped),
+        content_digest=second.content_digest or first.content_digest,
+        estimated_tokens=first.estimated_tokens + second.estimated_tokens,
+        available_bytes=second.available_bytes,
+        output_reserve_tokens=first.output_reserve_tokens,
+        safety_margin_tokens=first.safety_margin_tokens,
+        already_used_bytes=first.already_used_bytes,
+        max_file_bytes=first.max_file_bytes,
+        max_total_bytes=first.max_total_bytes,
+        prompt_bytes=second.prompt_bytes,
+        match_optional=first.match_optional,
+    )
+
+
 @dataclass
 class CombinedKnowledgeProvider:
     """Load legacy knowledge files, then skills, sharing the prompt budget."""
@@ -1480,17 +1664,47 @@ class CombinedKnowledgeProvider:
         knowledge_manifest = None  # type: Optional[KnowledgeManifest]
         skill_items = ()  # type: Tuple[KnowledgeItem, ...]
         skill_manifest = None  # type: Optional[SkillManifest]
-        if self.knowledge is not None:
-            if hasattr(self.knowledge, "load_with_manifest"):
-                knowledge_items, knowledge_manifest = self.knowledge.load_with_manifest(
-                    review
-                )
-            else:
-                knowledge_items = tuple(self.knowledge.load(review))
-        if self.skills is not None:
-            skill_items, skill_manifest = self.skills.load_with_manifest(
-                review, prior_items=tuple(knowledge_items)
+        knowledge_loader = (
+            self.knowledge is not None
+            and hasattr(self.knowledge, "load_with_manifest")
+        )
+        if knowledge_loader and self.skills is not None:
+            k_mand, k_mand_man = self.knowledge.load_with_manifest(
+                review, include_optional=False
             )
+            s_mand, s_mand_man = self.skills.load_with_manifest(
+                review,
+                prior_items=tuple(k_mand),
+                include_optional=False,
+            )
+            prior = tuple(k_mand) + tuple(s_mand)
+            k_opt, k_opt_man = self.knowledge.load_with_manifest(
+                review,
+                prior_items=prior,
+                include_mandatory=False,
+            )
+            prior = prior + tuple(k_opt)
+            s_opt, s_opt_man = self.skills.load_with_manifest(
+                review,
+                prior_items=prior,
+                include_mandatory=False,
+            )
+            knowledge_items = tuple(k_mand) + tuple(k_opt)
+            skill_items = tuple(s_mand) + tuple(s_opt)
+            knowledge_manifest = _merge_knowledge_manifests(k_mand_man, k_opt_man)
+            skill_manifest = _merge_skill_manifests(s_mand_man, s_opt_man)
+        else:
+            if self.knowledge is not None:
+                if knowledge_loader:
+                    knowledge_items, knowledge_manifest = (
+                        self.knowledge.load_with_manifest(review)
+                    )
+                else:
+                    knowledge_items = tuple(self.knowledge.load(review))
+            if self.skills is not None:
+                skill_items, skill_manifest = self.skills.load_with_manifest(
+                    review, prior_items=tuple(knowledge_items)
+                )
         items = tuple(knowledge_items) + tuple(skill_items)
         if len(items) > MAX_KNOWLEDGE_ITEMS:
             raise SkillError(
