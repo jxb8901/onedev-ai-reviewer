@@ -44,18 +44,22 @@ until #13. Public examples stay synthetic.
    JSON keys/enums stay English. There is no language config or
    `--language` flag. `measure_prompt_bytes` includes the
    instruction. Stderr discloses `review_text: zh-TW Chinese only`.
-   There are no tools, no memory, no agent loop, and no translation
+   Review stays single-shot: no skill tools, no memory, no agent
+   loop, and no translation
    call. Elapsed review time on the published comment is measured
    from review start to result ready, excluding publication.
-4.    Call the injected `LLMClient` once. The engine validates the
-   response contract itself (an injected client returning a response
-   object directly cannot bypass OAR-03 policy): `finish_reason`
-   must be exactly `stop` (`length`/truncation is `INCOMPLETE` with
-   the finish reason preserved, other finish reasons fail), usage
-   fields that are present must be non-negative integers, content
-   non-empty, and requested/actual model, mode
-   (`mock`/`simulated`/`live`), and request ID recorded; missing
-   attribution is a failure.
+4.    Call the injected `LLMClient` once through the shared tool
+   controller (#54) with protocol `none`. Live and mock review do
+   not offer tools and do not enable native mode. The engine
+   validates the response contract itself (an injected client
+   returning a response object directly cannot bypass OAR-03
+   policy): `finish_reason` must be exactly `stop`
+   (`length`/truncation is `INCOMPLETE` with the finish reason
+   preserved, other finish reasons fail), usage fields that are
+   present must be non-negative integers, content non-empty, and
+   requested/actual model, mode (`mock`/`simulated`/`live`), and
+   request ID recorded; missing attribution is a failure. See
+   [tools.md](tools.md).
 5. Validate model output through the `ResultValidator` seam
    (OAR-08, #9; default `BasicStructuralValidator` accepts only
    version-1 JSON with summary, `coverage: "complete"`, and bounded

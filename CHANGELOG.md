@@ -4,6 +4,21 @@ All notable changes to OneDev AI Reviewer (OAR) are documented here.
 Public entries describe synthetic/mock capabilities only; live OneDev and
 gateway contracts remain unverified until internal probes succeed.
 
+## [0.2.0.dev2] — V0.2.0 Phase 1 tool controller
+
+Issue #54 (parent #47): shared bounded read-only tool controller with
+explicit `none` / `json` / `native` protocols, allowlisted registry,
+strict arguments, cumulative call/tool/token/time/result bounds,
+duplicate detection, cancellation, final-response reserve, and
+fail-closed protocol mismatch. The OpenAI-compatible adapter can
+serialize tool messages when the controller opts in; default parse
+still rejects `finish_reason=tool_calls`. Live and mock `oar review`
+stay single-shot. Native mode is not enabled. JSON review fallback is
+not enabled. #56 telemetry, #48 skills and #37 profiles are not in
+this package. Matching
+[acceptance guide](docs/acceptance/0.2.0.dev2.md). Live gateway and
+OneDev contracts are not claimed. Does not allocate `0.1.0.devN`.
+
 ## [0.2.0.dev1] — V0.2.0 Phase 0 capability probe
 
 Probe `--output` uses exclusive create after the existing preflight so a
