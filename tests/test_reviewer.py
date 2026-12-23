@@ -411,18 +411,26 @@ class ReviewCliTests(unittest.TestCase):
         ]
 
     def test_cli_mock_dry_run_and_publish_fails_closed(self) -> None:
+        import contextlib
+        import io
+
         with tempfile.TemporaryDirectory() as tmp:
             diff_file = Path(tmp) / "diff.patch"
             diff_file.write_text(DIFF)
-            self.assertEqual(main(self._args(diff_file)), 0)
-            # Explicit publish, but no OAR-09 publisher configured.
-            self.assertEqual(main(self._args(diff_file, "--publish")), 2)  # FAILED
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(main(self._args(diff_file)), 0)
+                # Explicit publish, but no OAR-09 publisher configured.
+                self.assertEqual(main(self._args(diff_file, "--publish")), 2)  # FAILED
 
     def test_cli_unknown_model_exit_2(self) -> None:
+        import contextlib
+        import io
+
         with tempfile.TemporaryDirectory() as tmp:
             diff_file = Path(tmp) / "diff.patch"
             diff_file.write_text(DIFF)
-            self.assertEqual(main(self._args(diff_file, "--model", "nope")), 2)
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(main(self._args(diff_file, "--model", "nope")), 2)
 
     def test_cli_validation_failure_exposes_rule_diagnostics(self) -> None:
         import contextlib
