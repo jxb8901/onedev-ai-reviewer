@@ -494,7 +494,7 @@ class LiveReviewCliE2ETests(unittest.TestCase):
         self.assertIn("published: true", out)
         self.assertIn("dry_run: false", err)
         self.assertIn(
-            "review_text: zh-TW+en bilingual (expect higher output tokens)",
+            "review_text: zh-TW Chinese only",
             err,
         )
         self.assertEqual(len(me_calls), 1)
@@ -502,15 +502,15 @@ class LiveReviewCliE2ETests(unittest.TestCase):
         self.assertEqual(len(llm_calls), 1)
         self.assertEqual(comment_bodies[0]["requestId"], 77)
         self.assertEqual(comment_bodies[0]["userId"], 9)
-        # Fixed bilingual system prompt measured and sent (#36).
-        from oar.locale import BILINGUAL_LOCALE_INSTRUCTION
+        # Fixed Traditional Chinese system prompt measured and sent (#57).
+        from oar.locale import CHINESE_LOCALE_INSTRUCTION
         from oar.reviewer import _SYSTEM_PROMPT, _system_prompt_for_review
 
         llm_body = json.loads(llm_calls[0].data.decode("utf-8"))
         system_msg = llm_body["messages"][0]["content"]
         self.assertEqual(system_msg, _system_prompt_for_review())
         self.assertTrue(system_msg.startswith(_SYSTEM_PROMPT))
-        self.assertIn(BILINGUAL_LOCALE_INSTRUCTION, system_msg)
+        self.assertIn(CHINESE_LOCALE_INSTRUCTION, system_msg)
         # Ordering: /users/me before final PR re-read before POST.
         paths = []
         for req in router.calls:
@@ -533,15 +533,16 @@ class LiveReviewCliE2ETests(unittest.TestCase):
         self.assertIn("synthetic", content)
         self.assertIn("live", content)
         self.assertIn("model", content)
-        self.assertIn("req", content)
-        self.assertIn("live\\-e2e\\-1", content)
+        self.assertIn("實際模型", content)
         self.assertIn(self.fixture.source, content)
         self.assertIn("oar-review:v1", content)
-        self.assertIn("not a formal approval", content.lower())
-        # Bilingual Markdown chrome (#36); one comment only.
-        self.assertIn("AI 諮詢評審 / Advisory AI review", content)
+        self.assertIn("不是正式核准", content)
+        # Chinese-only Markdown chrome (#57); one comment only.
+        self.assertIn("AI 諮詢評審", content)
+        self.assertNotIn("Advisory AI review", content)
         self.assertIn("僅供參考", content)
         self.assertIn("諮詢結論", content)
+        self.assertNotIn("| Field | Value |", content)
 
     def test_users_me_before_stale_check_advances_source_zero_post(self):
         # Identity lookup must precede final freshness; advancing the

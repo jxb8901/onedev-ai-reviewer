@@ -936,10 +936,8 @@ def _emit_review_side_channel(
     sys.stderr.write(
         "review_mode: {0}\n".format(display_identifier(mode_label))
     )
-    # Fixed Traditional Chinese + English (#36); more completion tokens.
-    sys.stderr.write(
-        "review_text: zh-TW+en bilingual (expect higher output tokens)\n"
-    )
+    # Fixed Traditional Chinese (#57); no language selector.
+    sys.stderr.write("review_text: zh-TW Chinese only\n")
     sys.stderr.write(
         "dry_run: {0}\n".format("false" if publish else "true")
     )

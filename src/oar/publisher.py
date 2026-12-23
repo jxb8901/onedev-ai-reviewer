@@ -25,7 +25,9 @@ Safety contract:
 - Every report-derived field is treated as untrusted (model output,
   aliases, paths): known secrets are redacted, control characters are
   neutralised, and Markdown/HTML constructs (headings, tables, links,
-  images, code fences, mentions, autolinks) are escaped.
+  images, code fences, mentions, autolinks) are escaped. Evidence is
+  placed in a renderer-owned code fence so original code stays intact
+  while fence breakout is prevented.
 - The comment is size-bounded with an explicit truncation marker;
   omitted optional rows/sections and findings counts are listed;
   truncation is never silent.
@@ -45,7 +47,7 @@ import hashlib
 import re
 from oar.compat import dataclass, field
 from oar.compat import Protocol
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 from oar.diagnostics import ExecutionStatus, redact_secrets
 from oar.llm import RESPONSE_MODES, SUCCESS_FINISH_REASONS
@@ -64,6 +66,8 @@ __all__ = [
     "TransportError",
     "escape_bilingual_markdown",
     "escape_markdown",
+    "escape_review_prose",
+    "render_evidence_markdown",
     "idempotency_marker",
     "render_markdown",
 ]
@@ -81,6 +85,9 @@ MAX_RECEIPT_ID_CHARS = 256
 
 _SHA_RE = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
+# Evidence keeps tab/newline so original code layout survives fencing.
+_EVIDENCE_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u2028\u2029]")
+_FENCE_RUN_RE = re.compile(r"`+")
 # Characters that can start/alter Markdown or HTML structure, plus
 # '@' (mentions), ':' (autolink scheme / emoji), '.' (www. autolinks,
 # ordered lists) and '&' (HTML entities).
@@ -298,7 +305,7 @@ def escape_markdown(
     collapses all whitespace/control characters to single spaces (so
     no heading/list/fence can start at a line boundary), then
     backslash-escapes every structural character. Output is bounded;
-    over-long input is cut with an explicit bilingual truncated marker.
+    over-long input is cut with an explicit truncated marker.
     """
     text = value if isinstance(value, str) else ""
     text = redact_secrets(text, list(known_secrets))
@@ -311,7 +318,40 @@ def escape_markdown(
     return _ESCAPE_RE.sub(r"\\\1", text)
 
 
-_BILINGUAL_BREAK = "\n\n"
+def escape_review_prose(
+    value: object,
+    *,
+    known_secrets: Sequence[str] = (),
+    max_chars: int = MAX_FIELD_CHARS,
+) -> str:
+    """Normalize multiline prose and escape Markdown structure.
+
+    Newlines are collapsed inside a paragraph so untrusted text cannot
+    open headings, lists or fences at a line boundary. Blank-line
+    paragraph breaks from the model are preserved as renderer-owned
+    paragraph breaks after each paragraph is escaped independently.
+    """
+    text = value if isinstance(value, str) else ""
+    if not text:
+        return ""
+    text = redact_secrets(text, list(known_secrets))
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    raw_paragraphs = re.split(r"\n[ \t]*\n+", text)
+    escaped = []  # type: List[str]
+    for paragraph in raw_paragraphs:
+        part = escape_markdown(
+            paragraph, known_secrets=(), max_chars=max_chars
+        )
+        if part:
+            escaped.append(part)
+    if not escaped:
+        return ""
+    combined = "\n\n".join(escaped)
+    if len(combined) <= max_chars:
+        return combined
+    marker = " " + _field_truncated_marker()
+    keep = max(0, max_chars - len(marker))
+    return combined[:keep].rstrip() + marker
 
 
 def escape_bilingual_markdown(
@@ -320,56 +360,49 @@ def escape_bilingual_markdown(
     known_secrets: Sequence[str] = (),
     max_chars: int = MAX_FIELD_CHARS,
 ) -> str:
-    """Escape bilingual summary/finding text for Markdown.
+    """Compatibility wrapper: Chinese-only prose escaping (#57).
 
-    The trusted locale instruction asks the model for Traditional
-    Chinese, then a newline, then English. ``escape_markdown`` collapses
-    newlines for injection safety, so this helper splits on the first
-    line break, escapes/redacts each language part independently, and
-    rejoins with one renderer-owned paragraph break. No break is
-    invented when the model emits a single block. Bounds and escaping
-    stay as strong as :func:`escape_markdown`.
+    Previous bilingual first-newline splitting is no longer applied.
+    """
+    return escape_review_prose(
+        value, known_secrets=known_secrets, max_chars=max_chars
+    )
+
+
+def render_evidence_markdown(
+    value: object,
+    *,
+    known_secrets: Sequence[str] = (),
+    max_chars: int = MAX_FIELD_CHARS,
+) -> str:
+    """Render original evidence inside a renderer-owned code fence.
+
+    Secrets are redacted and control characters other than tab/newline
+    are stripped. Code, identifiers and punctuation stay unchanged.
+    Fence length exceeds any backtick run in the evidence so the block
+    cannot be closed by untrusted content.
     """
     text = value if isinstance(value, str) else ""
     if not text:
         return ""
-    parts = re.split(r"\r\n|\n|\r", text, 1)
-    if len(parts) == 1:
-        return escape_markdown(
-            parts[0], known_secrets=known_secrets, max_chars=max_chars
-        )
-    zh_raw, en_raw = parts[0], parts[1]
-    join = _BILINGUAL_BREAK
-    # Prefer the full escaped pair when it already fits the field bound.
-    # Only allocate/truncate when the combined text exceeds max_chars
-    # (avoid needless 50/50 cuts on asymmetric valid pairs).
-    zh_full = escape_markdown(
-        zh_raw, known_secrets=known_secrets, max_chars=max_chars
-    )
-    en_full = escape_markdown(
-        en_raw, known_secrets=known_secrets, max_chars=max_chars
-    )
-    if not zh_full:
-        return en_full
-    if not en_full:
-        return zh_full
-    combined = zh_full + join + en_full
-    if len(combined) <= max_chars:
-        return combined
-    available = max(0, max_chars - len(join))
-    zh_budget = max(1, available // 2)
-    en_budget = max(1, available - zh_budget)
-    zh_esc = escape_markdown(
-        zh_raw, known_secrets=known_secrets, max_chars=zh_budget
-    )
-    en_esc = escape_markdown(
-        en_raw, known_secrets=known_secrets, max_chars=en_budget
-    )
-    if not zh_esc:
-        return en_esc
-    if not en_esc:
-        return zh_esc
-    return zh_esc + join + en_esc
+    text = redact_secrets(text, list(known_secrets))
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    text = _EVIDENCE_CONTROL_RE.sub(" ", text)
+    truncated = False
+    if len(text) > max_chars:
+        marker = " " + _field_truncated_marker()
+        keep = max(0, max_chars - len(marker))
+        text = text[:keep].rstrip() + marker
+        truncated = True
+    longest = 0
+    for match in _FENCE_RUN_RE.finditer(text):
+        longest = max(longest, len(match.group(0)))
+    fence = "`" * max(3, longest + 1)
+    body = text if text.endswith("\n") else text + "\n"
+    rendered = fence + "\n" + body + fence
+    if truncated and _field_truncated_marker() not in rendered:
+        rendered = rendered + " " + _field_truncated_marker()
+    return rendered
 
 
 def _marker_component(value: object) -> str:
@@ -489,14 +522,20 @@ def _check_publishable(report: ReviewReport) -> None:
         )
 
 
-def _usage_text(report: ReviewReport) -> str:
-    usage = getattr(report, "usage", None)
-    parts = []
-    for name in ("prompt_tokens", "completion_tokens", "total_tokens"):
-        value = getattr(usage, name, None)
-        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
-            parts.append(f"{name}={value}")
-    return ", ".join(parts)
+def _token_display(usage: object, name: str, unavailable: str) -> str:
+    value = getattr(usage, name, None)
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return str(value)
+    return unavailable
+
+
+def _elapsed_display(report: ReviewReport, catalog: Mapping[str, object]) -> str:
+    unavailable = str(catalog["unavailable"])
+    value = getattr(report, "duration_ms", None)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return unavailable
+    seconds = "{0:.3f}".format(value / 1000.0)
+    return str(catalog["elapsed_seconds"]).format(seconds=seconds)
 
 
 def render_markdown(
@@ -516,8 +555,11 @@ def render_markdown(
     ``max_chars``; any truncation is explicitly marked with counts.
 
     Built-in headings, advisory notice, and verdict/severity labels use
-    the fixed Traditional Chinese + English catalog (#36). Canonical
-    schema enums, paths, SHAs and the publication marker stay unchanged.
+    the fixed Traditional Chinese catalog (#57). Canonical schema enums,
+    paths, SHAs and the publication marker stay unchanged. The visible
+    comment keeps a compact model/token/elapsed line instead of a
+    metadata table; SHA/run/request identity remain in the marker and
+    diagnostics.
     """
     if (
         isinstance(max_chars, bool)
@@ -539,13 +581,8 @@ def render_markdown(
 
     catalog = markdown_catalog()
     not_recorded = str(catalog["not_recorded"])
-    section_labels = {
-        "Usage": str(catalog["section_usage"]),
-        "Knowledge": str(catalog["section_knowledge"]),
-        "Knowledge digest": str(catalog["section_knowledge_digest"]),
-        "Error stage": str(catalog["section_error_stage"]),
-        "Summary": str(catalog["section_summary"]),
-    }
+    unavailable = str(catalog["unavailable"])
+    summary_label = str(catalog["section_summary"])
 
     status = _status_of(report)
     current = status is ExecutionStatus.COMPLETED
@@ -559,8 +596,8 @@ def render_markdown(
     def esc(value: object, limit: int = MAX_FIELD_CHARS) -> str:
         return escape_markdown(value, known_secrets=secrets, max_chars=limit)
 
-    def esc_bilingual(value: object, limit: int) -> str:
-        return escape_bilingual_markdown(
+    def esc_prose(value: object, limit: int) -> str:
+        return escape_review_prose(
             value, known_secrets=secrets, max_chars=limit
         )
 
@@ -568,20 +605,6 @@ def render_markdown(
     marker = idempotency_marker(report)
     verdict = getattr(report, "verdict", Verdict.UNDETERMINED)
     verdict_text = localized_verdict(verdict)
-    counts = {
-        sev: sum(
-            1
-            for f in findings
-            if (_canonical_severity(getattr(f, "severity", None)) or Severity.INFO).value == sev
-            and _canonical_severity(getattr(f, "severity", None)) is not None
-        )
-        for sev in _SEVERITIES
-    }
-    counts_text = ", ".join(
-        "{0}={1}".format(severity_label(sev), counts[sev])
-        for sev in _SEVERITIES
-        if counts[sev]
-    ) or str(catalog["findings_none"])
 
     coverage_complete = (
         isinstance(report.coverage, Coverage)
@@ -592,8 +615,6 @@ def render_markdown(
     if coverage_complete:
         coverage_display = str(catalog["coverage_complete"])
     elif isinstance(report.coverage, str) and report.coverage:
-        # Non-complete string form: keep canonical token escaped, then
-        # bilingual incomplete label when it is the incomplete sentinel.
         coverage_display = (
             str(catalog["coverage_incomplete"])
             if report.coverage == "incomplete"
@@ -602,72 +623,52 @@ def render_markdown(
     else:
         coverage_display = str(catalog["coverage_incomplete"])
 
-    lines: List[str] = []
+    usage = getattr(report, "usage", None)
+    metrics_line = str(catalog["metrics_line"]).format(
+        model=esc(report.actual_model) or not_recorded,
+        prompt=_token_display(usage, "prompt_tokens", unavailable),
+        completion=_token_display(usage, "completion_tokens", unavailable),
+        total=_token_display(usage, "total_tokens", unavailable),
+        elapsed=_elapsed_display(report, catalog),
+    )
+
+    mandatory_lines: List[str] = []
     if current:
-        lines.append(str(catalog["heading_current"]))
+        mandatory_lines.append(str(catalog["heading_current"]))
     else:
-        lines.append(str(catalog["heading_not_current"]))
-        lines.append("")
-        lines.append(
+        mandatory_lines.append(str(catalog["heading_not_current"]))
+        mandatory_lines.append("")
+        mandatory_lines.append(
             str(catalog["not_current_body"]).format(
                 status=esc(status.value if status else "unknown")
             )
         )
-    lines.append("")
-    lines.append(str(catalog["advisory_notice"]))
-    lines.append("")
+    mandatory_lines.append("")
+    mandatory_lines.append(str(catalog["advisory_notice"]))
+    mandatory_lines.append("")
     if current:
-        lines.append(str(catalog["verdict_current"]).format(label=verdict_text))
+        mandatory_lines.append(
+            str(catalog["verdict_current"]).format(label=verdict_text)
+        )
     else:
-        lines.append(
+        mandatory_lines.append(
             str(catalog["verdict_not_current"]).format(label=verdict_text)
         )
-    lines.append("")
-    lines.append("| Field | Value |")
-    lines.append("| --- | --- |")
-    rows = [
-        ("Actual model", esc(report.actual_model) or not_recorded),
-        ("Requested model alias", esc(report.requested_model) or not_recorded),
-        ("Mode", esc(report.mode) or not_recorded),
-        ("Run ID", esc(report.run_id) or not_recorded),
-        ("Request ID", esc(report.request_id) or not_recorded),
-        ("Finish reason", esc(report.finish_reason) or not_recorded),
-        ("Coverage", coverage_display or not_recorded),
-        ("Project", esc(report.project)),
-        ("Pull request", str(report.pr_number)),
-        ("Source SHA", esc(report.source_sha)),
-        ("Target SHA", esc(report.target_sha)),
-        ("Merge-base SHA", esc(report.merge_base_sha)),
-        ("Diff evidence", esc(report.diff_evidence_source) or not_recorded),
-        ("Findings", f"{len(findings)} ({counts_text})"),
-    ]
-    optional_rows: List[Tuple[str, str]] = []
-    usage_text = _usage_text(report)
-    if usage_text:
-        optional_rows.append((section_labels["Usage"], esc(usage_text)))
-    knowledge = tuple(getattr(report, "knowledge_names", ()) or ())
-    if knowledge:
-        optional_rows.append(
-            (
-                section_labels["Knowledge"],
-                ", ".join(esc(name) for name in knowledge[:16])
-                + (f" (+{len(knowledge) - 16} more)" if len(knowledge) > 16 else ""),
-            )
-        )
-    if getattr(report, "knowledge_digest", ""):
-        optional_rows.append(
-            (
-                section_labels["Knowledge digest"],
-                esc(report.knowledge_digest),
-            )
-        )
+    mandatory_lines.append("")
+    mandatory_lines.append(
+        str(catalog["coverage_line"]).format(label=coverage_display)
+    )
+    mandatory_lines.append("")
+    mandatory_lines.append(metrics_line)
     if not current and getattr(report, "error_stage", ""):
-        optional_rows.append(
-            (section_labels["Error stage"], esc(report.error_stage))
+        mandatory_lines.append("")
+        mandatory_lines.append(
+            str(catalog["error_stage_line"]).format(
+                stage=esc(report.error_stage)
+            )
         )
-    mandatory_lines = lines + [f"| {n} | {v} |" for n, v in rows]
 
-    summary = esc_bilingual(report.summary, MAX_SUMMARY_CHARS)
+    summary = esc_prose(report.summary, MAX_SUMMARY_CHARS)
     summary_section = [
         "",
         str(catalog["summary_heading"]),
@@ -680,27 +681,10 @@ def render_markdown(
         "",
     ]
 
-    def _bilingual_block_lines(prefix, body):
-        # type: (str, str) -> List[str]
-        """Attach escaped bilingual body as separate paragraphs.
-
-        A blank line between language parts is a renderer-owned hard
-        paragraph break (not a Markdown soft break from a single
-        newline + indent), so OneDev shows Chinese and English on
-        distinct visual lines while each part stays escaped.
-        """
-        if not body:
-            return [prefix] if prefix else []
-        parts = body.split(_BILINGUAL_BREAK)
-        if len(parts) == 1:
-            return [prefix + parts[0]] if prefix else [parts[0]]
-        return [prefix + parts[0], "", parts[1]]
-
-    # Each finding is one whole block (never split, evidence never
-    # orphaned). Canonical OAR-08 field names (summary/start_line)
+    # Each finding is one independent numbered block with blank lines
+    # before/after. Canonical OAR-08 field names (summary/start_line)
     # and legacy OAR-07 names (message/line) both render.
     blocks: List[List[str]] = []
-    evidence_label = str(catalog["evidence_label"])
     for index, finding in enumerate(findings[:max_findings], start=1):
         sev = _canonical_severity(getattr(finding, "severity", None))
         severity = (
@@ -722,23 +706,39 @@ def render_markdown(
             and line_no > 0
             else ""
         )
-        message = esc_bilingual(
+        message = esc_prose(
             getattr(finding, "message", "") or getattr(finding, "summary", ""),
             MAX_FINDING_TEXT_CHARS,
         )
-        evidence = esc_bilingual(
-            getattr(finding, "evidence", ""), MAX_FINDING_TEXT_CHARS
+        evidence = render_evidence_markdown(
+            getattr(finding, "evidence", ""),
+            known_secrets=secrets,
+            max_chars=MAX_FINDING_TEXT_CHARS,
         )
-        block = _bilingual_block_lines(
-            "{0}\\. **{1}** {2} — ".format(index, severity, location),
-            message,
-        )
+        block = [
+            "",
+            str(catalog["finding_heading"]).format(index=index),
+            "",
+            str(catalog["severity_label"]).format(label=severity),
+            "",
+            str(catalog["location_label"]).format(location=location),
+            "",
+            str(catalog["evidence_label"]),
+            "",
+        ]
         if evidence:
-            block.extend(
-                _bilingual_block_lines(
-                    "   {0}: ".format(evidence_label), evidence
-                )
-            )
+            block.extend(evidence.split("\n"))
+        else:
+            block.append(not_recorded)
+        block.extend(
+            [
+                "",
+                str(catalog["recommendation_label"]),
+                "",
+                message or not_recorded,
+                "",
+            ]
+        )
         blocks.append(block)
     if not findings:
         blocks = [[str(catalog["no_findings"])]]
@@ -746,21 +746,15 @@ def render_markdown(
     footer = [
         "",
         "---",
-        "Generated by OneDev AI Reviewer (advisory). Before "
-        "re-publishing after an ambiguous failure, search existing "
-        "comments for the marker below to avoid duplicates.",
-        f"Idempotency marker: {esc(marker)}",
+        str(catalog["footer_generated"]),
+        str(catalog["footer_marker"]).format(marker=esc(marker)),
         f"<!-- {marker} -->",
     ]
 
-    def omitted_names(
-        optional: List[Tuple[str, str]], *, has_summary: bool
-    ) -> List[str]:
-        """Optional attribution rows and Summary dropped to fit."""
-        chosen = {name for name, _ in optional}
-        names = [name for name, _ in optional_rows if name not in chosen]
+    def omitted_names(*, has_summary: bool) -> List[str]:
+        names = []  # type: List[str]
         if not has_summary:
-            names.append(section_labels["Summary"])
+            names.append(summary_label)
         return names
 
     def truncation_lines(shown: int, omitted: List[str]) -> List[str]:
@@ -788,64 +782,43 @@ def render_markdown(
         ]
 
     def assemble(
-        optional: List[Tuple[str, str]],
         sections: List[List[str]],
         shown: int,
         omitted: List[str],
         *,
         reserve_note: bool = False,
     ) -> str:
-        parts = mandatory_lines + [f"| {n} | {v} |" for n, v in optional]
+        parts = list(mandatory_lines)
         for section in sections:
             parts = parts + section
         note = truncation_lines(shown, omitted)
         if reserve_note and not note:
-            # Mid-pack: keep budget for a note that may be required once
-            # later optional rows/sections/findings are dropped.
             note = truncation_lines(
                 min(shown, max(0, len(findings) - 1)) if findings else 0,
-                omitted or [section_labels["Summary"]],
+                omitted or [summary_label],
             )
         parts = parts + note
         return "\n".join(parts + footer) + "\n"
 
-    # Phase 1: everything that will be rendered fits → only note when
-    # max_findings already dropped findings (shown < total).
     blocks_shown = len(findings[:max_findings]) if findings else 0
     full_sections = [summary_section, findings_header] + blocks
-    full = assemble(optional_rows, full_sections, blocks_shown, [])
+    full = assemble(full_sections, blocks_shown, [])
     if len(full) <= max_chars:
         return full
 
-    # Phase 2: truncate. Reserve note budget on every trial so omitted
-    # optional rows/Summary cannot silently disappear when all findings
-    # still fit. Optional rows/sections/findings are added whole only.
-    minimum = assemble([], [findings_header], 0, ["Summary"], reserve_note=True)
+    minimum = assemble([findings_header], 0, [summary_label], reserve_note=True)
     if len(minimum) > max_chars:
         raise PublishRefusedError(
-            "refusing to render: mandatory attribution and marker "
+            "refusing to render: mandatory review content and marker "
             f"do not fit in {max_chars} chars",
             marker=marker,
         )
-    chosen_optional: List[Tuple[str, str]] = []
-    for row in optional_rows:
-        trial_optional = chosen_optional + [row]
-        trial = assemble(
-            trial_optional,
-            [findings_header],
-            0,
-            omitted_names(trial_optional, has_summary=False),
-            reserve_note=True,
-        )
-        if len(trial) <= max_chars:
-            chosen_optional.append(row)
     sections: List[List[str]] = []
     has_summary = False
     trial = assemble(
-        chosen_optional,
         [summary_section, findings_header],
         0,
-        omitted_names(chosen_optional, has_summary=True),
+        omitted_names(has_summary=True),
         reserve_note=True,
     )
     if len(trial) <= max_chars:
@@ -857,10 +830,9 @@ def render_markdown(
         is_finding = bool(findings)
         next_shown = shown + (1 if is_finding else 0)
         trial = assemble(
-            chosen_optional,
             sections + [block],
             next_shown,
-            omitted_names(chosen_optional, has_summary=has_summary),
+            omitted_names(has_summary=has_summary),
             reserve_note=True,
         )
         if len(trial) > max_chars:
@@ -868,11 +840,11 @@ def render_markdown(
         sections.append(block)
         if is_finding:
             shown += 1
-    omitted = omitted_names(chosen_optional, has_summary=has_summary)
-    text = assemble(chosen_optional, sections, shown, omitted)
+    omitted = omitted_names(has_summary=has_summary)
+    text = assemble(sections, shown, omitted)
     assert len(text) <= max_chars
     # Truncation is never silent once phase 2 runs.
-    assert "[已截斷 / Truncated:" in text
+    assert "[已截斷：" in text
     return text
 
 

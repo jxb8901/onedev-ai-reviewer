@@ -94,19 +94,22 @@ Optional `knowledge` object (when present):
   reserve `max_output_tokens + reasoning_reserve_tokens` instead)
 - `reasoning_reserve_tokens` (non-negative int; default `2048`)
 
-### Review text language (#36)
+### Review text language (#57)
 
 There is **no** `review.language` setting and **no** `--language` flag.
-Every review is fixed Traditional Chinese + English: Chinese first,
-English immediately after, in the same summary/finding string fields,
-via one trusted system instruction and one LLM request. Built-in
-Markdown headings, verdict/severity labels and advisory notice are
-bilingual. Existing configs need no new keys (`review` is rejected as
-unknown). Bilingual output can use more completion tokens (disclosed on
-stderr as `review_text: zh-TW+en bilingual…`); bounds and safety guards
-are unchanged. Canonical JSON enums, paths, SHAs, publication marker and
+Every human-facing review is fixed Traditional Chinese via one trusted
+system instruction and one LLM request. Built-in Markdown headings,
+verdict/severity labels, evidence labels, problem/recommendation text
+and the advisory notice are Traditional Chinese. Finding messages ask
+for the issue and, where supported, a concise correction. Reviewer-
+authored evidence explanations are Traditional Chinese. Original code,
+identifiers, literal source excerpts and model names stay as supplied. Existing configs
+need no new keys (`review` is rejected as unknown). Stderr discloses
+`review_text: zh-TW Chinese only`. Bounds and safety guards are
+unchanged. Canonical JSON enums, paths, SHAs, publication marker and
 CLI machine-readable status stay English. External templates /
-instructions / profiles are deferred to V0.2.0 (#37).
+instructions / profiles are deferred to V0.2.0 (#37). This supersedes
+the previous bilingual presentation from #36.
 
 Unknown keys at any level are rejected, as are duplicate JSON keys and
 nonstandard JSON constants (`NaN`, `Infinity`). `version` must be the
@@ -149,4 +152,4 @@ verify the protocol. See [install.md](install.md) and
 [troubleshooting.md](troubleshooting.md).
 
 ## Planned review presentation configuration
-#36 (V0.1.0) requires fixed Traditional Chinese + English review output. No language setting or CLI language option is needed or supported; existing configuration stays unchanged. #37 (V0.2.0) plans optional `review.instructions_file` and `publication.template_file` (null defaults), plus project profiles, without introducing language selection. See [review presentation design](review-presentation.md).
+#57 (V0.1.0) requires fixed Traditional Chinese review output and supersedes the bilingual presentation from #36. No language setting or CLI language option is needed or supported; existing configuration stays unchanged. #37 (V0.2.0) plans optional `review.instructions_file` and `publication.template_file` (null defaults), plus project profiles, without introducing language selection. See [review presentation design](review-presentation.md).

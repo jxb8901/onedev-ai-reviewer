@@ -292,7 +292,7 @@ assert report2.published is True, report2.published
 assert len(transport2.calls) == 1, transport2.calls
 body = transport2.calls[0]["body"]
 assert "<!-- oar-review:v1" in body, body[:200]
-assert "Advisory" in body or "advisory" in body.lower(), body[:200]
+assert "僅供參考" in body, body[:200]
 print("installed_archive_publisher_e2e=ok")
 print(f"receipt={report2.publish_receipt_id}")
 """

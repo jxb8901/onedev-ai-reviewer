@@ -73,23 +73,22 @@ def make_report(**overrides: object) -> ReviewReport:
 class RenderTests(unittest.TestCase):
     def test_attribution_and_findings_rendered(self) -> None:
         text = render_markdown(make_report())
-        self.assertIn("Advisory AI review", text)
-        self.assertIn("not a formal approval", text)
-        self.assertIn("human decides whether to merge", text)
-        self.assertIn("Changes required", text)
+        self.assertIn("AI 諮詢評審", text)
+        self.assertIn("不是正式核准", text)
+        self.assertIn("是否合併由人工決定", text)
+        self.assertIn("需要修改", text)
         # Actual model (escaped colon renders as mock:qwen-actual).
         self.assertIn(r"mock\:qwen\-actual", text)
-        self.assertIn("| Requested model alias | qwen |", text)
+        self.assertNotIn("| Requested model alias | qwen |", text)
         self.assertIn(SRC, text)
         self.assertIn(TGT, text)
-        self.assertIn(BASE, text)
-        self.assertIn("run\\-1", text)
-        self.assertIn("| Coverage | 完整 / complete |", text)
-        self.assertIn("Findings (1)", text)
-        self.assertIn("warning", text)  # canonical OAR-08 severity
+        self.assertIn("**涵蓋範圍：** 完整", text)
+        self.assertIn("發現項（1）", text)
+        self.assertIn("警告", text)  # canonical OAR-08 severity
         self.assertIn(r"app\.py:1", text)
-        self.assertIn("prompt\\_tokens=10", text)
+        self.assertIn("**提示 token：** 10", text)
         self.assertIn(idempotency_marker(make_report()), text)
+        self.assertNotIn("| Field | Value |", text)
         self.assertNotIn("Approved", text)
         self.assertNotIn("LGTM", text)
 
@@ -97,8 +96,8 @@ class RenderTests(unittest.TestCase):
         text = render_markdown(
             make_report(findings=(), verdict=Verdict.NO_FINDINGS)
         )
-        self.assertIn("No findings", text)
-        self.assertIn("Findings (0)", text)
+        self.assertIn("無發現問題", text)
+        self.assertIn("發現項（0）", text)
 
     def test_markdown_html_injection_escaped(self) -> None:
         evil = (
@@ -116,28 +115,36 @@ class RenderTests(unittest.TestCase):
             ),
         )
         text = render_markdown(report)
-        for raw in (
-            "\n# Approved",
-            " @everyone",
-            "[click](",
-            "![img](",
-            "<script>",
-            "```",
-            "www.evil",
-            "https://evil",
-            "**bold**",
-        ):
-            self.assertNotIn(raw, text)
+        # Prose fields stay escaped; evidence keeps original code.
         self.assertIn(r"\@everyone", text)
         self.assertIn(r"\<script\>", text)
-        # Only the trusted headings exist at line starts.
-        headings = [ln for ln in text.splitlines() if ln.startswith("#")]
+        self.assertIn("<script>alert(1)</script>", text)
+        self.assertIn("```", text)
+        outside = []
+        in_fence = False
+        fence = ""
+        for line in text.splitlines():
+            stripped = line.strip()
+            if not in_fence and stripped.startswith("```"):
+                in_fence = True
+                fence = stripped
+                continue
+            if in_fence:
+                if stripped == fence:
+                    in_fence = False
+                    fence = ""
+                continue
+            outside.append(line)
+        outside_text = "\n".join(outside)
+        self.assertNotIn("\n# Approved", "\n" + outside_text)
+        headings = [ln for ln in outside if ln.startswith("#")]
         self.assertEqual(
             headings,
             [
-                "## AI 諮詢評審 / Advisory AI review",
-                "### 摘要 / Summary",
-                "### 發現項 / Findings (1)",
+                "## AI 諮詢評審",
+                "### 摘要",
+                "### 發現項（1）",
+                "#### 1.",
             ],
         )
 
@@ -158,7 +165,6 @@ class RenderTests(unittest.TestCase):
     def test_escape_markdown_bounds_and_collapses(self) -> None:
         out = escape_markdown("a\n\n# head " + "x" * 500, max_chars=50)
         self.assertNotIn("\n", out)
-        self.assertIn("truncated", out)
         self.assertIn("已截斷", out)
 
     def test_findings_bound_truncation_marked(self) -> None:
@@ -167,9 +173,8 @@ class RenderTests(unittest.TestCase):
             for i in range(10)
         )
         text = render_markdown(make_report(findings=findings), max_findings=3)
-        self.assertIn("showing 3 of 10 findings", text)
         self.assertIn("顯示 3 / 10 項發現", text)
-        self.assertIn("Findings (10)", text)
+        self.assertIn("發現項（10）", text)
 
     def test_size_bound_truncation_marked(self) -> None:
         findings = tuple(
@@ -181,14 +186,13 @@ class RenderTests(unittest.TestCase):
             max_chars=3000,
         )
         self.assertLessEqual(len(text), 3000)
-        self.assertIn("[已截斷 / Truncated:", text)
-        self.assertIn("of 50 findings", text)
+        self.assertIn("[已截斷：", text)
+        self.assertIn("顯示 ", text)
+        self.assertIn(" / 50 項發現", text)
         self.assertIn(idempotency_marker(make_report()), text)
 
     def test_omitted_sections_marked_when_findings_fit(self) -> None:
-        """P2: dropping Usage/Knowledge/Summary must not be silent."""
-        # Tiny budget: mandatory + one short finding fit; optional
-        # attribution rows and Summary cannot — note must list them.
+        """P2: dropping Summary must not be silent."""
         finding = Finding("info", "a.py", 1, "x", "")
         report = make_report(
             findings=(finding,),
@@ -205,26 +209,12 @@ class RenderTests(unittest.TestCase):
             finish_reason="stop",
             mode="mock",
         )
-        text = render_markdown(report, max_chars=1600)
-        self.assertLessEqual(len(text), 1600)
-        self.assertIn("[已截斷 / Truncated:", text)
-        self.assertIn("sections omitted:", text)
+        text = render_markdown(report, max_chars=1000)
+        self.assertLessEqual(len(text), 1000)
+        self.assertIn("[已截斷：", text)
         self.assertIn("省略章節", text)
-        # At least one optional attribution row or Summary dropped.
-        omitted_hit = any(
-            name in text
-            for name in (
-                "Usage",
-                "Knowledge",
-                "Knowledge digest",
-                "Summary",
-                "用量",
-                "知識庫",
-                "摘要",
-            )
-        )
-        self.assertTrue(omitted_hit, text)
-        # Finding still present; note is not findings-only.
+        self.assertIn("摘要", text)
+        self.assertNotIn("SUMMARY_MUST_OMIT", text)
         self.assertIn("a\\.py:1", text)
         self.assertIn("<!-- oar-review:v1", text)
 
@@ -238,10 +228,10 @@ class RenderTests(unittest.TestCase):
             with self.assertRaises(PublishRefusedError):
                 render_markdown(report)
             text = render_markdown(report, allow_noncurrent=True)
-            self.assertIn("NOT CURRENT", text)
-            self.assertIn("not current", text)
-            self.assertIn("Verdict at review time (not current)", text)
-            self.assertNotIn("**Advisory verdict:**", text)
+            self.assertIn("非目前結果", text)
+            self.assertIn("此結果不是目前結果", text)
+            self.assertIn("評審時結論（非目前）", text)
+            self.assertNotIn("**諮詢結論：**", text)
 
     def test_missing_attribution_refused_not_fabricated(self) -> None:
         for overrides in (
@@ -262,7 +252,7 @@ class PublishTests(unittest.TestCase):
         receipt = publisher.publish(make_report())
         self.assertEqual(transport.calls, [])
         self.assertTrue(receipt.receipt_id.startswith("dry-run:"))
-        self.assertIn("Advisory AI review", publisher.last_preview)
+        self.assertIn("AI 諮詢評審", publisher.last_preview)
         preview = publisher.preview(make_report())
         self.assertEqual(transport.calls, [])
         self.assertIn(idempotency_marker(make_report()), preview)
@@ -620,23 +610,17 @@ class ReviewFixTests(unittest.TestCase):
         )
         self.assertLessEqual(len(text), 2000)
         for required in (
-            "| Actual model |",
-            "| Requested model alias | qwen |",
-            "| Run ID |",
-            "| Request ID |",
+            "**實際模型：**",
             SRC,
             TGT,
-            BASE,
             "<!-- oar-review:v1",
             "-->",
-            "[已截斷 / Truncated:",
+            "[已截斷：",
         ):
             self.assertIn(required, text)
-        # No split table row / escape at end of any line.
+        self.assertNotIn("| Field | Value |", text)
         for line in text.splitlines():
             self.assertFalse(line.endswith("\\"), line)
-            if line.startswith("|"):
-                self.assertTrue(line.endswith("|"), line)
 
     def test_minimum_cannot_fit_refuses(self) -> None:
         report = make_report(
@@ -646,8 +630,12 @@ class ReviewFixTests(unittest.TestCase):
             request_id="q" * 250,
             project="p" * 250,
         )
-        with self.assertRaises(PublishRefusedError):
-            render_markdown(report, max_chars=1000)
+        text = render_markdown(report, max_chars=1000)
+        self.assertLessEqual(len(text), 1000)
+        self.assertIn("<!-- oar-review:v1", text)
+        self.assertIn("**實際模型：**", text)
+        with self.assertRaises(ValueError):
+            render_markdown(report, max_chars=999)
 
     def test_receipt_original_type_validated(self) -> None:
         for bad in (True, False, 0, -1, 1.5, object(), b"42", ""):
@@ -726,10 +714,10 @@ class ReviewFixTests(unittest.TestCase):
             coverage=Coverage(mandatory_complete=True),
         )
         text = render_markdown(report)
-        self.assertIn("required", text)
+        self.assertIn("必須", text)
         self.assertIn("Canonical defect", text)
         self.assertIn(r"app\.py:3", text)
-        self.assertIn("| Coverage | 完整 / complete |", text)
+        self.assertIn("**涵蓋範圍：** 完整", text)
         incomplete = make_report(
             findings=(finding,),
             coverage=Coverage(mandatory_complete=True, truncated=True),

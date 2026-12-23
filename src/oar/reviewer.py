@@ -676,7 +676,7 @@ class ReviewReport:
     diff_evidence_source: str = ""
     published: bool = False
     publish_receipt_id: str = ""
-    duration_ms: int = 0
+    duration_ms: Optional[int] = None
     error_stage: str = ""
     error_message: str = ""
     # OAR-06 structured diagnostics for this run.
@@ -773,7 +773,7 @@ _SYSTEM_PROMPT = (
 
 
 def _system_prompt_for_review() -> str:
-    """Exact fixed bilingual system prompt (budget + LLM)."""
+    """Exact fixed Traditional Chinese system prompt (budget + LLM)."""
     from oar.locale import system_prompt_for
 
     return system_prompt_for(_SYSTEM_PROMPT)
@@ -785,8 +785,8 @@ def measure_prompt_bytes(
 ) -> int:
     """UTF-8 size of system prompt + serialized user JSON (no tokenizer).
 
-    Includes the fixed bilingual locale instruction so adaptive budgeting
-    matches the exact serialized prompt sent to the LLM.
+    Includes the fixed Traditional Chinese locale instruction so adaptive
+    budgeting matches the exact serialized prompt sent to the LLM.
     """
     payload = {
         "identity": {
@@ -1011,6 +1011,8 @@ class ReviewEngine:
             diff_evidence_source=review.diff_evidence_source,
         )
         attribution: Dict[str, Any] = {}
+        # Wall time from review start to result ready, excluding publication.
+        result_ready_ms = None  # type: Optional[int]
 
         def finish(
             status: ExecutionStatus,
@@ -1020,6 +1022,12 @@ class ReviewEngine:
             **extra: Any,
         ) -> ReviewReport:
             diagnostics = session.finalize(status=status)
+            duration = extra.pop("duration_ms", None)
+            if duration is None:
+                if result_ready_ms is not None:
+                    duration = result_ready_ms
+                else:
+                    duration = int((time.monotonic() - started) * 1000)
             return ReviewReport(
                 status=diagnostics.status,
                 verdict=(
@@ -1031,7 +1039,7 @@ class ReviewEngine:
                 error_message=str(error) if error else "",
                 error=error,
                 diagnostics=diagnostics,
-                duration_ms=int((time.monotonic() - started) * 1000),
+                duration_ms=duration,
                 **{**base, **attribution, **extra},
             )
 
@@ -1168,12 +1176,14 @@ class ReviewEngine:
         except Exception as exc:  # ordinary seam failures, normalized
             return fail(self._normalize(exc, stage="context"))
 
+        result_ready_ms = int((time.monotonic() - started) * 1000)
         report = finish(
             ExecutionStatus.COMPLETED,
             _verdict(result.findings),
             summary=result.summary,
             findings=result.findings,
             coverage=result.coverage,
+            duration_ms=result_ready_ms,
         )
         if report.status is not ExecutionStatus.COMPLETED:
             return report
@@ -1411,7 +1421,8 @@ class ReviewEngine:
         system_prompt: Optional[str] = None,
     ) -> Any:
         # Default matches measure_prompt_bytes / session redaction: fixed
-        # bilingual system prompt (#36), never the bare English base alone.
+        # Traditional Chinese system prompt (#57), never the bare English
+        # base alone.
         system = (
             system_prompt
             if system_prompt is not None
