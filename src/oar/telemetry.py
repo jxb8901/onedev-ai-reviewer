@@ -12,8 +12,11 @@ is a separate, explicit, trusted-terminal path.
 
 from __future__ import print_function
 
+import errno
 import json
 import os
+import re
+import stat
 import time
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -53,6 +56,14 @@ _CAPABILITY_MATRIX_KEYS = (
     "reasoning_continuation_json",
     "usage",
 )
+_STATUS_VALUES = frozenset(
+    {"verified_supported", "verified_unsupported", "unknown"}
+)
+_REASONING_FIELD_VALUES = frozenset({"present", "null", "absent", "unknown"})
+_CONTINUATION_VALUES = frozenset({"required", "optional", "unknown"})
+_SELECTED_PROTOCOLS = frozenset({"none", "native_tools", "json_fallback"})
+_ALIAS_RE = re.compile(r"^[a-z][a-z0-9_-]{0,63}$")
+_SOURCE_VALUES = frozenset({"absent", "probe"})
 
 _FORBIDDEN_EVIDENCE_KEYS = frozenset(
     {
@@ -180,30 +191,82 @@ class CapabilityEvidence(object):
     def public_dict(self):
         # type: () -> Dict[str, str]
         return {
-            "alias": self.alias,
-            "usage": self.usage,
-            "reasoning_field": self.reasoning_field,
-            "reasoning_continuation": self.reasoning_continuation,
-            "reasoning_continuation_native": self.reasoning_continuation_native,
-            "reasoning_continuation_json": self.reasoning_continuation_json,
-            "native_tools": self.native_tools,
-            "json_fallback": self.json_fallback,
-            "selected_protocol": self.selected_protocol,
-            "source": self.source,
+            "alias": (
+                self.alias
+                if isinstance(self.alias, str) and _ALIAS_RE.match(self.alias)
+                else ""
+            ),
+            "usage": _safe_enum(self.usage, _STATUS_VALUES, KIND_UNKNOWN),
+            "reasoning_field": _safe_enum(
+                self.reasoning_field, _REASONING_FIELD_VALUES, KIND_UNKNOWN
+            ),
+            "reasoning_continuation": _safe_enum(
+                self.reasoning_continuation, _CONTINUATION_VALUES, KIND_UNKNOWN
+            ),
+            "reasoning_continuation_native": _safe_enum(
+                self.reasoning_continuation_native,
+                _CONTINUATION_VALUES,
+                KIND_UNKNOWN,
+            ),
+            "reasoning_continuation_json": _safe_enum(
+                self.reasoning_continuation_json,
+                _CONTINUATION_VALUES,
+                KIND_UNKNOWN,
+            ),
+            "native_tools": _safe_enum(
+                self.native_tools, _STATUS_VALUES, KIND_UNKNOWN
+            ),
+            "json_fallback": _safe_enum(
+                self.json_fallback, _STATUS_VALUES, KIND_UNKNOWN
+            ),
+            "selected_protocol": _safe_enum(
+                self.selected_protocol, _SELECTED_PROTOCOLS, "none"
+            ),
+            "source": _safe_enum(self.source, _SOURCE_VALUES, "absent"),
         }
 
 
 def unknown_capability(alias=""):
     # type: (str) -> CapabilityEvidence
-    return CapabilityEvidence(alias=alias if isinstance(alias, str) else "")
+    safe_alias = ""
+    if isinstance(alias, str) and _ALIAS_RE.match(alias):
+        safe_alias = alias
+    return CapabilityEvidence(alias=safe_alias)
 
 
-def _matrix_value(matrix, key):
-    # type: (Mapping[str, object], str) -> str
+def _safe_enum(value, allowed, default):
+    # type: (object, frozenset, str) -> str
+    if isinstance(value, str) and value in allowed:
+        return value
+    return default
+
+
+def _require_alias(value, expected_alias=""):
+    # type: (object, str) -> str
+    if not isinstance(value, str) or not _ALIAS_RE.match(value):
+        raise ValueError("capability evidence alias is missing or invalid")
+    if expected_alias and value != expected_alias:
+        raise ValueError("capability evidence alias does not match the selected model")
+    return value
+
+
+def _matrix_enum(matrix, key, allowed, default):
+    # type: (Mapping[str, object], str, frozenset, str) -> str
+    if key not in matrix or matrix.get(key) is None:
+        return default
     value = matrix.get(key)
-    if not isinstance(value, str) or not value.strip():
-        return KIND_UNKNOWN
-    return value.strip()
+    if not isinstance(value, str) or value not in allowed:
+        raise ValueError("capability evidence matrix value is invalid")
+    return value
+
+
+def _selected_protocol(value):
+    # type: (object) -> str
+    if value is None or value == "":
+        return "none"
+    if not isinstance(value, str) or value not in _SELECTED_PROTOCOLS:
+        raise ValueError("capability evidence selected_protocol is invalid")
+    return value
 
 
 def _contains_forbidden_payload(node, depth=0):
@@ -243,36 +306,80 @@ def parse_capability_evidence(payload, expected_alias=""):
     kind = payload.get("kind")
     if kind != "capability_probe":
         raise ValueError("capability evidence kind must be capability_probe")
-    alias = payload.get("alias")
-    if not isinstance(alias, str) or not alias.strip():
-        raise ValueError("capability evidence alias is missing")
-    alias = alias.strip()
-    if expected_alias and alias != expected_alias:
-        raise ValueError("capability evidence alias does not match the selected model")
+    alias = _require_alias(payload.get("alias"), expected_alias=expected_alias)
     if _contains_forbidden_payload(payload):
         raise ValueError("capability evidence must not contain raw prompts or reasoning")
     matrix = payload.get("matrix")
     if not isinstance(matrix, Mapping):
         raise ValueError("capability evidence matrix is missing")
-    selected = payload.get("selected_protocol")
-    if not isinstance(selected, str) or not selected.strip():
-        selected = "none"
     return CapabilityEvidence(
         alias=alias,
-        usage=_matrix_value(matrix, "usage"),
-        reasoning_field=_matrix_value(matrix, "reasoning_field"),
-        reasoning_continuation=_matrix_value(matrix, "reasoning_continuation"),
-        reasoning_continuation_native=_matrix_value(
-            matrix, "reasoning_continuation_native"
+        usage=_matrix_enum(matrix, "usage", _STATUS_VALUES, KIND_UNKNOWN),
+        reasoning_field=_matrix_enum(
+            matrix, "reasoning_field", _REASONING_FIELD_VALUES, KIND_UNKNOWN
         ),
-        reasoning_continuation_json=_matrix_value(
-            matrix, "reasoning_continuation_json"
+        reasoning_continuation=_matrix_enum(
+            matrix, "reasoning_continuation", _CONTINUATION_VALUES, KIND_UNKNOWN
         ),
-        native_tools=_matrix_value(matrix, "native_tools"),
-        json_fallback=_matrix_value(matrix, "json_fallback"),
-        selected_protocol=selected.strip(),
+        reasoning_continuation_native=_matrix_enum(
+            matrix,
+            "reasoning_continuation_native",
+            _CONTINUATION_VALUES,
+            KIND_UNKNOWN,
+        ),
+        reasoning_continuation_json=_matrix_enum(
+            matrix,
+            "reasoning_continuation_json",
+            _CONTINUATION_VALUES,
+            KIND_UNKNOWN,
+        ),
+        native_tools=_matrix_enum(
+            matrix, "native_tools", _STATUS_VALUES, KIND_UNKNOWN
+        ),
+        json_fallback=_matrix_enum(
+            matrix, "json_fallback", _STATUS_VALUES, KIND_UNKNOWN
+        ),
+        selected_protocol=_selected_protocol(payload.get("selected_protocol")),
         source="probe",
     )
+
+
+def _read_capability_bytes(path):
+    # type: (Any) -> bytes
+    """Read a regular file with a hard size bound. Reject FIFO/non-regular."""
+    path_s = str(path)
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
+    try:
+        fd = os.open(path_s, flags)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.EMLINK, errno.ENOENT, errno.ENOTDIR):
+            raise ValueError("capability evidence must be a regular file")
+        raise ValueError("capability evidence is not a readable regular file")
+    try:
+        try:
+            info = os.fstat(fd)
+        except OSError:
+            raise ValueError("capability evidence is not a readable regular file")
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("capability evidence must be a regular file")
+        chunks = []  # type: List[bytes]
+        remaining = MAX_CAPABILITY_EVIDENCE_BYTES + 1
+        while remaining > 0:
+            chunk = os.read(fd, remaining)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        raw = b"".join(chunks)
+    finally:
+        os.close(fd)
+    if len(raw) > MAX_CAPABILITY_EVIDENCE_BYTES:
+        raise ValueError("capability evidence exceeds size limit")
+    return raw
 
 
 def load_capability_evidence(path, expected_alias=""):
@@ -280,19 +387,11 @@ def load_capability_evidence(path, expected_alias=""):
     """Bounded read of a trusted operator capability report."""
     if path is None:
         return unknown_capability(expected_alias)
-    read_path = path
-    if hasattr(path, "read_bytes"):
-        raw = path.read_bytes()
-    else:
-        with open(str(path), "rb") as handle:
-            raw = handle.read(MAX_CAPABILITY_EVIDENCE_BYTES + 1)
-    if len(raw) > MAX_CAPABILITY_EVIDENCE_BYTES:
-        raise ValueError("capability evidence exceeds size limit")
+    raw = _read_capability_bytes(path)
     try:
         payload = json.loads(raw.decode("utf-8"))
     except (ValueError, UnicodeDecodeError, RecursionError):
         raise ValueError("capability evidence is not valid JSON")
-    _ = read_path
     return parse_capability_evidence(payload, expected_alias=expected_alias)
 
 
@@ -761,9 +860,17 @@ class TelemetrySession(object):
                 token_display(record.reported_cached_tokens, KIND_REPORTED),
                 token_display(record.accounted_input_tokens),
                 token_display(record.accounted_output_tokens),
-                self.capability.usage,
-                self.capability.reasoning_field,
-                self.capability.reasoning_continuation,
+                _safe_enum(self.capability.usage, _STATUS_VALUES, KIND_UNKNOWN),
+                _safe_enum(
+                    self.capability.reasoning_field,
+                    _REASONING_FIELD_VALUES,
+                    KIND_UNKNOWN,
+                ),
+                _safe_enum(
+                    self.capability.reasoning_continuation,
+                    _CONTINUATION_VALUES,
+                    KIND_UNKNOWN,
+                ),
             )
         )
 
@@ -904,12 +1011,17 @@ class TelemetrySession(object):
             )
         ]
         if self.debug:
-            cap = snap.capability
+            cap = self.capability.public_dict()
             lines.append(
                 "review_capability: alias={0} usage={1} reasoning_field={2} "
                 "reasoning_continuation={3} native_tools={4} json_fallback={5} "
                 "selected_protocol={6} source={7}".format(
-                    cap.get("alias") or snap.alias or "-",
+                    cap.get("alias")
+                    or (
+                        snap.alias
+                        if isinstance(snap.alias, str) and _ALIAS_RE.match(snap.alias)
+                        else "-"
+                    ),
                     cap.get("usage") or KIND_UNKNOWN,
                     cap.get("reasoning_field") or KIND_UNKNOWN,
                     cap.get("reasoning_continuation") or KIND_UNKNOWN,
@@ -936,7 +1048,8 @@ def estimate_review_categories(
     for item in knowledge_items or ():
         # Count every supplied knowledge/skill body. After #48, skill
         # registry items are named skill/<id>/... or skills/catalog.json
-        # and must be included when skills are supplied.
+        # and must be included when skills are supplied. The same items
+        # are part of the adaptive prompt budget.
         skills += utf8_tokens(getattr(item, "content", "") or "")
     overhead = tool_overhead_tokens if _nonneg_int(tool_overhead_tokens) is not None else 0
     return {

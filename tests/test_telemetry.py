@@ -23,6 +23,7 @@ from oar.llm import (
 )
 from oar.reviewer import ReviewEngine, ReviewInput
 from oar.telemetry import (
+    MAX_CAPABILITY_EVIDENCE_BYTES,
     CapabilityEvidence,
     TelemetrySession,
     load_capability_evidence,
@@ -649,7 +650,38 @@ class CliTelemetryTests(unittest.TestCase):
         ][0]
         value = int(token.split(":", 1)[1])
         self.assertGreaterEqual(value, len(skill_body.encode("utf-8")))
+        self.assertIn("est_instructions=", match)
+        inst = [
+            part for part in match.split() if part.startswith("est_instructions=")
+        ][0]
+        self.assertGreater(int(inst.split(":", 1)[1]), 0)
         self.assertNotIn(skill_body.strip(), err)
+
+        code0, _out0, err0 = self._run(extra=["--debug"])
+        self.assertEqual(code0, 0, err0)
+        base_line = [line for line in err0.splitlines() if "est_skills=" in line][0]
+        base_skills = int(
+            [
+                part
+                for part in base_line.split()
+                if part.startswith("est_skills=")
+            ][0].split(":", 1)[1]
+        )
+        self.assertGreater(value, base_skills)
+        skill_input = [
+            part
+            for part in match.split()
+            if part.startswith("estimated_input=")
+        ][0]
+        base_input = [
+            part
+            for part in base_line.split()
+            if part.startswith("estimated_input=")
+        ][0]
+        self.assertGreater(
+            int(skill_input.split(":", 1)[1]),
+            int(base_input.split(":", 1)[1]),
+        )
 
     def test_load_capability_evidence_round_trip(self):
         path = Path(self.diff).parent / "ok.json"
@@ -670,6 +702,136 @@ class CliTelemetryTests(unittest.TestCase):
         ]
         parsed = parse_capability_evidence(payload, expected_alias="qwen")
         self.assertEqual(parsed.reasoning_field, "present")
+
+    def test_real_probe_report_schema_is_accepted(self):
+        report = {
+            "kind": "capability_probe",
+            "ok": True,
+            "run_id": "probe-run",
+            "alias": "deepseek",
+            "model_revision": None,
+            "actual_model": "synthetic-actual-model",
+            "selected_protocol": "native_tools",
+            "matrix": {
+                "short_completion": "verified_supported",
+                "native_tools": "verified_supported",
+                "json_fallback": "verified_supported",
+                "reasoning_field": "absent",
+                "reasoning_continuation": "unknown",
+                "reasoning_continuation_native": "unknown",
+                "reasoning_continuation_json": "unknown",
+                "usage": "verified_supported",
+            },
+            "evidence": [],
+            "calls": [
+                {
+                    "step": "short_completion",
+                    "reasoning": {
+                        "present": False,
+                        "field": None,
+                        "value_type": None,
+                    },
+                }
+            ],
+            "budget": {"usage_complete": True},
+            "config_mutated": False,
+            "model_switched": False,
+            "automatic_probe": False,
+            "streaming": False,
+            "error_code": None,
+            "note": "Opt-in synthetic probe only.",
+        }
+        parsed = parse_capability_evidence(report, expected_alias="deepseek")
+        self.assertEqual(parsed.selected_protocol, "native_tools")
+        self.assertEqual(parsed.native_tools, "verified_supported")
+        public = parsed.public_dict()
+        self.assertEqual(public["selected_protocol"], "native_tools")
+        self.assertNotIn("synthetic-actual-model", json.dumps(public))
+
+        failed = dict(report)
+        failed["ok"] = False
+        failed["selected_protocol"] = None
+        failed["alias"] = "qwen"
+        parsed_failed = parse_capability_evidence(failed, expected_alias="qwen")
+        self.assertEqual(parsed_failed.selected_protocol, "none")
+
+    def test_malicious_capability_values_are_rejected_and_not_emitted(self):
+        payload = capability_payload()
+        payload["matrix"]["usage"] = "verified_supported\n" + SECRET
+        with self.assertRaises(ValueError):
+            parse_capability_evidence(payload, expected_alias="qwen")
+        payload = capability_payload()
+        payload["selected_protocol"] = "native_tools\n" + SECRET
+        with self.assertRaises(ValueError):
+            parse_capability_evidence(payload, expected_alias="qwen")
+        payload = capability_payload()
+        payload["alias"] = "qwen\n" + SECRET
+        with self.assertRaises(ValueError):
+            parse_capability_evidence(payload, expected_alias="qwen")
+
+        path = Path(self.diff).parent / "malicious-capability.json"
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        code, out, err = self._run(
+            extra=["--debug", "--capability-evidence", str(path)]
+        )
+        self.assertEqual(code, 2)
+        self.assertNotIn(SECRET, err)
+        self.assertNotIn(SECRET, out)
+        self.assertNotIn("review_capability:", err)
+
+        session = TelemetrySession(
+            alias="qwen",
+            debug=True,
+            capability=CapabilityEvidence(
+                alias="qwen\n" + SECRET,
+                usage="verified_supported\n" + SECRET,
+                selected_protocol="native_tools " + SECRET,
+                source="probe",
+            ),
+        )
+        rendered = session.render_summary()
+        public = json.dumps(session.snapshot().public_dict())
+        self.assertNotIn(SECRET, rendered)
+        self.assertNotIn(SECRET, public)
+        self.assertIn("usage=unknown", rendered)
+        self.assertIn("selected_protocol=none", rendered)
+
+    def test_load_capability_evidence_rejects_oversized_path_and_fifo(self):
+        oversized = Path(self.diff).parent / "oversized.json"
+        oversized.write_bytes(b"{" + b"a" * (MAX_CAPABILITY_EVIDENCE_BYTES + 8))
+        with self.assertRaises(ValueError) as oversized_ctx:
+            load_capability_evidence(oversized, expected_alias="qwen")
+        self.assertIn("exceeds size limit", str(oversized_ctx.exception))
+
+        fifo = Path(self.diff).parent / "capability.fifo"
+        os.mkfifo(str(fifo))
+        with self.assertRaises(ValueError) as fifo_ctx:
+            load_capability_evidence(fifo, expected_alias="qwen")
+        self.assertIn("regular file", str(fifo_ctx.exception))
+
+        directory = Path(self.diff).parent / "capability-dir"
+        directory.mkdir()
+        with self.assertRaises(ValueError):
+            load_capability_evidence(directory, expected_alias="qwen")
+
+    def test_review_help_keeps_skill_and_debug_flags(self):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            try:
+                main(["review", "--help"])
+            except SystemExit as exc:
+                self.assertEqual(exc.code, 0)
+        help_text = out.getvalue()
+        for flag in (
+            "--debug",
+            "--show-reasoning",
+            "--capability-evidence",
+            "--skill-root",
+            "--skill-mandatory",
+            "--skill-optional",
+        ):
+            self.assertIn(flag, help_text)
+        self.assertNotIn("--language", help_text)
 
 
 class SubsetParseTests(unittest.TestCase):
