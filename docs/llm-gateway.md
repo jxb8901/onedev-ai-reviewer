@@ -160,7 +160,10 @@ is recorded without content. Missing usage stays unknown; zero only when
 reported. Incomplete aggregates keep the complete total unknown. Auth,
 TLS, timeout, 429, 5xx, generic 4xx, malformed or ambiguous responses are
 `unknown`, not `verified_unsupported`. Only an identifiable
-feature-specific rejection is unsupported.
+feature-specific rejection on the first-turn request and a suitable HTTP
+status is unsupported. Native continuation keeps the tools schema with
+`tool_choice=auto`. Native and JSON reasoning continuation results are
+recorded separately; the top-level value matches `selected_protocol`.
 
 Defaults (implementation review, not measured gateway capacity): 6
 requests, 8192 estimated cumulative input tokens, 4096 reserved

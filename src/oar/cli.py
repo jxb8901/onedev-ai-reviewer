@@ -872,6 +872,43 @@ def _run_git_diff(args: argparse.Namespace) -> int:
 _PROBE_OPENER_FOR_TESTS = None  # type: Optional[Any]
 
 
+def _same_path(left: Path, right: Path) -> bool:
+    try:
+        if left.exists() and right.exists():
+            return left.samefile(right)
+    except OSError:
+        pass
+    try:
+        return left.resolve() == right.resolve()
+    except OSError:
+        return str(left) == str(right)
+
+
+def _refuse_unsafe_probe_output(output, config) -> None:
+    # type: (Optional[Path], Any) -> None
+    if output is None:
+        return
+    from oar.capability_probe import ProbeConfigError
+
+    out = Path(output)
+    candidates = []
+    source = getattr(config, "source", "") or ""
+    if source and source != "built-in defaults":
+        candidates.append(Path(source))
+    env_cfg = (os.environ.get(ENV_CONFIG) or "").strip()
+    if env_cfg:
+        candidates.append(Path(env_cfg))
+    for candidate in candidates:
+        if _same_path(out, candidate):
+            raise ProbeConfigError(
+                "--output must not overwrite the trusted config"
+            )
+    if out.exists():
+        raise ProbeConfigError(
+            "--output path already exists; refusing to overwrite"
+        )
+
+
 def _run_doctor_probe(args: argparse.Namespace) -> int:
     from oar.capability_probe import (
         ProbeConfigError,
@@ -902,6 +939,7 @@ def _run_doctor_probe(args: argparse.Namespace) -> int:
         return 2
     try:
         config, alias = load_probe_config(args.config, args.model)
+        _refuse_unsafe_probe_output(args.output, config)
         selected = resolve_model(config, explicit=alias)
         api_key = ""
         if selected.model.api_key_env:

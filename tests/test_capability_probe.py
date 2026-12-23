@@ -152,6 +152,45 @@ class ScriptedGateway(object):
             messages = body.get("messages") or []
             if any(isinstance(m, dict) and m.get("role") == "tool" for m in messages):
                 raise _http_error(url, 400, b'{"error":"synthetic"}')
+        if self.mode == "rate_limit_tools_body" and "tools" in body:
+            raise _http_error(
+                url, 429, b'{"error":{"message":"tool_choice rate limited"}}'
+            )
+        if self.mode == "server_error_tools_body" and "tools" in body:
+            raise _http_error(
+                url, 503, b'{"error":{"message":"tool_choice unavailable"}}'
+            )
+        if self.mode == "invalid_tool_choice" and "tools" in body:
+            raise _http_error(
+                url, 400, b'{"error":{"message":"invalid tool_choice value"}}'
+            )
+        messages_now = body.get("messages") or []
+        has_tool_role = any(
+            isinstance(m, dict) and m.get("role") == "tool" for m in messages_now
+        )
+        forced = body.get("tool_choice")
+        if (
+            has_tool_role
+            and isinstance(forced, dict)
+            and forced.get("type") == "function"
+        ):
+            payload = _payload(
+                content=None,
+                finish_reason="tool_calls",
+                tool_calls=[
+                    {
+                        "id": "call_forced",
+                        "type": "function",
+                        "function": {
+                            "name": "echo_nonce",
+                            "arguments": json.dumps({"nonce": nonce}),
+                        },
+                    }
+                ],
+                usage=self.usage,
+                reasoning=self.reasoning,
+            )
+            return FakeResponse(json.dumps(payload).encode("utf-8"))
         if self.mode == "reasoning_required_http":
             messages = body.get("messages") or []
             assistants = [
@@ -310,6 +349,7 @@ class ScriptedGateway(object):
                 ),
                 finish_reason="stop",
                 usage=self.usage,
+                reasoning=self.reasoning,
             )
             return FakeResponse(json.dumps(payload).encode("utf-8"))
 
@@ -417,6 +457,17 @@ class CapabilityProbeTests(unittest.TestCase):
                     report["matrix"]["json_fallback"], VERIFIED_SUPPORTED
                 )
                 self.assertEqual(report["selected_protocol"], "native_tools")
+                continue_bodies = [
+                    body
+                    for body in gateway.bodies
+                    if any(
+                        isinstance(m, dict) and m.get("role") == "tool"
+                        for m in body.get("messages") or []
+                    )
+                ]
+                self.assertTrue(continue_bodies)
+                self.assertEqual(continue_bodies[0].get("tool_choice"), "auto")
+                self.assertIn("tools", continue_bodies[0])
                 self.assertFalse(report["config_mutated"])
                 self.assertFalse(report["model_switched"])
                 self.assertGreaterEqual(gateway.calls, 5)
@@ -916,6 +967,161 @@ class CapabilityProbeTests(unittest.TestCase):
         self.assertEqual(parsed["recommended_working_cap"], "unknown")
         self.assertEqual(parsed["observed_prompt_tokens"], 80)
         self.assertNotEqual(code, 0)
+
+    def test_feature_rejection_respects_status_and_stage(self):
+        config = load_config(str(self.config_path))
+        for mode in (
+            "rate_limit_tools_body",
+            "server_error_tools_body",
+            "invalid_tool_choice",
+            "native_continue_400",
+        ):
+            with self.subTest(mode=mode):
+                gateway = ScriptedGateway(mode=mode)
+                report = run_capability_probe(
+                    config, "qwen", self._budget(), opener=gateway
+                )
+                self.assertEqual(report["matrix"]["native_tools"], UNKNOWN)
+                self.assertNotEqual(
+                    report["matrix"]["native_tools"], VERIFIED_UNSUPPORTED
+                )
+
+    def test_reasoning_results_bound_to_selected_protocol(self):
+        config = load_config(str(self.config_path))
+        native = ScriptedGateway(mode="native_ok", reasoning=REASONING_SECRET)
+        json_gw = ScriptedGateway(mode="native_ok", reasoning=REASONING_SECRET)
+        state = {"native_omit": 0}
+
+        def mixed(request, timeout=None):
+            body = json.loads((request.data or b"{}").decode("utf-8"))
+            messages = body.get("messages") or []
+            tool_role = any(
+                isinstance(m, dict) and m.get("role") == "tool" for m in messages
+            )
+            assistant = [
+                m
+                for m in messages
+                if isinstance(m, dict) and m.get("role") == "assistant"
+            ]
+            if tool_role and assistant and "reasoning_content" not in assistant[-1]:
+                state["native_omit"] += 1
+                payload = _payload(content="nope", finish_reason="stop")
+                return FakeResponse(json.dumps(payload).encode("utf-8"))
+            if "tools" in body or tool_role:
+                return native(request, timeout)
+            return json_gw(request, timeout)
+
+        report = run_capability_probe(
+            config,
+            "qwen",
+            self._budget(max_requests=8, max_input_tokens=16384),
+            opener=mixed,
+            reasoning_omit=True,
+        )
+        self.assertEqual(report["selected_protocol"], "native_tools")
+        self.assertEqual(report["matrix"]["reasoning_continuation_native"], UNKNOWN)
+        self.assertEqual(report["matrix"]["reasoning_continuation_json"], "optional")
+        self.assertEqual(report["matrix"]["reasoning_continuation"], UNKNOWN)
+
+        required = ScriptedGateway(
+            mode="reasoning_required_http", reasoning=REASONING_SECRET
+        )
+        report = run_capability_probe(
+            config,
+            "qwen",
+            self._budget(max_requests=6, max_input_tokens=16384),
+            opener=required,
+            reasoning_omit=True,
+        )
+        self.assertEqual(report["selected_protocol"], "native_tools")
+        self.assertEqual(report["matrix"]["reasoning_continuation_native"], "required")
+        self.assertEqual(report["matrix"]["reasoning_continuation_json"], UNKNOWN)
+        self.assertEqual(report["matrix"]["reasoning_continuation"], "required")
+
+    def test_limits_parser_ignores_rejected_request_value(self):
+        from oar.capability_probe import parse_server_declared_limits
+
+        parsed = parse_server_declared_limits(
+            "max_tokens 65536 exceeds allowed maximum 8192"
+        )
+        self.assertIsNone(parsed["context"])
+        self.assertIsNone(parsed["output"])
+        declared = parse_server_declared_limits(
+            "requested max_tokens 65536 exceeds allowed maximum output tokens 8192"
+        )
+        self.assertEqual(declared["output"], 8192)
+        self.assertNotEqual(declared["output"], 65536)
+
+        def opener(request, timeout=None):
+            raise _http_error(
+                request.full_url,
+                400,
+                b'{"error":{"message":"max_tokens 65536 exceeds allowed maximum 8192"}}',
+            )
+
+        cli_mod._PROBE_OPENER_FOR_TESTS = opener
+        code, out, err = self._run_cli(
+            [
+                "doctor",
+                "--probe-limits",
+                "--model",
+                "qwen",
+                "--config",
+                str(self.config_path),
+                "--limits-max-requests",
+                "1",
+                "--limits-max-input-tokens",
+                "4096",
+                "--limits-max-output-tokens",
+                "1024",
+                "--json",
+            ]
+        )
+        parsed_report = json.loads(out)
+        self.assertEqual(parsed_report["server_reported_limit"], "unknown")
+        self.assertEqual(parsed_report["server_reported_output_limit"], "unknown")
+        self.assertNotEqual(parsed_report["server_reported_limit"], 65536)
+        _ = code
+        _ = err
+
+    def test_output_cannot_overwrite_config_or_existing_report(self):
+        gateway = ScriptedGateway(mode="native_ok")
+        cli_mod._PROBE_OPENER_FOR_TESTS = gateway
+        code, out, err = self._run_cli(
+            [
+                "doctor",
+                "--probe-capabilities",
+                "--model",
+                "qwen",
+                "--config",
+                str(self.config_path),
+                "--output",
+                str(self.config_path),
+            ]
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("trusted config", err)
+        self.assertEqual(gateway.calls, 0)
+        self._assert_config_untouched()
+
+        existing = Path(self.tmp.name) / "existing-report.json"
+        existing.write_text("{}\n", encoding="utf-8")
+        code, out, err = self._run_cli(
+            [
+                "doctor",
+                "--probe-capabilities",
+                "--model",
+                "qwen",
+                "--config",
+                str(self.config_path),
+                "--output",
+                str(existing),
+            ]
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("already exists", err)
+        self.assertEqual(gateway.calls, 0)
+        self.assertEqual(existing.read_text(encoding="utf-8"), "{}\n")
 
     def test_review_does_not_auto_probe(self):
         help_out = io.StringIO()

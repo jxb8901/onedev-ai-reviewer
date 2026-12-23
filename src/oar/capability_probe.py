@@ -70,11 +70,11 @@ KNOWN_FINISH_REASONS = frozenset(
 _TRANSPORT_UNKNOWN_STATUSES = frozenset({401, 403, 408, 409, 429, 500, 502, 503, 504})
 _SAFE_ERROR_TOKEN = re.compile(r"[^A-Za-z0-9._:-]")
 _MAX_ERROR_BODY_BYTES = 4096
+_FEATURE_REJECT_STATUSES = frozenset({400, 404, 405, 415, 422, 501})
 _NATIVE_REJECT_RE = re.compile(
     r"(tools?\s+(are\s+)?not\s+supported|"
     r"does\s+not\s+support\s+tools?|"
     r"function\s+calling\s+(is\s+)?not\s+supported|"
-    r"tool_choice|"
     r"unknown\s+(field|parameter|argument)[:\s]+tools?|"
     r"unrecognized\s+request\s+argument[:\s]+tools?|"
     r"tool_calls?\s+(are\s+)?not\s+supported)",
@@ -82,7 +82,6 @@ _NATIVE_REJECT_RE = re.compile(
 )
 _JSON_REJECT_RE = re.compile(
     r"(json\s+(mode|schema|object)\s+(is\s+)?not\s+supported|"
-    r"response_format|"
     r"does\s+not\s+support\s+json)",
     re.IGNORECASE,
 )
@@ -92,10 +91,21 @@ _REASONING_REQUIRED_RE = re.compile(
     r"missing\s+reasoning)",
     re.IGNORECASE,
 )
-_CONTEXT_LIMIT_RE = re.compile(
-    r"(?:max(?:imum)?(?:_|\s)?(?:context|input)(?:_|\s)?(?:length|tokens)|"
-    r"context(?:_|\s)?(?:length|window)|max_tokens)"
-    r"[^0-9]{0,24}([0-9]{2,8})",
+_ALLOWED_CONTEXT_RE = re.compile(
+    r"(?:allowed|maximum|max)\s+"
+    r"(?:context(?:_|\s)?(?:length|window|tokens)|input(?:_|\s)?tokens)"
+    r"[^0-9]{0,16}([0-9]{2,8})",
+    re.IGNORECASE,
+)
+_ALLOWED_OUTPUT_RE = re.compile(
+    r"(?:allowed|maximum|max)\s+"
+    r"(?:output(?:_|\s)?tokens|completion(?:_|\s)?tokens|max_tokens)"
+    r"(?:\s+(?:limit|length|tokens))?"
+    r"[^0-9]{0,16}([0-9]{2,8})",
+    re.IGNORECASE,
+)
+_AMBIGUOUS_LIMIT_RE = re.compile(
+    r"(?:requested|got|received|exceeds).{0,40}(?:allowed|maximum|max)",
     re.IGNORECASE,
 )
 
@@ -369,18 +379,39 @@ def _decode_error_body(raw):
     return text[:_MAX_ERROR_BODY_BYTES]
 
 
-def classify_feature_rejection(error_body, feature):
-    # type: (bytes, str) -> Optional[str]
-    """Return a safe unsupported code only for identifiable feature rejection."""
+def classify_feature_rejection(error_body, feature, http_status=None, stage=""):
+    # type: (bytes, str, Optional[int], str) -> Optional[str]
+    """Return a safe code only for identifiable feature rejection.
+
+    Auth, rate-limit, timeout and 5xx stay unknown even if the body mentions
+    a feature name. Continuation/schema errors are not protocol unsupported.
+    """
+    if http_status not in _FEATURE_REJECT_STATUSES:
+        return None
     text = _decode_error_body(error_body)
     if not text:
         return None
-    if feature == "native_tools" and _NATIVE_REJECT_RE.search(text):
-        return "native_tools_rejected"
-    if feature == "json_fallback" and _JSON_REJECT_RE.search(text):
-        return "json_fallback_rejected"
-    if feature == "reasoning" and _REASONING_REQUIRED_RE.search(text):
-        return "reasoning_required"
+    if feature == "native_tools":
+        if stage != "native_tool_call":
+            return None
+        if _NATIVE_REJECT_RE.search(text):
+            return "native_tools_rejected"
+        return None
+    if feature == "json_fallback":
+        if stage != "json_tool_call":
+            return None
+        if _JSON_REJECT_RE.search(text):
+            return "json_fallback_rejected"
+        return None
+    if feature == "reasoning":
+        if stage not in (
+            "native_tool_result_without_reasoning",
+            "json_tool_result_without_reasoning",
+        ):
+            return None
+        if _REASONING_REQUIRED_RE.search(text):
+            return "reasoning_required"
+        return None
     return None
 
 
@@ -715,6 +746,7 @@ class ProbeSession(object):
         self.calls = []  # type: List[Dict[str, Any]]
         self.prompts = []  # type: List[str]
         self.reasoning_blobs = []  # type: List[str]
+        self.last_step = ""
 
     def last_error_body(self):
         # type: () -> bytes
@@ -755,6 +787,7 @@ class ProbeSession(object):
 
     def post(self, step, body):
         # type: (str, Dict[str, object]) -> Dict[str, Any]
+        self.last_step = step
         body = dict(body)
         body["model"] = self._model_name()
         body["stream"] = False
@@ -975,10 +1008,9 @@ def _native_tool_result(
         ]
         + tool_messages,
         "tools": [echo_tool_schema()],
-        "tool_choice": {
-            "type": "function",
-            "function": {"name": ECHO_TOOL_NAME},
-        },
+        # Continuation must be allowed to stop with the challenge.
+        # Forced function choice would make a compliant gateway call again.
+        "tool_choice": "auto",
         "max_tokens": CAPABILITY_REQUEST_MAX_TOKENS,
         "temperature": 0,
     }  # type: Dict[str, object]
@@ -1127,6 +1159,8 @@ def run_capability_probe(
         "json_fallback": UNKNOWN,
         "reasoning_field": UNKNOWN,
         "reasoning_continuation": REASONING_UNKNOWN,
+        "reasoning_continuation_native": REASONING_UNKNOWN,
+        "reasoning_continuation_json": REASONING_UNKNOWN,
         "usage": UNKNOWN,
     }  # type: Dict[str, Any]
     evidence = []  # type: List[Dict[str, Any]]
@@ -1255,7 +1289,10 @@ def run_capability_probe(
             error_class = _error_class_from_exc(exc)
             last_error = error_class
             rejection = classify_feature_rejection(
-                session.last_error_body(), "native_tools"
+                session.last_error_body(),
+                "native_tools",
+                http_status=exc.http_status,
+                stage=session.last_step,
             )
             if rejection:
                 matrix["native_tools"] = VERIFIED_UNSUPPORTED
@@ -1300,25 +1337,39 @@ def run_capability_probe(
                 include_reasoning=False,
             )
             if _final_challenge_ok(omitted, challenge):
-                matrix["reasoning_continuation"] = REASONING_OPTIONAL
+                matrix["reasoning_continuation_native"] = REASONING_OPTIONAL
             else:
-                matrix["reasoning_continuation"] = REASONING_UNKNOWN
+                matrix["reasoning_continuation_native"] = REASONING_UNKNOWN
         except LLMHttpError as exc:
             last_error = _error_class_from_exc(exc)
-            if classify_feature_rejection(session.last_error_body(), "reasoning"):
-                matrix["reasoning_continuation"] = REASONING_REQUIRED
+            if last_error in (
+                "auth",
+                "tls",
+                "timeout",
+                "rate_limit",
+                "server_error",
+                "network",
+            ):
+                matrix["reasoning_continuation_native"] = REASONING_UNKNOWN
+            elif classify_feature_rejection(
+                session.last_error_body(),
+                "reasoning",
+                http_status=exc.http_status,
+                stage="native_tool_result_without_reasoning",
+            ):
+                matrix["reasoning_continuation_native"] = REASONING_REQUIRED
                 last_error = "reasoning_required"
             else:
-                matrix["reasoning_continuation"] = REASONING_UNKNOWN
+                matrix["reasoning_continuation_native"] = REASONING_UNKNOWN
         except (LLMError, ProbeConfigError) as exc:
             last_error = (
                 "budget"
                 if isinstance(exc, ProbeConfigError)
                 else _error_class_from_exc(exc)
             )
-            matrix["reasoning_continuation"] = REASONING_UNKNOWN
+            matrix["reasoning_continuation_native"] = REASONING_UNKNOWN
     elif matrix["native_tools"] == VERIFIED_SUPPORTED and not reasoning_present:
-        matrix["reasoning_continuation"] = REASONING_UNKNOWN
+        matrix["reasoning_continuation_native"] = REASONING_UNKNOWN
 
     # 4-5. Explicit JSON fallback, independent of native result.
     if not transport_blocked and not budget.exhausted:
@@ -1365,7 +1416,6 @@ def run_capability_probe(
                     if (
                         reasoning_omit
                         and json_include_reasoning
-                        and matrix["reasoning_continuation"] == REASONING_UNKNOWN
                         and not budget.exhausted
                     ):
                         try:
@@ -1380,20 +1430,43 @@ def run_capability_probe(
                                 include_reasoning=False,
                             )
                             if _final_challenge_ok(json_omitted, challenge):
-                                matrix["reasoning_continuation"] = REASONING_OPTIONAL
+                                matrix["reasoning_continuation_json"] = (
+                                    REASONING_OPTIONAL
+                                )
                             else:
-                                matrix["reasoning_continuation"] = REASONING_UNKNOWN
+                                matrix["reasoning_continuation_json"] = (
+                                    REASONING_UNKNOWN
+                                )
                         except LLMHttpError as json_exc:
-                            last_error = _error_class_from_exc(json_exc)
-                            if classify_feature_rejection(
-                                session.last_error_body(), "reasoning"
+                            json_error_class = _error_class_from_exc(json_exc)
+                            last_error = json_error_class
+                            if json_error_class in (
+                                "auth",
+                                "tls",
+                                "timeout",
+                                "rate_limit",
+                                "server_error",
+                                "network",
                             ):
-                                matrix["reasoning_continuation"] = REASONING_REQUIRED
+                                matrix["reasoning_continuation_json"] = (
+                                    REASONING_UNKNOWN
+                                )
+                            elif classify_feature_rejection(
+                                session.last_error_body(),
+                                "reasoning",
+                                http_status=json_exc.http_status,
+                                stage="json_tool_result_without_reasoning",
+                            ):
+                                matrix["reasoning_continuation_json"] = (
+                                    REASONING_REQUIRED
+                                )
                                 last_error = "reasoning_required"
                             else:
-                                matrix["reasoning_continuation"] = REASONING_UNKNOWN
+                                matrix["reasoning_continuation_json"] = (
+                                    REASONING_UNKNOWN
+                                )
                         except (LLMError, ProbeConfigError):
-                            matrix["reasoning_continuation"] = REASONING_UNKNOWN
+                            matrix["reasoning_continuation_json"] = REASONING_UNKNOWN
                 else:
                     matrix["json_fallback"] = UNKNOWN
                     last_error = "json_continuation_failed"
@@ -1404,7 +1477,10 @@ def run_capability_probe(
             error_class = _error_class_from_exc(exc)
             last_error = error_class
             rejection = classify_feature_rejection(
-                session.last_error_body(), "json_fallback"
+                session.last_error_body(),
+                "json_fallback",
+                http_status=exc.http_status,
+                stage=session.last_step,
             )
             if rejection:
                 matrix["json_fallback"] = VERIFIED_UNSUPPORTED
@@ -1423,6 +1499,12 @@ def run_capability_probe(
     else:
         selected_protocol = None
         probe_ok = False
+    if selected_protocol == "native_tools":
+        matrix["reasoning_continuation"] = matrix["reasoning_continuation_native"]
+    elif selected_protocol == "json_fallback":
+        matrix["reasoning_continuation"] = matrix["reasoning_continuation_json"]
+    else:
+        matrix["reasoning_continuation"] = REASONING_UNKNOWN
     budget_view = budget.public_dict()
     matrix["usage"] = (
         VERIFIED_SUPPORTED if budget_view.get("usage_complete") else UNKNOWN
@@ -1464,18 +1546,35 @@ def run_capability_probe(
     return report
 
 
-def _parse_reported_limit(text):
-    # type: (str) -> Optional[int]
-    match = _CONTEXT_LIMIT_RE.search(text or "")
-    if not match:
+def _parse_declared_limit(text, pattern):
+    # type: (str, Any) -> Optional[int]
+    matches = pattern.findall(text or "")
+    values = []
+    for raw in matches:
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            return None
+        if value <= 0:
+            return None
+        if value not in values:
+            values.append(value)
+    if len(values) != 1:
         return None
-    try:
-        value = int(match.group(1))
-    except (TypeError, ValueError):
-        return None
-    if value <= 0:
-        return None
-    return value
+    return values[0]
+
+
+def parse_server_declared_limits(text):
+    # type: (str) -> Dict[str, Optional[int]]
+    """Parse only explicit allowed/max context or output limits.
+
+    Ambiguous strings that mention both a requested value and a ceiling stay
+    unknown unless the allowed/max declaration itself is unique.
+    """
+    blob = text or ""
+    context = _parse_declared_limit(blob, _ALLOWED_CONTEXT_RE)
+    output = _parse_declared_limit(blob, _ALLOWED_OUTPUT_RE)
+    return {"context": context, "output": output}
 
 
 def run_limits_probe(
@@ -1520,6 +1619,8 @@ def run_limits_probe(
     configured_context = model.context_limit_tokens
     configured_output = model.max_output_tokens
     server_reported = None  # type: Optional[int]
+    server_reported_context = None  # type: Optional[int]
+    server_reported_output = None  # type: Optional[int]
     observed_input = None  # type: Optional[int]
     observed_output = None  # type: Optional[int]
     verified_input = None  # type: Optional[int]
@@ -1567,9 +1668,13 @@ def run_limits_probe(
             last_error = "ambiguous_short_completion"
     except LLMHttpError as exc:
         last_error = _error_class_from_exc(exc)
-        parsed_limit = _parse_reported_limit(_decode_error_body(session.last_error_body()))
-        if parsed_limit is not None:
-            server_reported = parsed_limit
+        declared = parse_server_declared_limits(
+            _decode_error_body(session.last_error_body())
+        )
+        if declared["context"] is not None:
+            server_reported_context = declared["context"]
+        if declared["output"] is not None:
+            server_reported_output = declared["output"]
     except (LLMError, ProbeConfigError) as exc:
         last_error = (
             "budget" if isinstance(exc, ProbeConfigError) else _error_class_from_exc(exc)
@@ -1613,11 +1718,13 @@ def run_limits_probe(
                 last_error = last_error or "output_test_failed"
         except LLMHttpError as exc:
             last_error = _error_class_from_exc(exc)
-            parsed_limit = _parse_reported_limit(
+            declared = parse_server_declared_limits(
                 _decode_error_body(session.last_error_body())
             )
-            if parsed_limit is not None:
-                server_reported = parsed_limit
+            if declared["context"] is not None:
+                server_reported_context = declared["context"]
+            if declared["output"] is not None:
+                server_reported_output = declared["output"]
         except (LLMError, ProbeConfigError) as exc:
             last_error = (
                 "budget"
@@ -1682,11 +1789,13 @@ def run_limits_probe(
                 retrieval = UNKNOWN
         except LLMHttpError as exc:
             last_error = _error_class_from_exc(exc)
-            parsed_limit = _parse_reported_limit(
+            declared = parse_server_declared_limits(
                 _decode_error_body(session.last_error_body())
             )
-            if parsed_limit is not None:
-                server_reported = parsed_limit
+            if declared["context"] is not None:
+                server_reported_context = declared["context"]
+            if declared["output"] is not None:
+                server_reported_output = declared["output"]
             retrieval = UNKNOWN
         except (LLMError, ProbeConfigError) as exc:
             last_error = (
@@ -1715,7 +1824,17 @@ def run_limits_probe(
         "configured_server_ceiling": _unknown_if_none(configured_ceiling),
         "configured_context_length": _unknown_if_none(configured_context),
         "configured_max_output_tokens": _unknown_if_none(configured_output),
-        "server_reported_limit": _unknown_if_none(server_reported),
+        "server_reported_limit": _unknown_if_none(
+            server_reported_context
+            if server_reported_output is None
+            else (
+                server_reported_output
+                if server_reported_context is None
+                else None
+            )
+        ),
+        "server_reported_context_limit": _unknown_if_none(server_reported_context),
+        "server_reported_output_limit": _unknown_if_none(server_reported_output),
         "observed_prompt_tokens": _unknown_if_none(observed_input),
         "observed_completion_tokens": _unknown_if_none(observed_output),
         "empirical_usable_input": _unknown_if_none(verified_input),
@@ -1759,6 +1878,8 @@ def render_probe_summary(report, secrets_list=None):
             "json_fallback",
             "reasoning_field",
             "reasoning_continuation",
+            "reasoning_continuation_native",
+            "reasoning_continuation_json",
             "usage",
         ):
             lines.append("{0}={1}".format(key, matrix.get(key, UNKNOWN)))
@@ -1772,6 +1893,8 @@ def render_probe_summary(report, secrets_list=None):
         for key in (
             "configured_server_ceiling",
             "server_reported_limit",
+            "server_reported_context_limit",
+            "server_reported_output_limit",
             "observed_prompt_tokens",
             "observed_completion_tokens",
             "empirical_usable_input",
