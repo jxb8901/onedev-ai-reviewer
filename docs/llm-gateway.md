@@ -180,6 +180,11 @@ increased automatically.
 Human-readable summary on stdout by default; `--json` writes sanitized
 JSON on stdout and the summary on stderr. Diagnostics stay on stderr.
 Raw prompts, reasoning, tool payloads and credentials are not logged.
+`--output` refuses the trusted config and any existing path, then creates
+the report with exclusive open so a file or symlink created during the
+probe cannot overwrite the config or an existing report. Capability-only
+flags are rejected in limits mode, and limits-only flags are rejected in
+capability mode, with exit 2 and no gateway call.
 
 ## CLI review vs live adapter (#33 / #13)
 

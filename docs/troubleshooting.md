@@ -29,6 +29,8 @@ error or live-LLM unverified. Live probe success ≠ contract acceptance.
 | `native_tools=unknown` after 401/429/timeout/5xx/TLS | Transport failure | Not proof the protocol is unsupported; fix auth/network and rerun |
 | `native_tools=verified_unsupported` and JSON also unsupported | Neither protocol verified | Block live multi-turn for that alias; do not enable native mode |
 | Probe budget exhausted | Default 6 requests / token / time caps | Raise caps only with operator approval; no hidden retries |
+| `--output path already exists` or exclusive create fails | Report path exists or appeared during the probe | Choose a new path; never point `--output` at the trusted config |
+| limits flags require `--probe-limits` / probe flags require `--probe-capabilities` | Cross-mode flags | Use only the flags for the selected probe mode |
 
 Capability/limits probes never run during `oar review`.
 

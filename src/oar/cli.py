@@ -952,6 +952,8 @@ def _run_doctor_probe(args: argparse.Namespace) -> int:
                     "limits_max_requests",
                     "limits_max_input_tokens",
                     "limits_max_output_tokens",
+                    "limits_request_timeout",
+                    "limits_total_timeout",
                     "limits_input_tokens",
                     "limits_probe_max_tokens",
                 )
@@ -981,6 +983,24 @@ def _run_doctor_probe(args: argparse.Namespace) -> int:
                 reasoning_omit=bool(args.probe_reasoning_omit),
             )
         else:
+            stray_probe = []
+            if getattr(args, "probe_reasoning_omit", False):
+                stray_probe.append("--probe-reasoning-omit")
+            for name, flag in (
+                ("probe_max_requests", "--probe-max-requests"),
+                ("probe_max_input_tokens", "--probe-max-input-tokens"),
+                ("probe_max_output_tokens", "--probe-max-output-tokens"),
+                ("probe_timeout", "--probe-timeout"),
+                ("probe_total_timeout", "--probe-total-timeout"),
+            ):
+                if getattr(args, name, None) is not None:
+                    stray_probe.append(flag)
+            if stray_probe:
+                raise ProbeConfigError(
+                    "{0} require --probe-capabilities, not --probe-limits".format(
+                        ", ".join(stray_probe)
+                    )
+                )
             budget = limits_budget_from_args(args)
             input_tokens = args.limits_input_tokens
             probe_max_tokens = args.limits_probe_max_tokens
@@ -1036,8 +1056,12 @@ def _run_doctor_probe(args: argparse.Namespace) -> int:
             pass
     if args.output is not None:
         try:
-            args.output.write_text(payload, encoding="utf-8")
-        except OSError as exc:
+            # Recheck after the probe: a concurrent create or symlink must
+            # not truncate an existing report or the trusted config.
+            _refuse_unsafe_probe_output(args.output, config)
+            with args.output.open("x", encoding="utf-8") as handle:
+                handle.write(payload)
+        except (FileExistsError, OSError, ProbeConfigError) as exc:
             path_s = safe_message(str(args.output), limit=200)
             reason = safe_message(exc, limit=160)
             sys.stderr.write(

@@ -1123,6 +1123,115 @@ class CapabilityProbeTests(unittest.TestCase):
         self.assertEqual(gateway.calls, 0)
         self.assertEqual(existing.read_text(encoding="utf-8"), "{}\n")
 
+    def test_output_exclusive_create_survives_mid_probe_race(self):
+        target = Path(self.tmp.name) / "race-report.json"
+        original = b"keep-me\n"
+
+        def racing_file(request, timeout=None):
+            if not target.exists():
+                target.write_bytes(original)
+            return ScriptedGateway(mode="native_ok")(request, timeout)
+
+        cli_mod._PROBE_OPENER_FOR_TESTS = racing_file
+        code, out, err = self._run_cli(
+            [
+                "doctor",
+                "--probe-capabilities",
+                "--model",
+                "qwen",
+                "--config",
+                str(self.config_path),
+                "--output",
+                str(target),
+            ]
+        )
+        self.assertEqual(code, 2, err + out)
+        self.assertEqual(target.read_bytes(), original)
+        self.assertEqual(
+            hashlib.sha256(target.read_bytes()).hexdigest(),
+            hashlib.sha256(original).hexdigest(),
+        )
+
+        link = Path(self.tmp.name) / "race-link.json"
+        config_digest = hashlib.sha256(self.config_path.read_bytes()).hexdigest()
+
+        def racing_symlink(request, timeout=None):
+            if not link.exists() and not link.is_symlink():
+                link.symlink_to(self.config_path)
+            return ScriptedGateway(mode="native_ok")(request, timeout)
+
+        cli_mod._PROBE_OPENER_FOR_TESTS = racing_symlink
+        code, out, err = self._run_cli(
+            [
+                "doctor",
+                "--probe-capabilities",
+                "--model",
+                "qwen",
+                "--config",
+                str(self.config_path),
+                "--output",
+                str(link),
+            ]
+        )
+        self.assertEqual(code, 2, err + out)
+        self.assertEqual(
+            hashlib.sha256(self.config_path.read_bytes()).hexdigest(),
+            config_digest,
+        )
+        self._assert_config_untouched()
+
+    def test_cross_mode_flags_are_rejected_before_gateway(self):
+        gateway = ScriptedGateway(mode="native_ok")
+        cli_mod._PROBE_OPENER_FOR_TESTS = gateway
+        capability_cases = (
+            ["--limits-request-timeout", "5"],
+            ["--limits-total-timeout", "9"],
+        )
+        for extra in capability_cases:
+            with self.subTest(mode="capabilities", flag=extra[0]):
+                code, out, err = self._run_cli(
+                    [
+                        "doctor",
+                        "--probe-capabilities",
+                        "--model",
+                        "qwen",
+                        "--config",
+                        str(self.config_path),
+                    ]
+                    + extra
+                )
+                self.assertEqual(code, 2, err + out)
+                self.assertEqual(gateway.calls, 0)
+        limits_cases = (
+            ["--probe-max-requests", "3"],
+            ["--probe-max-input-tokens", "100"],
+            ["--probe-max-output-tokens", "100"],
+            ["--probe-timeout", "5"],
+            ["--probe-total-timeout", "9"],
+            ["--probe-reasoning-omit"],
+        )
+        for extra in limits_cases:
+            with self.subTest(mode="limits", flag=extra[0]):
+                code, out, err = self._run_cli(
+                    [
+                        "doctor",
+                        "--probe-limits",
+                        "--model",
+                        "qwen",
+                        "--config",
+                        str(self.config_path),
+                        "--limits-max-requests",
+                        "1",
+                        "--limits-max-input-tokens",
+                        "4096",
+                        "--limits-max-output-tokens",
+                        "1024",
+                    ]
+                    + extra
+                )
+                self.assertEqual(code, 2, err + out)
+                self.assertEqual(gateway.calls, 0)
+
     def test_review_does_not_auto_probe(self):
         help_out = io.StringIO()
         with redirect_stdout(help_out):

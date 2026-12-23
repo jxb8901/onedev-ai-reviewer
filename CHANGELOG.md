@@ -6,6 +6,11 @@ gateway contracts remain unverified until internal probes succeed.
 
 ## [0.2.0.dev1] — V0.2.0 Phase 0 capability probe
 
+Probe `--output` uses exclusive create after the existing preflight so a
+file or symlink created during the probe cannot overwrite config or an
+existing report. Cross-mode capability/limits flags are rejected with
+exit 2 and no gateway call.
+
 Issue #30 (parent #47): opt-in `oar doctor --model ALIAS --probe-capabilities`
 and explicit `--probe-limits` with operator caps. Synthetic native tool
 and JSON fallback round trips, reasoning/usage capture without raw
