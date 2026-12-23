@@ -177,3 +177,9 @@ Synthetic diff evidence is caller-supplied and explicitly labelled
 unverified. `--publish` on the synthetic path is refused. Exit codes
 follow OAR-06 `exit_code_for`: 0 completed, 1 incomplete, 2 failed
 (and usage/config/input errors), 3 stale.
+
+Default review runs write concise progress and a usage summary to
+stderr. `--debug` adds per-call telemetry. `--show-reasoning` requires
+`--debug` and is suppressed unless stderr is a trusted interactive
+terminal outside CI. Stdout remains the review report. Missing usage
+is reported as unknown. See [diagnostics.md](diagnostics.md).

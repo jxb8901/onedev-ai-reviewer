@@ -14,7 +14,7 @@ V1 goals: external knowledge, shared PR memory, bounded read-only source expansi
 - [Git repository access](docs/git-access.md)
 - [LLM gateway adapter](docs/llm-gateway.md)
 - [Configuration & model aliases](docs/configuration.md) (sample: `config.example.json`, fictional endpoint)
-- [Structured diagnostics](docs/diagnostics.md)
+- [Structured diagnostics](docs/diagnostics.md) (#56 review telemetry on stderr)
 - [Review result validation](docs/review-result.md)
 - [Knowledge loader & context budget](docs/knowledge.md) (samples: `samples/knowledge/`)
 - [Skill registry, catalog and manifest](docs/skills.md) (samples: `samples/skills/`)

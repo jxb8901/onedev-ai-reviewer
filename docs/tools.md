@@ -5,7 +5,8 @@ round trips. Live `oar review` stays **single-shot**. Native mode is
 **not enabled**. JSON review fallback is **not enabled**. Per-alias
 live protocol evidence from #30 remains unverified until a human runs
 the capability probes. Skill tools (`get_skill` / `get_reference`) are
-#55. Source tools are V0.3. Debug telemetry is #56.
+#55. Source tools are V0.3. Debug telemetry (#56) records controller
+calls without changing protocol `none` for live review.
 
 ## Scope
 
@@ -82,8 +83,11 @@ that ignores the deadline is detected only after it returns.
 Public controller diagnostics may include protocol, call counters,
 allowlisted tool names, finish reason and request ID. They must not
 include prompts, tool arguments, tool results, reasoning text or
-credentials. Reasoning continuation, when a caller opts in, stays in
-transient memory only.
+credentials. Reasoning continuation stays in transient memory only.
+The controller enables required continuation when sanitized #30
+capability evidence for that alias/protocol says `required`. Unknown
+evidence leaves continuation off unless a synthetic caller opts in.
+#56 telemetry records each controller call without extra LLM requests.
 
 Optional response repair is not enabled. Semantic verification remains
 deferred.

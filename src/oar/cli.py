@@ -857,9 +857,27 @@ def build_parser() -> argparse.ArgumentParser:
         "--debug",
         action="store_true",
         help=(
-            "include full redacted exception traceback chains in trusted "
-            "local review diagnostics (never prints Authorization, "
-            "prompt, or response bodies)"
+            "per-call LLM telemetry on stderr plus redacted traceback "
+            "chains in trusted local review diagnostics (never prints "
+            "Authorization, prompt, or response bodies)"
+        ),
+    )
+    review.add_argument(
+        "--show-reasoning",
+        action="store_true",
+        help=(
+            "with --debug, display gateway-returned reasoning on a "
+            "trusted interactive terminal only; suppressed in CI/non-TTY "
+            "and never persisted or published"
+        ),
+    )
+    review.add_argument(
+        "--capability-evidence",
+        type=Path,
+        default=None,
+        help=(
+            "trusted sanitized #30 capability probe JSON for the selected "
+            "alias (operator path only; never PR-controlled)"
         ),
     )
     return parser
@@ -1678,6 +1696,71 @@ def _run_skill_load(args: argparse.Namespace) -> int:
 _LIVE_ADAPTERS_FOR_TESTS = None  # type: Optional[LiveReviewAdapters]
 
 
+def _review_cli_guard(args):
+    # type: (argparse.Namespace) -> Optional[int]
+    if getattr(args, "show_reasoning", False) and not getattr(args, "debug", False):
+        print("error: --show-reasoning requires --debug", file=sys.stderr)
+        return 2
+    return None
+
+
+def _load_review_capability(args, alias):
+    # type: (argparse.Namespace, str) -> Any
+    from oar.telemetry import load_capability_evidence, unknown_capability
+
+    path = getattr(args, "capability_evidence", None)
+    if path is None:
+        return unknown_capability(alias)
+    return load_capability_evidence(path, expected_alias=alias)
+
+
+def _make_cli_telemetry(args, alias, capability, secrets):
+    # type: (argparse.Namespace, str, Any, Sequence[str]) -> Any
+    from oar.telemetry import TelemetrySession
+
+    def _emit(line):
+        # type: (str) -> None
+        sys.stderr.write(line)
+
+    return TelemetrySession(
+        alias=alias,
+        protocol="none",
+        debug=bool(getattr(args, "debug", False)),
+        emit=_emit,
+        secrets_list=secrets,
+        capability=capability,
+    )
+
+
+def _reasoning_display_callback(args, secrets):
+    # type: (argparse.Namespace, Sequence[str]) -> Optional[Any]
+    from oar.telemetry import reasoning_display_allowed, sanitize_reasoning_text
+
+    if not getattr(args, "show_reasoning", False):
+        return None
+
+    def _show(text):
+        # type: (str) -> None
+        allowed = reasoning_display_allowed(
+            bool(getattr(args, "debug", False)),
+            True,
+            stream=sys.stderr,
+        )
+        if not allowed:
+            sys.stderr.write(
+                "review_reasoning: suppressed "
+                "(trusted interactive terminal required; CI/non-TTY)\n"
+            )
+            return
+        cleaned = sanitize_reasoning_text(text, secrets_list=secrets)
+        sys.stderr.write("review_reasoning:\n")
+        sys.stderr.write(cleaned)
+        if not cleaned.endswith("\n"):
+            sys.stderr.write("\n")
+
+    return _show
+
+
 def _emit_review_side_channel(
     config,  # type: Config
     selected,  # type: Any
@@ -1691,6 +1774,7 @@ def _emit_review_side_channel(
     profile_id=None,  # type: Optional[str]
     profile_source="none",  # type: str
     instructions_source="none",  # type: str
+    telemetry=None,  # type: Any
 ):
     # type: (...) -> None
     sys.stderr.write(
@@ -1758,6 +1842,25 @@ def _emit_review_side_channel(
     else:
         sys.stderr.write("knowledge: none configured\n")
     sys.stderr.write(report.render_diagnostics())
+    session = telemetry
+    if session is None:
+        session = getattr(report, "_telemetry_session", None)
+    if session is not None and hasattr(session, "render_summary"):
+        sys.stderr.write(session.render_summary())
+    elif getattr(report, "telemetry", None) is not None:
+        snap = report.telemetry
+        sys.stderr.write(
+            "review_usage: alias={0} protocol={1} calls={2} tools={3} "
+            "reported_total={4}\n".format(
+                getattr(snap, "alias", "") or "-",
+                getattr(snap, "protocol", "none"),
+                getattr(snap, "llm_calls", 0),
+                getattr(snap, "tool_calls", 0),
+                getattr(snap, "reported_total_tokens", None)
+                if getattr(snap, "reported_total_tokens", None) is not None
+                else "unknown",
+            )
+        )
     # Trusted local detail for engine failures only via the session-aware
     # path built into the report — never format_cause_chain here without
     # known secrets / prompt redaction context.
@@ -1769,6 +1872,9 @@ def _emit_review_side_channel(
 
 
 def _run_synthetic_review(args: argparse.Namespace) -> int:
+    guarded = _review_cli_guard(args)
+    if guarded is not None:
+        return guarded
     required = {
         "source_sha": args.source_sha,
         "target_sha": args.target_sha,
@@ -1878,6 +1984,14 @@ def _run_synthetic_review(args: argparse.Namespace) -> int:
         value = os.environ.get(selected.model.api_key_env, "")
         if value:
             known_secrets = (value,)
+    try:
+        capability = _load_review_capability(args, selected.alias)
+    except (OSError, ValueError) as exc:
+        print("error: {0}".format(exc), file=sys.stderr)
+        return 2
+    telemetry = _make_cli_telemetry(
+        args, selected.alias, capability, known_secrets
+    )
     engine = ReviewEngine(
         MockLLMClient(content=mock_content),
         knowledge=provider,
@@ -1890,6 +2004,9 @@ def _run_synthetic_review(args: argparse.Namespace) -> int:
         known_secrets=known_secrets,
         debug=bool(getattr(args, "debug", False)),
         extra_system=settings.extra_system,
+        telemetry=telemetry,
+        capability=capability,
+        on_reasoning=_reasoning_display_callback(args, known_secrets),
     )
     report = engine.run(review, model=selected.alias, publish=False)
     _emit_review_side_channel(
@@ -1907,11 +2024,15 @@ def _run_synthetic_review(args: argparse.Namespace) -> int:
         profile_id=settings.profile_id,
         profile_source=settings.profile_source,
         instructions_source=settings.instructions_source,
+        telemetry=telemetry,
     )
     return exit_code_for(report.status)
 
 
 def _run_live_review(args: argparse.Namespace) -> int:
+    guarded = _review_cli_guard(args)
+    if guarded is not None:
+        return guarded
     if any(
         getattr(args, name) is not None
         for name in ("source_sha", "target_sha", "merge_base_sha", "diff_file")
@@ -1961,6 +2082,15 @@ def _run_live_review(args: argparse.Namespace) -> int:
                 optional=args.skill_optional,
                 base=skills_cfg,
             )
+        capability = _load_review_capability(args, selected.alias)
+        known_secrets = ()  # type: Tuple[str, ...]
+        if selected.model.api_key_env:
+            value = os.environ.get(selected.model.api_key_env, "")
+            if value:
+                known_secrets = (value,)
+        telemetry = _make_cli_telemetry(
+            args, selected.alias, capability, known_secrets
+        )
         report = run_live_review(
             project=args.project,
             pr_number=args.pr_number,
@@ -1977,6 +2107,9 @@ def _run_live_review(args: argparse.Namespace) -> int:
             adapters=_LIVE_ADAPTERS_FOR_TESTS,
             debug=bool(getattr(args, "debug", False)),
             extra_system=settings.extra_system,
+            telemetry=telemetry,
+            capability=capability,
+            on_reasoning=_reasoning_display_callback(args, known_secrets),
         )
     except LiveReviewError as exc:
         stage = getattr(exc, "stage", "live_review")
@@ -2011,7 +2144,7 @@ def _run_live_review(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 2
-    except (ConfigError, KnowledgeError, ValueError, OSError) as exc:
+    except (ConfigError, KnowledgeError, SkillError, ValueError, OSError) as exc:
         print("error: {0}".format(exc), file=sys.stderr)
         return 2
     _emit_review_side_channel(
@@ -2025,6 +2158,7 @@ def _run_live_review(args: argparse.Namespace) -> int:
         profile_id=settings.profile_id,
         profile_source=settings.profile_source,
         instructions_source=settings.instructions_source,
+        telemetry=telemetry,
     )
     return exit_code_for(report.status)
 

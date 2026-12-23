@@ -1,14 +1,12 @@
 """OneDev AI Reviewer (OAR).
 
 V0.2.0 development package. Builds on the 0.2.0.dev2 tool controller
-(#54) and the 0.2.0.dev3 skill registry (#48). This package adds
-trusted project profiles and bounded review instructions (#37).
-Profiles select skill roots and IDs through the #48 registry.
-Live review stays single-shot; native mode is not enabled.
-Custom Markdown templates remain deferred. Live gateway contracts
-remain unverified until human probes.
+(#54), the 0.2.0.dev3 skill registry (#48), and the 0.2.0.dev4 trusted
+project profiles (#37), and adds non-streaming LLM observability and
+debug CLI (#56). Live review stays single-shot; native mode is not
+enabled. Live gateway contracts remain unverified until human probes.
 """
 
-__version__ = "0.2.0.dev4"
+__version__ = "0.2.0.dev5"
 
 __all__ = ["__version__"]

@@ -4,6 +4,32 @@ All notable changes to OneDev AI Reviewer (OAR) are documented here.
 Public entries describe synthetic/mock capabilities only; live OneDev and
 gateway contracts remain unverified until internal probes succeed.
 
+## [0.2.0.dev5] — V0.2.0 Phase 1 LLM observability
+
+Issue #56 (parent #47): non-streaming LLM interaction telemetry.
+Default review runs emit concise progress and a usage summary on
+stderr; `--debug` adds per-call diagnostics. The stdout review report
+is unchanged. Estimates, gateway-reported usage and unknown values stay
+distinct; missing or malformed usage is `unknown`, never a fabricated
+zero. Reasoning and cache token subsets are not added to totals.
+Failed and unknown calls are accounted conservatively. `--debug
+--show-reasoning` displays only gateway-returned reasoning on a
+trusted interactive terminal and is suppressed in CI/non-TTY. Raw
+reasoning, prompts and tool payloads are not persisted or published.
+`--capability-evidence` consumes sanitized #30 probe JSON for the
+profile-resolved model alias; required reasoning continuation stays in
+transient memory only when that evidence says `required`. Debug
+`est_instructions` includes trusted profile/instruction text and
+`est_skills` counts supplied #48 skill registry content, including
+profile-selected skills. No extra LLM calls and no streaming. Live and
+mock `oar review` stay single-shot. This build includes the merged
+0.2.0.dev2 tool controller (#54), 0.2.0.dev3 skill registry (#48), and
+0.2.0.dev4 trusted profiles (#37). Matching
+[acceptance guide](docs/acceptance/0.2.0.dev5.md) covers the merged
+#54, #48 and #37 conditions plus this #56 delta. Live gateway and
+OneDev contracts are not claimed. Does not reuse `0.2.0.dev2`,
+`0.2.0.dev3` or `0.2.0.dev4`.
+
 ## [0.2.0.dev4] — V0.2.0 trusted profiles and review instructions
 
 Issue #37 P0: trusted project profiles and bounded UTF-8 review

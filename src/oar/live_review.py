@@ -779,6 +779,9 @@ def run_live_review(
     run_id="",  # type: str
     debug=False,  # type: bool
     extra_system="",  # type: str
+    telemetry=None,  # type: Any
+    capability=None,  # type: Any
+    on_reasoning=None,  # type: Any
 ):
     # type: (...) -> ReviewReport
     """Run one live advisory review. Dry-run unless ``publish`` is True."""
@@ -834,6 +837,9 @@ def run_live_review(
             known_secrets=known_secrets,
             debug=bool(debug),
             extra_system=extra_system or "",
+            telemetry=telemetry,
+            capability=capability,
+            on_reasoning=on_reasoning,
         )
     finally:
         _ACTIVE_CAUSE_SECRETS = previous_secrets
@@ -861,6 +867,9 @@ def _run_live_review_body(
     known_secrets=(),  # type: Tuple[str, ...]
     debug=False,  # type: bool
     extra_system="",  # type: str
+    telemetry=None,  # type: Any
+    capability=None,  # type: Any
+    on_reasoning=None,  # type: Any
 ):
     # type: (...) -> ReviewReport
     env = os.environ if environ is None else environ
@@ -1074,6 +1083,9 @@ def _run_live_review_body(
         known_secrets=tuple(known_secrets),
         debug=bool(debug),
         extra_system=extra_system or "",
+        telemetry=telemetry,
+        capability=capability,
+        on_reasoning=on_reasoning,
     )
     return engine.run(
         review,

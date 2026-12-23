@@ -181,6 +181,9 @@ class Usage:
     prompt_tokens: Optional[int] = None
     completion_tokens: Optional[int] = None
     total_tokens: Optional[int] = None
+    # Gateway-reported subsets. Display/accounting only; never added to totals.
+    reasoning_tokens: Optional[int] = None
+    cached_tokens: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -388,10 +391,12 @@ class MockLLMClient:
         *,
         finish_reason: str = "stop",
         error: Optional[LLMError] = None,
+        reasoning: Optional[str] = None,
     ) -> None:
         self._content = content
         self._finish_reason = finish_reason
         self._error = error
+        self._reasoning = reasoning
         self.requests: List[ChatRequest] = []
 
     def complete(self, request: ChatRequest) -> ChatResponse:
@@ -427,7 +432,41 @@ class MockLLMClient:
             request_id=f"mock-{digest}",
             latency_ms=0,
             mode="mock",
+            reasoning=self._reasoning,
+            reasoning_field=(
+                "reasoning_content"
+                if isinstance(self._reasoning, str) and self._reasoning.strip()
+                else None
+            ),
         )
+
+
+def _optional_nonneg_int(value):
+    # type: (object) -> Optional[int]
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return value
+
+
+def _optional_usage_subsets(usage_raw):
+    # type: (Mapping[str, object]) -> Tuple[Optional[int], Optional[int]]
+    """Capture reasoning/cache subsets. Invalid subsets stay unknown."""
+    reasoning = None  # type: Optional[int]
+    cached = None  # type: Optional[int]
+    details = usage_raw.get("completion_tokens_details")
+    if isinstance(details, Mapping) and "reasoning_tokens" in details:
+        reasoning = _optional_nonneg_int(details.get("reasoning_tokens"))
+    prompt_details = usage_raw.get("prompt_tokens_details")
+    cached_raw = None  # type: object
+    if isinstance(prompt_details, Mapping) and "cached_tokens" in prompt_details:
+        cached_raw = prompt_details.get("cached_tokens")
+    elif "cached_tokens" in usage_raw:
+        cached_raw = usage_raw.get("cached_tokens")
+    elif "cache_read_input_tokens" in usage_raw:
+        cached_raw = usage_raw.get("cache_read_input_tokens")
+    if cached_raw is not None:
+        cached = _optional_nonneg_int(cached_raw)
+    return reasoning, cached
 
 
 def _optional_usage(usage_raw: object, ctx: Mapping[str, object]) -> Usage:
@@ -435,6 +474,8 @@ def _optional_usage(usage_raw: object, ctx: Mapping[str, object]) -> Usage:
 
     When the object is present, fields that appear must be non-negative
     ints; incomplete/invalid values are rejected rather than fabricated.
+    Reasoning and cache subsets are recorded separately and are not
+    added to prompt/completion/total.
     """
     if usage_raw is None:
         return Usage()
@@ -455,6 +496,9 @@ def _optional_usage(usage_raw: object, ctx: Mapping[str, object]) -> Usage:
                 "gateway usage metadata is incomplete or invalid", **ctx
             )
         values[name] = value
+    reasoning, cached = _optional_usage_subsets(usage_raw)
+    values["reasoning_tokens"] = reasoning
+    values["cached_tokens"] = cached
     return Usage(**values)
 
 

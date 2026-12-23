@@ -689,6 +689,8 @@ class ReviewReport:
     trusted_failure_diagnostic: str = field(
         default="", repr=False, compare=False
     )
+    # Sanitized #56 telemetry. Never includes prompts, tools or reasoning.
+    telemetry: Optional[Any] = field(default=None, repr=False, compare=False)
 
     @property
     def exit_code(self) -> int:
@@ -906,6 +908,9 @@ class ReviewEngine:
         known_secrets=(),  # type: Any
         debug=False,  # type: bool
         extra_system="",  # type: str
+        telemetry=None,  # type: Optional[Any]
+        capability=None,  # type: Optional[Any]
+        on_reasoning=None,  # type: Optional[Any]
     ):
         # type: (...) -> None
         if context_limit_tokens is not None and (
@@ -954,6 +959,9 @@ class ReviewEngine:
         if not isinstance(extra_system, str):
             raise ValueError("extra_system must be a string")
         self._extra_system = extra_system
+        self._telemetry = telemetry
+        self._capability = capability
+        self._on_reasoning = on_reasoning
         # Credential values the caller knows (e.g. read via api_key_env)
         # so diagnostics can redact them; never rendered anywhere.
         from oar.diagnostics import expand_credential_secrets
@@ -989,6 +997,25 @@ class ReviewEngine:
         self._last_budget = None
         self._last_mandatory_estimate = None
         self._pruned_optional = False
+        telemetry = self._telemetry
+        if telemetry is None:
+            from oar.telemetry import TelemetrySession, unknown_capability
+
+            telemetry = TelemetrySession(
+                alias=model,
+                protocol="none",
+                debug=self._debug,
+                secrets_list=self._known_secrets,
+                capability=self._capability
+                if self._capability is not None
+                else unknown_capability(model),
+            )
+            self._run_telemetry = telemetry
+        else:
+            self._run_telemetry = telemetry
+            telemetry.alias = model
+            telemetry.protocol = "none"
+            telemetry.debug = self._debug
         limit = (
             self._context_limit_tokens
             if context_limit_tokens is None
@@ -1044,6 +1071,10 @@ class ReviewEngine:
                     duration = result_ready_ms
                 else:
                     duration = int((time.monotonic() - started) * 1000)
+            snapshot = None
+            run_telemetry = getattr(self, "_run_telemetry", None)
+            if run_telemetry is not None:
+                snapshot = run_telemetry.snapshot()
             return ReviewReport(
                 status=diagnostics.status,
                 verdict=(
@@ -1056,6 +1087,7 @@ class ReviewEngine:
                 error=error,
                 diagnostics=diagnostics,
                 duration_ms=duration,
+                telemetry=snapshot,
                 **{**base, **attribution, **extra},
             )
 
@@ -1079,6 +1111,9 @@ class ReviewEngine:
                         budget_extra.setdefault("bound_kind", bound_kind)
             elif getattr(exc, "diag_extra", None):
                 budget_extra = dict(exc.diag_extra)
+            run_telemetry = getattr(self, "_run_telemetry", None)
+            if run_telemetry is not None and exc.stage == "validate":
+                run_telemetry.mark_validation("failed")
             self._record_failure(
                 session, exc, attribution, budget_extra=budget_extra
             )
@@ -1124,6 +1159,38 @@ class ReviewEngine:
                 prompts=tuple(k.content for k in knowledge)
             )
             prompt = self._build_prompt(review, knowledge, limit)
+            from oar.telemetry import estimate_review_categories
+
+            categories = estimate_review_categories(
+                system_prompt,
+                review.requirements,
+                review.diff,
+                knowledge_items=knowledge,
+            )
+            budget_public = (
+                self._last_budget.public_dict()
+                if self._last_budget is not None
+                else {}
+            )
+            run_telemetry = getattr(self, "_run_telemetry", None)
+            if run_telemetry is not None:
+                run_telemetry.set_budget_context(
+                    context_length=budget_public.get(
+                        "context_length", self._context_limit_tokens
+                    ),
+                    max_context_length=budget_public.get(
+                        "max_context_length",
+                        self._max_context_length
+                        if self._max_context_length is not None
+                        else self._context_limit_tokens,
+                    ),
+                    effective_context=budget_public.get("effective_context"),
+                    output_reserve_tokens=budget_public.get(
+                        "output_reserve_tokens", self._output_reserve_tokens
+                    ),
+                    margin_tokens=budget_public.get("margin_tokens"),
+                    categories=categories,
+                )
             budget_note = ""
             if self._last_budget is not None:
                 public = self._last_budget.public_dict()
@@ -1166,6 +1233,9 @@ class ReviewEngine:
                 actual_model=attribution.get("actual_model", ""),
             )
             result = self._validate(response, review)
+            run_telemetry = getattr(self, "_run_telemetry", None)
+            if run_telemetry is not None:
+                run_telemetry.mark_validation("ok")
             session.add_redaction_context(
                 prompts=(
                     result.summary,
@@ -1449,7 +1519,12 @@ class ReviewEngine:
             # protocol none, no tools offered, one completion.
             from oar.tools import LIVE_REVIEW_PROTOCOL, ToolController, ToolControllerError
 
-            controller = ToolController(self._llm, protocol=LIVE_REVIEW_PROTOCOL)
+            controller = ToolController(
+                self._llm,
+                protocol=LIVE_REVIEW_PROTOCOL,
+                telemetry=getattr(self, "_run_telemetry", None),
+                capability=self._capability,
+            )
             result = controller.run(
                 model=model,
                 messages=(
@@ -1459,6 +1534,24 @@ class ReviewEngine:
                 run_id=run_id,
             )
             response = result.response
+            if (
+                self._on_reasoning is not None
+                and isinstance(getattr(response, "reasoning", None), str)
+                and response.reasoning.strip()
+            ):
+                # Gateway-returned reasoning only; callback must not persist it.
+                try:
+                    from oar.telemetry import sanitize_reasoning_text
+
+                    prompts = tuple(getattr(session, "_prompts", ()) or ())
+                    safe_reasoning = sanitize_reasoning_text(
+                        response.reasoning,
+                        secrets_list=self._known_secrets,
+                        prompts=prompts,
+                    )
+                    self._on_reasoning(safe_reasoning)
+                except Exception:
+                    pass
             # Attribute access inside the try: malformed injected
             # responses normalize instead of escaping raw.
             actual = response.actual_model
