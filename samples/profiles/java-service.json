@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "id": "java-service",
+  "default_model": "qwen",
+  "instructions_file": "java-service-instructions.md",
+  "focus": "Check resource cleanup and explicit error handling.",
+  "knowledge": {
+    "root": null,
+    "mandatory": [],
+    "optional": []
+  },
+  "tool_protocol": "none"
+}

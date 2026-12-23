@@ -18,6 +18,7 @@ V1 goals: external knowledge, shared PR memory, bounded read-only source expansi
 - [Review result validation](docs/review-result.md)
 - [Knowledge loader & context budget](docs/knowledge.md) (samples: `samples/knowledge/`)
 - [Skill registry, catalog and manifest](docs/skills.md) (samples: `samples/skills/`)
+- [Trusted profiles and review instructions](docs/profiles.md) (samples: `samples/profiles/`)
 - [Review engine](docs/review-engine.md) (live project+PR or synthetic mock; dry-run default)
 - [Bounded tool controller](docs/tools.md) (synthetic native/JSON loop; live review stays single-shot)
 - [PR summary publisher](docs/publisher.md) (advisory Markdown; live CLI `--publish` wired)

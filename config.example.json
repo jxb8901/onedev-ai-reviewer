@@ -40,6 +40,15 @@
     "max_file_bytes": 65536,
     "max_total_bytes": 131072
   },
+  "review": {
+    "instructions_file": null,
+    "default_profile": null
+  },
+  "profiles": {
+    "root": null,
+    "default": null,
+    "projects": {}
+  },
   "models": {
     "qwen": {
       "enabled": true,

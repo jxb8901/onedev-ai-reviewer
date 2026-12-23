@@ -60,7 +60,9 @@ Symlinks are rejected.
 Legacy `knowledge` file lists remain supported. When both are
 configured, all mandatory knowledge and skill content is selected
 before any optional content. Optional legacy files cannot exhaust the
-shared budget ahead of a mandatory skill.
+shared budget ahead of a mandatory skill. When a review is in scope,
+skill and combined provider estimates include trusted operator
+instructions in `measure_prompt_bytes`.
 
 Standalone AI catalog selection is not implemented; #55 retrieval
 replaces that earlier POC.

@@ -4,6 +4,26 @@ All notable changes to OneDev AI Reviewer (OAR) are documented here.
 Public entries describe synthetic/mock capabilities only; live OneDev and
 gateway contracts remain unverified until internal probes succeed.
 
+## [0.2.0.dev4] — V0.2.0 trusted profiles and review instructions
+
+Issue #37 P0: trusted project profiles and bounded UTF-8 review
+instructions. Profile selection is explicit CLI `--profile`, then
+trusted project mapping, then default profile. Model selection is
+explicit CLI / `OAR_MODEL` / profile default / config default.
+Instructions supplement immutable safety, schema and the fixed
+Traditional Chinese locale contract; they count toward the prompt
+budget and do not add an LLM call. This package includes the merged
+#54 tool controller and #48 skill registry. Profiles select skill
+roots and IDs through that registry. Live and mock review stay
+single-shot with protocol `none`; non-`none` tool protocols fail
+closed. Skill and combined provider prompt estimates include trusted
+operator instructions. Profile and instruction files open
+non-blocking and must be regular files. Custom Markdown templates remain deferred. No language
+selector. Matching
+[acceptance guide](docs/acceptance/0.2.0.dev4.md). Live OneDev and
+gateway contracts are not claimed. Does not reuse `0.2.0.dev2` or
+`0.2.0.dev3`.
+
 ## [0.2.0.dev3] — V0.2.0 skill registry, catalog and manifest
 
 Issue #48 (parent #47): trusted read-only skill directories with

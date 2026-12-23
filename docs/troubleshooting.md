@@ -9,7 +9,7 @@ prompt bodies into public issues.
 |---|---|---|
 | `check prereq: fail` Python version | Host &lt; 3.6.8 | Install/use Python 3.6.8+ (approved baseline) |
 | `check prereq: fail` git not found | Git missing or wrong `--git` | Install Git or pass `--git /path/to/git` |
-| `check config: fail` | Invalid JSON, empty `OAR_CONFIG`/`OAR_MODEL`, unknown alias | Fix trusted config; no silent fallback |
+| `check config: fail` | Invalid JSON, empty `OAR_CONFIG`/`OAR_MODEL`, unknown alias, missing profile/instruction file | Fix trusted config and profile files; no silent fallback |
 | `check llm: fail` with `mode=unverified` | `--llm live` | Expected; use mock until gateway verified |
 | `check onedev: skip` | Credentials unset or no `--connect` | Set `OAR_ONEDEV_URL`/`USER`/`TOKEN` and pass `--connect`, or run `oar onedev-probe` |
 | `check onedev: fail` with version parse | Bare/HTML/empty version body | Doctor shows path/status/content-type/TLS/cause; `#32` accepts bare `16.5.8` / JSON string only |
@@ -52,6 +52,7 @@ Capability/limits probes never run during `oar review`.
 | `FAILED` + `UNDETERMINED` | Invalid model JSON, timeout, publisher error | Do not treat as no findings; check diagnostics |
 | `STALE` on publish | Source/target SHA moved | Re-run against current SHAs |
 | Synthetic `--publish` refused | Mock path must not write to OneDev (#33) | Use `--mode live` with `review --repo … --publish` |
+| Profile or instruction file rejected | Missing file, symlink, FIFO/non-regular file, invalid UTF-8, oversized file, unknown skill ID, or tool protocol other than `none` | Fix the trusted profile/instruction file; see [profiles.md](profiles.md) |
 | Doctor `mode=unverified` offline | LLM probe defaults to live | Pass `--llm mock` for offline/CI |
 | Missing target tip / objects | Tips use `git ls-remote` on branch refs | Enable `--fetch` / `repository.allow_fetch`; check remotes |
 | Stale local refs but remote moved | Local tracking is not authoritative | Expected — ls-remote sees remote; publish refuses drift |

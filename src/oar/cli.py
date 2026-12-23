@@ -753,6 +753,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="changed path (repeatable; synthetic mode)",
     )
     review.add_argument("--model", default=None, help="explicit model alias")
+    review.add_argument(
+        "--profile",
+        default=None,
+        help="trusted review profile id (overrides project mapping)",
+    )
+    review.add_argument(
+        "--instructions-file",
+        type=Path,
+        default=None,
+        help="trusted UTF-8 review instructions file (overrides profile/config)",
+    )
     review.add_argument("--config", default=None, help="trusted JSON config path")
     review.add_argument(
         "--mock-response-file",
@@ -901,6 +912,7 @@ def _build_knowledge_provider(
     max_context_length=None,  # type: Optional[int]
     server_context_limit=None,  # type: Optional[int]
     safety_margin_ratio=None,  # type: Optional[float]
+    extra_system="",  # type: str
 ):
     # type: (...) -> Optional[FileKnowledgeProvider]
     if knowledge.root is None:
@@ -929,7 +941,9 @@ def _build_knowledge_provider(
         server_context_limit=server_context_limit,
         safety_margin_ratio=safety_margin_ratio,
     )
-    return FileKnowledgeProvider(spec=spec, budget=budget)
+    return FileKnowledgeProvider(
+        spec=spec, budget=budget, extra_system=extra_system or ""
+    )
 
 
 def _merge_skills_config(
@@ -938,9 +952,11 @@ def _merge_skills_config(
     roots: List[str],
     mandatory: List[str],
     optional: List[str],
+    base=None,  # type: Optional[SkillsConfig]
 ) -> SkillsConfig:
-    """CLI overrides layered on trusted config skills section."""
-    base = config.skills
+    """CLI overrides layered on trusted config or profile skills."""
+    if base is None:
+        base = config.skills
     chosen_roots = tuple(str(root) for root in roots) if roots else base.roots
     chosen_mandatory = tuple(mandatory) if mandatory else base.mandatory
     chosen_optional = tuple(optional) if optional else base.optional
@@ -968,6 +984,7 @@ def _build_skill_provider(
     max_context_length=None,  # type: Optional[int]
     server_context_limit=None,  # type: Optional[int]
     safety_margin_ratio=None,  # type: Optional[float]
+    extra_system="",  # type: str
 ):
     # type: (...) -> Optional[SkillKnowledgeProvider]
     if not skills.roots:
@@ -990,7 +1007,9 @@ def _build_skill_provider(
         server_context_limit=server_context_limit,
         safety_margin_ratio=safety_margin_ratio,
     )
-    return SkillKnowledgeProvider(spec=spec, budget=budget)
+    return SkillKnowledgeProvider(
+        spec=spec, budget=budget, extra_system=extra_system or ""
+    )
 
 
 def _build_review_provider(
@@ -1002,6 +1021,7 @@ def _build_review_provider(
     max_context_length=None,  # type: Optional[int]
     server_context_limit=None,  # type: Optional[int]
     safety_margin_ratio=None,  # type: Optional[float]
+    extra_system="",  # type: str
 ):
     knowledge_provider = _build_knowledge_provider(
         knowledge,
@@ -1011,6 +1031,7 @@ def _build_review_provider(
         max_context_length=max_context_length,
         server_context_limit=server_context_limit,
         safety_margin_ratio=safety_margin_ratio,
+        extra_system=extra_system or "",
     )
     skill_provider = _build_skill_provider(
         skills,
@@ -1021,6 +1042,7 @@ def _build_review_provider(
         max_context_length=max_context_length,
         server_context_limit=server_context_limit,
         safety_margin_ratio=safety_margin_ratio,
+        extra_system=extra_system or "",
     )
     if knowledge_provider is None:
         return skill_provider
@@ -1666,6 +1688,9 @@ def _emit_review_side_channel(
     diff_evidence,  # type: str
     provider=None,  # type: Any
     debug=False,  # type: bool
+    profile_id=None,  # type: Optional[str]
+    profile_source="none",  # type: str
+    instructions_source="none",  # type: str
 ):
     # type: (...) -> None
     sys.stderr.write(
@@ -1677,6 +1702,17 @@ def _emit_review_side_channel(
         "model_alias: {0} (selection: {1})\n".format(
             display_identifier(selected.alias),
             display_identifier(selected.source),
+        )
+    )
+    sys.stderr.write(
+        "review_profile: {0} (selection: {1})\n".format(
+            display_identifier(profile_id or "none"),
+            display_identifier(profile_source),
+        )
+    )
+    sys.stderr.write(
+        "review_instructions: {0}\n".format(
+            display_identifier(instructions_source)
         )
     )
     sys.stderr.write(
@@ -1764,7 +1800,19 @@ def _run_synthetic_review(args: argparse.Namespace) -> int:
         return 2
     try:
         config = load_config(args.config)
-        selected = resolve_model(config, explicit=args.model)
+        from oar.profiles import resolve_review_settings
+
+        settings = resolve_review_settings(
+            config,
+            project=args.project,
+            explicit_profile=args.profile,
+            explicit_instructions=args.instructions_file,
+            explicit_model=args.model,
+            knowledge_root=args.knowledge_root,
+            knowledge_mandatory=args.knowledge_mandatory,
+            knowledge_optional=args.knowledge_optional,
+        )
+        selected = settings.selected
         diff = _read_bounded(args.diff_file, MAX_DIFF_BYTES)
         mock_content = (
             _read_bounded(args.mock_response_file, 1024 * 1024)
@@ -1791,18 +1839,16 @@ def _run_synthetic_review(args: argparse.Namespace) -> int:
                 "caller-supplied synthetic CLI evidence (unverified)"
             ),
         )
-        knowledge_cfg = _merge_knowledge_config(
-            config,
-            root=args.knowledge_root,
-            mandatory=args.knowledge_mandatory,
-            optional=args.knowledge_optional,
-        )
-        skills_cfg = _merge_skills_config(
-            config,
-            roots=args.skill_roots,
-            mandatory=args.skill_mandatory,
-            optional=args.skill_optional,
-        )
+        knowledge_cfg = settings.knowledge
+        skills_cfg = settings.skills
+        if args.skill_roots or args.skill_mandatory or args.skill_optional:
+            skills_cfg = _merge_skills_config(
+                config,
+                roots=args.skill_roots,
+                mandatory=args.skill_mandatory,
+                optional=args.skill_optional,
+                base=skills_cfg,
+            )
         from oar.config import unified_reserve_for
 
         reserve = unified_reserve_for(selected.model, knowledge_cfg)
@@ -1815,6 +1861,7 @@ def _run_synthetic_review(args: argparse.Namespace) -> int:
             max_context_length=selected.model.max_context_length,
             server_context_limit=selected.model.server_context_limit,
             safety_margin_ratio=selected.model.safety_margin_ratio,
+            extra_system=settings.extra_system,
         )
     except (
         ConfigError,
@@ -1842,6 +1889,7 @@ def _run_synthetic_review(args: argparse.Namespace) -> int:
         safety_margin_ratio=selected.model.safety_margin_ratio,
         known_secrets=known_secrets,
         debug=bool(getattr(args, "debug", False)),
+        extra_system=settings.extra_system,
     )
     report = engine.run(review, model=selected.alias, publish=False)
     _emit_review_side_channel(
@@ -1856,6 +1904,9 @@ def _run_synthetic_review(args: argparse.Namespace) -> int:
         ),
         provider=provider,
         debug=bool(getattr(args, "debug", False)),
+        profile_id=settings.profile_id,
+        profile_source=settings.profile_source,
+        instructions_source=settings.instructions_source,
     )
     return exit_code_for(report.status)
 
@@ -1887,19 +1938,29 @@ def _run_live_review(args: argparse.Namespace) -> int:
         return 2
     try:
         config = load_config(args.config)
-        selected = resolve_model(config, explicit=args.model)
-        knowledge_cfg = _merge_knowledge_config(
+        from oar.profiles import resolve_review_settings
+
+        settings = resolve_review_settings(
             config,
-            root=args.knowledge_root,
-            mandatory=args.knowledge_mandatory,
-            optional=args.knowledge_optional,
+            project=args.project,
+            explicit_profile=args.profile,
+            explicit_instructions=args.instructions_file,
+            explicit_model=args.model,
+            knowledge_root=args.knowledge_root,
+            knowledge_mandatory=args.knowledge_mandatory,
+            knowledge_optional=args.knowledge_optional,
         )
-        skills_cfg = _merge_skills_config(
-            config,
-            roots=args.skill_roots,
-            mandatory=args.skill_mandatory,
-            optional=args.skill_optional,
-        )
+        selected = settings.selected
+        knowledge_cfg = settings.knowledge
+        skills_cfg = settings.skills
+        if args.skill_roots or args.skill_mandatory or args.skill_optional:
+            skills_cfg = _merge_skills_config(
+                config,
+                roots=args.skill_roots,
+                mandatory=args.skill_mandatory,
+                optional=args.skill_optional,
+                base=skills_cfg,
+            )
         report = run_live_review(
             project=args.project,
             pr_number=args.pr_number,
@@ -1915,6 +1976,7 @@ def _run_live_review(args: argparse.Namespace) -> int:
             timeout_s=float(args.timeout),
             adapters=_LIVE_ADAPTERS_FOR_TESTS,
             debug=bool(getattr(args, "debug", False)),
+            extra_system=settings.extra_system,
         )
     except LiveReviewError as exc:
         stage = getattr(exc, "stage", "live_review")
@@ -1960,6 +2022,9 @@ def _run_live_review(args: argparse.Namespace) -> int:
         mode_label="live",
         diff_evidence=report.diff_evidence_source or "oar-04-git-diff",
         debug=bool(getattr(args, "debug", False)),
+        profile_id=settings.profile_id,
+        profile_source=settings.profile_source,
+        instructions_source=settings.instructions_source,
     )
     return exit_code_for(report.status)
 

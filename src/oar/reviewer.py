@@ -772,21 +772,30 @@ _SYSTEM_PROMPT = (
 )
 
 
-def _system_prompt_for_review() -> str:
-    """Exact fixed Traditional Chinese system prompt (budget + LLM)."""
+def _system_prompt_for_review(extra_system: str = "") -> str:
+    """Exact system prompt (budget + LLM): base, optional trusted
+    operator instructions (#37), then the fixed Traditional Chinese
+    locale instruction (#57). Extra instructions cannot replace locale.
+    """
     from oar.locale import system_prompt_for
 
-    return system_prompt_for(_SYSTEM_PROMPT)
+    base = _SYSTEM_PROMPT
+    extra = extra_system.strip() if isinstance(extra_system, str) else ""
+    if extra:
+        base = base + " " + extra
+    return system_prompt_for(base)
 
 
 def measure_prompt_bytes(
     review: ReviewInput,
     knowledge: Tuple[KnowledgeItem, ...] = (),
+    extra_system: str = "",
 ) -> int:
     """UTF-8 size of system prompt + serialized user JSON (no tokenizer).
 
-    Includes the fixed Traditional Chinese locale instruction so adaptive
-    budgeting matches the exact serialized prompt sent to the LLM.
+    Includes the fixed Traditional Chinese locale instruction and any
+    trusted operator instructions so adaptive budgeting matches the
+    exact serialized prompt sent to the LLM.
     """
     payload = {
         "identity": {
@@ -810,7 +819,7 @@ def measure_prompt_bytes(
         },
     }
     prompt = json.dumps(payload, ensure_ascii=False, sort_keys=True)
-    system = _system_prompt_for_review()
+    system = _system_prompt_for_review(extra_system)
     return len(prompt.encode("utf-8")) + len(system.encode("utf-8"))
 
 
@@ -896,6 +905,7 @@ class ReviewEngine:
         safety_margin_ratio=None,  # type: Optional[float]
         known_secrets=(),  # type: Any
         debug=False,  # type: bool
+        extra_system="",  # type: str
     ):
         # type: (...) -> None
         if context_limit_tokens is not None and (
@@ -939,6 +949,11 @@ class ReviewEngine:
         self._last_budget = None  # type: Optional[Any]
         self._last_mandatory_estimate = None  # type: Optional[int]
         self._debug = bool(debug)
+        if extra_system is None:
+            extra_system = ""
+        if not isinstance(extra_system, str):
+            raise ValueError("extra_system must be a string")
+        self._extra_system = extra_system
         # Credential values the caller knows (e.g. read via api_key_env)
         # so diagnostics can redact them; never rendered anywhere.
         from oar.diagnostics import expand_credential_secrets
@@ -979,7 +994,7 @@ class ReviewEngine:
             if context_limit_tokens is None
             else context_limit_tokens
         )
-        system_prompt = _system_prompt_for_review()
+        system_prompt = _system_prompt_for_review(self._extra_system)
         session = DiagnosticSession(
             run_id=run_id,
             identity=CommitIdentity(
@@ -994,6 +1009,7 @@ class ReviewEngine:
             # inside other messages are not registered and survive.
             prompts=(
                 system_prompt,
+                self._extra_system,
                 review.title,
                 review.description,
                 review.requirements,
@@ -1426,7 +1442,7 @@ class ReviewEngine:
         system = (
             system_prompt
             if system_prompt is not None
-            else _system_prompt_for_review()
+            else _system_prompt_for_review(self._extra_system)
         )
         try:
             # Shared controller (#54). Live/mock review stays single-shot:
@@ -2165,7 +2181,9 @@ class ReviewEngine:
         trimmed: List[str] = []
         while items:
             try:
-                size = measure_prompt_bytes(review, tuple(items))
+                size = measure_prompt_bytes(
+                    review, tuple(items), self._extra_system
+                )
             except (UnicodeEncodeError, ValueError, TypeError) as exc:
                 err = ReviewError(
                     "prompt is not encodable text", stage="context"
@@ -2248,7 +2266,9 @@ class ReviewEngine:
     ):
         # type: (...) -> str
         try:
-            prompt_bytes = measure_prompt_bytes(review, knowledge)
+            prompt_bytes = measure_prompt_bytes(
+                review, knowledge, self._extra_system
+            )
             # Rebuild text once for the LLM call (measure already validated
             # encodability; rebuild keeps a single serialization path).
             payload = {
@@ -2312,7 +2332,9 @@ class ReviewEngine:
             mandatory_bytes = None  # type: Optional[int]
             try:
                 mandatory_only = tuple(k for k in knowledge if k.mandatory)
-                mandatory_bytes = measure_prompt_bytes(review, mandatory_only)
+                mandatory_bytes = measure_prompt_bytes(
+                    review, mandatory_only, self._extra_system
+                )
             except (UnicodeEncodeError, ValueError, TypeError):
                 mandatory_bytes = None
             self._record_budget_plan(

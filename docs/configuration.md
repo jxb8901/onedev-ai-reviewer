@@ -25,7 +25,8 @@ See [`config.example.json`](../config.example.json) (mock/fictional).
 Top level: `version` (must be `1`), optional `default_model`, optional
 `knowledge` (OAR-10; see [knowledge.md](knowledge.md)), optional
 `skills` (#48; see [skills.md](skills.md)), optional
-`repository` (#33 live Git mapping), and a non-empty `models` object.
+`repository` (#33 live Git mapping), optional `review` / `profiles`
+(#37; see [profiles.md](profiles.md)), and a non-empty `models` object.
 Each model entry may set:
 
 - `enabled` (boolean, default `true`)
@@ -95,7 +96,7 @@ Optional `knowledge` object (when present):
   reserve `max_output_tokens + reasoning_reserve_tokens` instead)
 - `reasoning_reserve_tokens` (non-negative int; default `2048`)
 
-Optional `skills` object (#48; later #37 profiles should select the same
+Optional `skills` object (#48; #37 profiles select the same
 roots and IDs):
 
 - `roots` (array of trusted skill root paths, ≤8; empty = unset)
@@ -116,13 +117,16 @@ verdict/severity labels, evidence labels, problem/recommendation text
 and the advisory notice are Traditional Chinese. Finding messages ask
 for the issue and, where supported, a concise correction. Reviewer-
 authored evidence explanations are Traditional Chinese. Original code,
-identifiers, literal source excerpts and model names stay as supplied. Existing configs
-need no new keys (`review` is rejected as unknown). Stderr discloses
+identifiers, literal source excerpts and model names stay as supplied.
+Existing configs need no new keys. An omitted `review` object keeps
+previous behaviour. `review.language` is rejected. Stderr discloses
 `review_text: zh-TW Chinese only`. Bounds and safety guards are
 unchanged. Canonical JSON enums, paths, SHAs, publication marker and
-CLI machine-readable status stay English. External templates /
-instructions / profiles are deferred to V0.2.0 (#37). This supersedes
-the previous bilingual presentation from #36.
+CLI machine-readable status stay English. Optional trusted
+`review.instructions_file` and project profiles are implemented in
+#37; custom `publication.template_file` remains deferred. This
+supersedes the previous bilingual presentation from #36. See
+[profiles.md](profiles.md).
 
 Unknown keys at any level are rejected, as are duplicate JSON keys and
 nonstandard JSON constants (`NaN`, `Infinity`). `version` must be the
@@ -149,10 +153,11 @@ not scanned or auto-redacted, so they must not contain secrets.
 
 Highest first:
 
-1. explicit CLI selection (`oar doctor --model ALIAS`)
+1. explicit CLI selection (`oar doctor --model ALIAS` / `oar review --model ALIAS`)
 2. `OAR_MODEL` environment variable
-3. `default_model` in the config file
-4. built-in default (`qwen`)
+3. selected profile `default_model` (#37; review path)
+4. `default_model` in the config file
+5. built-in default (`qwen`)
 
 An explicitly selected (CLI or env) alias that is unknown or disabled
 is a **hard error — no silent fallback** to another model. A configured
@@ -164,5 +169,5 @@ still fails closed as unverified: configuring an endpoint does not
 verify the protocol. See [install.md](install.md) and
 [troubleshooting.md](troubleshooting.md).
 
-## Planned review presentation configuration
-#57 (V0.1.0) requires fixed Traditional Chinese review output and supersedes the bilingual presentation from #36. No language setting or CLI language option is needed or supported; existing configuration stays unchanged. #37 (V0.2.0) plans optional `review.instructions_file` and `publication.template_file` (null defaults), plus project profiles, without introducing language selection. See [review presentation design](review-presentation.md).
+## Review presentation and profiles
+#57 (V0.1.0) requires fixed Traditional Chinese review output and supersedes the bilingual presentation from #36. No language setting or CLI language option is needed or supported. #37 implements optional `review.instructions_file` (null default) and project profiles. Custom `publication.template_file` stays deferred. See [profiles.md](profiles.md) and [review presentation design](review-presentation.md).
