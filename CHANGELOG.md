@@ -26,7 +26,8 @@ mock `oar review` stay single-shot. This delivery reuses the
 `0.2.0.dev2` package identity by explicit request and includes the
 merged #54 tool controller, 0.2.0.dev3 skill registry (#48), and
 0.2.0.dev4 trusted profiles (#37). Matching
-[acceptance guide](docs/acceptance/0.2.0.dev2.md). Live gateway and
+[acceptance guide](docs/acceptance/0.2.0.dev2.md) covers the merged
+#54, #48 and #37 conditions plus this #56 delta. Live gateway and
 OneDev contracts are not claimed. The earlier #54 `0.2.0.dev2`
 changelog entry is retained below as historical record.
 
