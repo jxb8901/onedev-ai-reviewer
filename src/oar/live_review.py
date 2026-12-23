@@ -47,6 +47,7 @@ from oar.config import (
     KnowledgeConfig,
     RepositoryConfig,
     SelectedModel,
+    SkillsConfig,
 )
 from oar.knowledge import (
     ContextBudget,
@@ -55,6 +56,12 @@ from oar.knowledge import (
     KnowledgeSpec,
 )
 from oar.llm import build_openai_client
+from oar.skills import (
+    CombinedKnowledgeProvider,
+    SkillError,
+    SkillKnowledgeProvider,
+    SkillSpec,
+)
 from oar.publisher import CommentPublisher, OneDevCommentTransport
 from oar.reviewer import ReviewEngine, ReviewInput, ReviewReport, ShaProvider
 
@@ -700,20 +707,11 @@ def resolve_verified_review_input(
     return review
 
 
-def _build_knowledge_provider(knowledge, selected):
-    # type: (KnowledgeConfig, SelectedModel) -> Optional[FileKnowledgeProvider]
-    if knowledge.root is None:
-        return None
+def _build_knowledge_provider(knowledge, selected, skills=None):
+    # type: (KnowledgeConfig, SelectedModel, Optional[SkillsConfig]) -> Optional[object]
     from oar.config import unified_reserve_for
 
     reserve = unified_reserve_for(selected.model, knowledge)
-    spec = KnowledgeSpec(
-        root=Path(knowledge.root),
-        mandatory=knowledge.mandatory,
-        optional=knowledge.optional,
-        max_file_bytes=knowledge.max_file_bytes,
-        max_total_bytes=knowledge.max_total_bytes,
-    )
     budget = ContextBudget(
         context_limit_tokens=selected.model.context_limit_tokens,
         output_reserve_tokens=reserve,
@@ -723,7 +721,36 @@ def _build_knowledge_provider(knowledge, selected):
         server_context_limit=selected.model.server_context_limit,
         safety_margin_ratio=selected.model.safety_margin_ratio,
     )
-    return FileKnowledgeProvider(spec=spec, budget=budget)
+    knowledge_provider = None  # type: Optional[FileKnowledgeProvider]
+    if knowledge.root is not None:
+        spec = KnowledgeSpec(
+            root=Path(knowledge.root),
+            mandatory=knowledge.mandatory,
+            optional=knowledge.optional,
+            max_file_bytes=knowledge.max_file_bytes,
+            max_total_bytes=knowledge.max_total_bytes,
+        )
+        knowledge_provider = FileKnowledgeProvider(spec=spec, budget=budget)
+    skill_provider = None  # type: Optional[SkillKnowledgeProvider]
+    if skills is not None and skills.roots:
+        skill_provider = SkillKnowledgeProvider(
+            spec=SkillSpec(
+                roots=skills.roots,
+                mandatory=skills.mandatory,
+                optional=skills.optional,
+                match_optional=skills.match_optional,
+                max_file_bytes=skills.max_file_bytes,
+                max_total_bytes=skills.max_total_bytes,
+            ),
+            budget=budget,
+        )
+    if knowledge_provider is None:
+        return skill_provider
+    if skill_provider is None:
+        return knowledge_provider
+    return CombinedKnowledgeProvider(
+        knowledge=knowledge_provider, skills=skill_provider
+    )
 
 
 def run_live_review(
@@ -733,6 +760,7 @@ def run_live_review(
     config,  # type: Config
     selected,  # type: SelectedModel
     knowledge,  # type: KnowledgeConfig
+    skills=None,  # type: Optional[SkillsConfig]
     repo_override=None,  # type: Optional[Path]
     publish=False,  # type: bool
     allow_http=False,  # type: bool
@@ -783,6 +811,7 @@ def run_live_review(
             config=config,
             selected=selected,
             knowledge=knowledge,
+            skills=skills,
             project=project,
             pr_number=pr_number,
             publish=publish,
@@ -808,6 +837,7 @@ def _run_live_review_body(
     config,  # type: Config
     selected,  # type: SelectedModel
     knowledge,  # type: KnowledgeConfig
+    skills=None,  # type: Optional[SkillsConfig]
     project,  # type: str
     pr_number,  # type: int
     publish=False,  # type: bool
@@ -978,8 +1008,10 @@ def _run_live_review_body(
             ) from exc
 
     try:
-        provider = _build_knowledge_provider(knowledge, selected)
-    except (KnowledgeError, ConfigError, ValueError, OSError) as exc:
+        if skills is None:
+            skills = getattr(config, "skills", None)
+        provider = _build_knowledge_provider(knowledge, selected, skills)
+    except (KnowledgeError, SkillError, ConfigError, ValueError, OSError) as exc:
         raise LiveReviewError(
             "knowledge setup failed ({0})".format(_format_cause(exc)),
             stage="knowledge",

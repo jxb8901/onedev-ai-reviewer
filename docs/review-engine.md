@@ -26,9 +26,11 @@ until #13. Public examples stay synthetic.
    output reserve).
 2. Load knowledge through the `KnowledgeProvider` seam (OAR-10, #11;
    `FileKnowledgeProvider` when a trusted root/selection is configured,
-   otherwise explicitly empty). Selected names and a SHA-256 digest
-   of name+content are recorded; optional omissions appear on the
-   knowledge manifest (see [knowledge.md](knowledge.md)).
+   otherwise explicitly empty). Trusted skills (#48) use the same seam
+   and may be combined with legacy knowledge files. Selected names and
+   a SHA-256 digest of name+content are recorded; optional omissions
+   appear on the knowledge/skill manifest (see [knowledge.md](knowledge.md)
+   and [skills.md](skills.md)).
 3. Build the prompt: trusted system rules plus a JSON user payload.
    PR title/description/diff sit under `untrusted_pr_data` and are
    data, never instructions; they cannot control credentials,
@@ -48,7 +50,7 @@ until #13. Public examples stay synthetic.
    loop, and no translation
    call. Elapsed review time on the published comment is measured
    from review start to result ready, excluding publication.
-4.    Call the injected `LLMClient` once through the shared tool
+4. Call the injected `LLMClient` once through the shared tool
    controller (#54) with protocol `none`. Live and mock review do
    not offer tools and do not enable native mode. The engine
    validates the response contract itself (an injected client

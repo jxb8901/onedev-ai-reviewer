@@ -1,0 +1,6 @@
+{
+  "id": "always-on",
+  "description": "Synthetic mandatory review bounds",
+  "tags": ["bounds", "mandatory"],
+  "rule_ids": ["syn-bounds"]
+}

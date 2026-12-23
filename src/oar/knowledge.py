@@ -48,6 +48,8 @@ __all__ = [
     "KnowledgeSpec",
     "estimate_bytes",
     "manifest_to_summary",
+    "open_trusted_root",
+    "read_trusted_relative_file",
     "validate_knowledge_relative_path",
 ]
 
@@ -443,6 +445,11 @@ def validate_knowledge_relative_path(path: str) -> str:
     return path
 
 
+def open_trusted_root(root: Path) -> Tuple[Path, int]:
+    """Return (resolved root path, directory fd). Caller must close fd."""
+    return _open_knowledge_root(root)
+
+
 def _open_knowledge_root(root: Path) -> Tuple[Path, int]:
     """Return (resolved root path, directory fd). Caller must close fd."""
     if os.path.lexists(root) and os.path.islink(root):
@@ -473,6 +480,26 @@ def _open_knowledge_root(root: Path) -> Tuple[Path, int]:
     return resolved, root_fd
 
 
+def read_trusted_relative_file(
+    root_fd: int,
+    rel: str,
+    *,
+    max_file_bytes: int,
+    mandatory: bool,
+    root_display: str,
+    validate_path=None,
+) -> Tuple[str, int, str]:
+    """Bounded trusted read of a root-relative file (no symlink follow)."""
+    return _read_via_openat(
+        root_fd,
+        rel,
+        max_file_bytes=max_file_bytes,
+        mandatory=mandatory,
+        root_display=root_display,
+        validate_path=validate_path,
+    )
+
+
 def _read_via_openat(
     root_fd: int,
     rel: str,
@@ -480,6 +507,7 @@ def _read_via_openat(
     max_file_bytes: int,
     mandatory: bool,
     root_display: str,
+    validate_path=None,
 ) -> Tuple[str, int, str]:
     """Read ``rel`` under ``root_fd`` without following symlinks.
 
@@ -487,7 +515,10 @@ def _read_via_openat(
     leaf/parent cannot be swapped to a symlink or FIFO between check and
     read. Never truncates; oversized files fail closed.
     """
-    validate_knowledge_relative_path(rel)
+    if validate_path is None:
+        validate_knowledge_relative_path(rel)
+    else:
+        validate_path(rel)
     parts = rel.split("/")
     dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     file_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
@@ -683,7 +714,11 @@ class FileKnowledgeProvider:
         return result[0]
 
     def load_with_manifest(
-        self, review: Optional[ReviewInput] = None
+        self,
+        review: Optional[ReviewInput] = None,
+        prior_items: Tuple[KnowledgeItem, ...] = (),
+        include_mandatory: bool = True,
+        include_optional: bool = True,
     ) -> Tuple[Tuple[KnowledgeItem, ...], KnowledgeManifest]:
         """Load selection applying the aligned context budget.
 
@@ -691,6 +726,10 @@ class FileKnowledgeProvider:
         and the same output/safety reserves as the review engine so optional
         items are omitted before an aggregate prompt rejection. Standalone
         loads (CLI) use ``already_used_bytes`` plus raw content bounds.
+        ``prior_items`` are already-selected prompt items from another
+        provider and count toward the shared prompt budget. Combined
+        loaders use ``include_mandatory`` / ``include_optional`` so all
+        mandatory content is chosen before any optional content.
         """
         self._last_manifest = None
         root_path, root_fd = _open_knowledge_root(self.spec.root)
@@ -700,6 +739,9 @@ class FileKnowledgeProvider:
                 root_fd=root_fd,
                 root_display=root_display,
                 review=review,
+                prior_items=tuple(prior_items or ()),
+                include_mandatory=include_mandatory,
+                include_optional=include_optional,
             )
         finally:
             try:
@@ -712,9 +754,14 @@ class FileKnowledgeProvider:
         *,
         root_fd: int,
         root_display: str,
-        review: Union[ReviewInput, None,]) -> Tuple[Tuple[KnowledgeItem, ...], KnowledgeManifest]:
+        review: Union[ReviewInput, None,],
+        prior_items: Tuple[KnowledgeItem, ...] = (),
+        include_mandatory: bool = True,
+        include_optional: bool = True,
+    ) -> Tuple[Tuple[KnowledgeItem, ...], KnowledgeManifest]:
         available = self.budget.available_bytes()
-        selected_items: List[KnowledgeItem] = []
+        selected_items: List[KnowledgeItem] = list(prior_items)
+        own_items: List[KnowledgeItem] = []
         selections: List[KnowledgeSelection] = []
         skipped: List[KnowledgeSkip] = []
         used = 0
@@ -817,6 +864,7 @@ class FileKnowledgeProvider:
                 return
 
             selected_items.append(item)
+            own_items.append(item)
             selections.append(
                 KnowledgeSelection(
                     path=rel,
@@ -827,16 +875,19 @@ class FileKnowledgeProvider:
             )
             used += nbytes
 
-        for rel in self.spec.mandatory:
-            try_select(rel, mandatory=True)
-        for rel in self.spec.optional:
-            try_select(rel, mandatory=False)
+        if include_mandatory:
+            for rel in self.spec.mandatory:
+                try_select(rel, mandatory=True)
+        if include_optional:
+            for rel in self.spec.optional:
+                try_select(rel, mandatory=False)
 
-        items = tuple(selected_items)
+        items = tuple(own_items)
+        prompt_items = tuple(selected_items)
         prompt_bytes: Optional[int] = None
         if review is not None:
             try:
-                prompt_bytes = measure_prompt_bytes(review, items)
+                prompt_bytes = measure_prompt_bytes(review, prompt_items)
             except ValueError as exc:
                 raise KnowledgeError(
                     "selected knowledge is not encodable in the prompt",
@@ -854,7 +905,7 @@ class FileKnowledgeProvider:
                 try:
                     mandatory_bytes = measure_prompt_bytes(
                         review,
-                        tuple(k for k in items if k.mandatory),
+                        tuple(k for k in prompt_items if k.mandatory),
                     )
                 except ValueError:
                     mandatory_bytes = None
