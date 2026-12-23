@@ -208,3 +208,25 @@ The same non-streaming adapter can serialize optional `tools` /
 controller requests them. Default `complete()` still omits tools and
 still treats `finish_reason=tool_calls` as failure. Live review does
 not send tools. See [tools.md](tools.md).
+
+## Non-streaming observability (#56)
+
+The adapter remains non-streaming (`stream: false`). Usage is optional.
+When present, prompt/completion/total fields must be valid; missing
+fields stay unknown. Optional `reasoning_tokens` and `cached_tokens`
+subsets are recorded separately and are not added to totals.
+
+Review CLI:
+
+```sh
+oar review --mode mock ... --diff-complete
+oar review --mode mock ... --diff-complete --debug
+oar review --mode mock ... --diff-complete --debug --show-reasoning
+oar review ... --capability-evidence /path/to/sanitized-capability.json
+```
+
+Default progress and usage go to stderr. `--show-reasoning` requires
+`--debug` and a trusted interactive terminal. Capability evidence is
+operator-supplied #30 output; review never probes the gateway and never
+mutates configuration. Live alias usage, reasoning and continuation
+remain unverified until a human records probe results.

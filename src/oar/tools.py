@@ -457,6 +457,8 @@ class ToolController(object):
         clock=None,  # type: Optional[Callable[[], float]]
         include_reasoning=False,  # type: bool
         model_max_output_tokens=None,  # type: Optional[int]
+        telemetry=None,  # type: Optional[Any]
+        capability=None,  # type: Optional[Any]
     ):
         # type: (...) -> None
         if protocol not in PROTOCOLS:
@@ -477,8 +479,14 @@ class ToolController(object):
         self._cancel_check = cancel_check
         self._clock = clock if clock is not None else time.monotonic
         # Continuation stays off until per-alias verification (#30/#56).
-        self._include_reasoning = include_reasoning
+        # Required continuation from sanitized #30 evidence enables it.
+        required = False
+        if capability is not None and hasattr(capability, "continuation_required"):
+            required = bool(capability.continuation_required(protocol))
+        self._include_reasoning = bool(include_reasoning or required)
         self._model_max_output_tokens = model_max_output_tokens
+        self._telemetry = telemetry
+        self._capability = capability
 
     @property
     def protocol(self):
@@ -519,7 +527,12 @@ class ToolController(object):
                 max_tokens=max_tokens,
                 temperature=temperature,
             )
-            response = self._llm.complete(request)
+            estimated_input = estimate_request_tokens(history, ())
+            response = self._complete_with_telemetry(
+                request,
+                estimated_input=estimated_input,
+                sent_max_tokens=max_tokens,
+            )
             return ControllerResult(
                 response=response,
                 protocol=PROTOCOL_NONE,
@@ -613,7 +626,11 @@ class ToolController(object):
                 temperature,
                 timeout_seconds=remaining_time,
             )
-            response = self._llm.complete(request)
+            response = self._complete_with_telemetry(
+                request,
+                estimated_input=estimated_input,
+                sent_max_tokens=send_max,
+            )
             llm_calls += 1
             self._guard_cancel_and_time(started, llm_calls, tool_calls)
             accounted_input = self._account_input(response, estimated_input)
@@ -742,6 +759,35 @@ class ToolController(object):
                 tool_calls=tool_calls,
                 tool_names=tuple(executed_names),
             )
+
+    def _complete_with_telemetry(
+        self,
+        request,
+        estimated_input=None,
+        sent_max_tokens=None,
+    ):
+        # type: (ChatRequest, Optional[int], Optional[int]) -> ChatResponse
+        """One adapter call. Telemetry never adds an extra LLM request."""
+        telemetry = self._telemetry
+        if telemetry is not None:
+            telemetry.begin_call(
+                estimated_input=estimated_input,
+                sent_max_tokens=sent_max_tokens,
+                protocol=self._protocol,
+            )
+        try:
+            response = self._llm.complete(request)
+        except Exception as exc:
+            if telemetry is not None:
+                telemetry.finish_call(
+                    response=None,
+                    failed=True,
+                    error_class=type(exc).__name__,
+                )
+            raise
+        if telemetry is not None:
+            telemetry.finish_call(response=response, failed=False)
+        return response
 
     def _resolve_model_output_cap(self):
         # type: () -> Optional[int]
@@ -924,6 +970,8 @@ class ToolController(object):
         self._guard_cancel_and_time(started, llm_calls, tool_calls)
         seen_calls.add(fingerprint)
         executed_names.append(name)
+        if self._telemetry is not None:
+            self._telemetry.record_tools((name,))
         if self._protocol == PROTOCOL_NATIVE:
             history.append(
                 Message(role="tool", content=result, tool_call_id=native_id)
