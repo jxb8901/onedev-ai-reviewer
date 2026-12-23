@@ -1627,7 +1627,8 @@ def _merge_skill_manifests(first, second):
         selected=tuple(first.selected) + tuple(second.selected),
         skipped=tuple(first.skipped) + tuple(second.skipped),
         content_digest=second.content_digest or first.content_digest,
-        estimated_tokens=first.estimated_tokens + second.estimated_tokens,
+        # Second-phase used already includes prior skill/catalog bytes.
+        estimated_tokens=second.estimated_tokens,
         available_bytes=second.available_bytes,
         output_reserve_tokens=first.output_reserve_tokens,
         safety_margin_tokens=first.safety_margin_tokens,
@@ -1693,6 +1694,10 @@ class CombinedKnowledgeProvider:
             skill_items = tuple(s_mand) + tuple(s_opt)
             knowledge_manifest = _merge_knowledge_manifests(k_mand_man, k_opt_man)
             skill_manifest = _merge_skill_manifests(s_mand_man, s_opt_man)
+            if skill_manifest is not None:
+                skill_manifest.estimated_tokens = sum(
+                    estimate_bytes(item.content) for item in skill_items
+                )
         else:
             if self.knowledge is not None:
                 if knowledge_loader:

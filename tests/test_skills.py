@@ -536,6 +536,57 @@ class EngineIntegrationTests(unittest.TestCase):
                 )
             )
 
+    def _skill_bytes(self, items):
+        return sum(
+            len(item.content.encode("utf-8"))
+            for item in items
+            if item.name == CATALOG_ITEM_NAME or item.name.startswith("skill/")
+        )
+
+    def test_mixed_provider_skill_estimate_matches_supplied_bytes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            kroot = Path(tmp) / "knowledge"
+            kroot.mkdir()
+            (kroot / "always.md").write_text("legacy mandatory\n", encoding="utf-8")
+            review = make_input()
+
+            without_optional = CombinedKnowledgeProvider(
+                knowledge=FileKnowledgeProvider(
+                    KnowledgeSpec(root=kroot, mandatory=("always.md",))
+                ),
+                skills=SkillKnowledgeProvider(
+                    SkillSpec(
+                        roots=(str(SAMPLE_ROOT),),
+                        mandatory=("always-on",),
+                        match_optional=False,
+                    )
+                ),
+            )
+            items, manifest = without_optional.load_with_manifest(review)
+            self.assertEqual(
+                manifest.skills.estimated_tokens, self._skill_bytes(items)
+            )
+            self.assertNotIn("skill/python-style/SKILL.md", [i.name for i in items])
+
+            with_optional = CombinedKnowledgeProvider(
+                knowledge=FileKnowledgeProvider(
+                    KnowledgeSpec(root=kroot, mandatory=("always.md",))
+                ),
+                skills=SkillKnowledgeProvider(
+                    SkillSpec(
+                        roots=(str(SAMPLE_ROOT),),
+                        mandatory=("always-on",),
+                        optional=("python-style",),
+                    )
+                ),
+            )
+            items, manifest = with_optional.load_with_manifest(review)
+            names = [item.name for item in items]
+            self.assertIn("skill/python-style/SKILL.md", names)
+            self.assertEqual(
+                manifest.skills.estimated_tokens, self._skill_bytes(items)
+            )
+
     def test_optional_skill_required_reference_is_atomic(self) -> None:
         review = make_input()
         with tempfile.TemporaryDirectory() as tmp:
