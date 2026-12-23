@@ -151,12 +151,16 @@ oar doctor --model qwen --probe-limits --config "$OAR_CONFIG" \
 
 Capability mode: synthetic short completion; harmless `echo_nonce` tool
 with a strict schema; native `tool_calls` ID/name/arguments; assistant
-message plus matching `tool` result; final nonce and finish reason.
-Explicit JSON fallback is a separate round trip with the same synthetic
-tool. Native unsupported does not imply JSON supported. Reasoning field
-presence/type is recorded without content. Missing usage stays unknown;
-zero only when reported. Auth, TLS, timeout, 429, 5xx, malformed or
-ambiguous responses are `unknown`, not `verified_unsupported`.
+message plus matching `tool` result that returns a fresh challenge; final
+reply must equal that challenge. Native continuation keeps the tools
+schema and assistant/tool sequence. Explicit JSON fallback is a separate
+round trip with the same synthetic tool and a fresh challenge. Native
+unsupported does not imply JSON supported. Reasoning field presence/type
+is recorded without content. Missing usage stays unknown; zero only when
+reported. Incomplete aggregates keep the complete total unknown. Auth,
+TLS, timeout, 429, 5xx, generic 4xx, malformed or ambiguous responses are
+`unknown`, not `verified_unsupported`. Only an identifiable
+feature-specific rejection is unsupported.
 
 Defaults (implementation review, not measured gateway capacity): 6
 requests, 8192 estimated cumulative input tokens, 4096 reserved

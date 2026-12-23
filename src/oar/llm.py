@@ -764,8 +764,10 @@ class OpenAICompatibleClient(object):
             http_status=status,
         )
 
-    def post_chat_json(self, body_obj, run_id="", requested_model=""):
-        # type: (Mapping[str, object], str, str) -> Tuple[int, Mapping[str, object], int]
+    def post_chat_json(
+        self, body_obj, run_id="", requested_model="", timeout_seconds=None
+    ):
+        # type: (Mapping[str, object], str, str, Optional[float]) -> Tuple[int, Mapping[str, object], int]
         """POST a non-streaming chat body and return parsed JSON.
 
         Used by the opt-in capability probe (#30). Does not apply the
@@ -787,6 +789,7 @@ class OpenAICompatibleClient(object):
             body_obj=payload,
             run_id=run_id,
             requested_model=requested_model or str(payload.get("model") or ""),
+            timeout_seconds=timeout_seconds,
         )
         ctx = {
             "run_id": run_id,
@@ -809,8 +812,10 @@ class OpenAICompatibleClient(object):
             )
         return status, parsed, latency_ms
 
-    def _post_chat_raw(self, body_obj, run_id="", requested_model=""):
-        # type: (Mapping[str, object], str, str) -> Tuple[int, bytes, int]
+    def _post_chat_raw(
+        self, body_obj, run_id="", requested_model="", timeout_seconds=None
+    ):
+        # type: (Mapping[str, object], str, str, Optional[float]) -> Tuple[int, bytes, int]
         """Single non-streaming POST; returns status, raw body, latency."""
         from oar.http import (
             HttpError,
@@ -828,6 +833,15 @@ class OpenAICompatibleClient(object):
         }
         started = time.monotonic()
         configured_timeout = float(self._config.timeout_seconds)
+        if timeout_seconds is not None:
+            if (
+                isinstance(timeout_seconds, bool)
+                or not isinstance(timeout_seconds, (int, float))
+                or not math.isfinite(float(timeout_seconds))
+                or float(timeout_seconds) <= 0
+            ):
+                raise ValueError("timeout_seconds must be a finite positive number")
+            configured_timeout = min(configured_timeout, float(timeout_seconds))
 
         def _timeout_kwargs(exc):
             # type: (BaseException) -> Dict[str, object]

@@ -19,11 +19,14 @@ limits are never increased automatically.
 
 from __future__ import print_function
 
+import io
 import json
 import math
 import os
 import re
+import sys
 import time
+import urllib.error
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -61,9 +64,34 @@ DEFAULT_CAPABILITY_TOTAL_TIMEOUT_S = 180.0
 CAPABILITY_REQUEST_MAX_TOKENS = 256
 
 ECHO_TOOL_NAME = "echo_nonce"
-_NATIVE_UNSUPPORTED_STATUSES = frozenset({400, 404, 405, 415, 422, 501})
+KNOWN_FINISH_REASONS = frozenset(
+    {"stop", "length", "tool_calls", "content_filter", "function_call"}
+)
 _TRANSPORT_UNKNOWN_STATUSES = frozenset({401, 403, 408, 409, 429, 500, 502, 503, 504})
 _SAFE_ERROR_TOKEN = re.compile(r"[^A-Za-z0-9._:-]")
+_MAX_ERROR_BODY_BYTES = 4096
+_NATIVE_REJECT_RE = re.compile(
+    r"(tools?\s+(are\s+)?not\s+supported|"
+    r"does\s+not\s+support\s+tools?|"
+    r"function\s+calling\s+(is\s+)?not\s+supported|"
+    r"tool_choice|"
+    r"unknown\s+(field|parameter|argument)[:\s]+tools?|"
+    r"unrecognized\s+request\s+argument[:\s]+tools?|"
+    r"tool_calls?\s+(are\s+)?not\s+supported)",
+    re.IGNORECASE,
+)
+_JSON_REJECT_RE = re.compile(
+    r"(json\s+(mode|schema|object)\s+(is\s+)?not\s+supported|"
+    r"response_format|"
+    r"does\s+not\s+support\s+json)",
+    re.IGNORECASE,
+)
+_REASONING_REQUIRED_RE = re.compile(
+    r"(reasoning(_content)?\s+(is\s+)?(required|missing)|"
+    r"must\s+(pass|include|provide)\s+reasoning|"
+    r"missing\s+reasoning)",
+    re.IGNORECASE,
+)
 _CONTEXT_LIMIT_RE = re.compile(
     r"(?:max(?:imum)?(?:_|\s)?(?:context|input)(?:_|\s)?(?:length|tokens)|"
     r"context(?:_|\s)?(?:length|window)|max_tokens)"
@@ -89,6 +117,13 @@ class ProbeBudget(object):
     reported_prompt_tokens: Optional[int] = None
     reported_completion_tokens: Optional[int] = None
     reported_total_tokens: Optional[int] = None
+    reported_prompt_calls: int = 0
+    reported_completion_calls: int = 0
+    reported_total_calls: int = 0
+    usage_calls: int = 0
+    prompt_complete: bool = True
+    completion_complete: bool = True
+    total_complete: bool = True
     started: float = field(default_factory=time.monotonic)
     exhausted: bool = False
     exhaust_reason: str = ""
@@ -123,21 +158,43 @@ class ProbeBudget(object):
         self.estimated_input_used += estimated_input
         self.reserved_output_used += reserved_output
 
-    def add_reported_usage(self, prompt, completion, total):
-        # type: (Optional[int], Optional[int], Optional[int]) -> None
-        if prompt is not None:
+    def mark_usage_incomplete(self):
+        # type: () -> None
+        self.usage_calls += 1
+        self.prompt_complete = False
+        self.completion_complete = False
+        self.total_complete = False
+
+    def add_reported_usage(self, prompt, completion, total, malformed=False):
+        # type: (Optional[int], Optional[int], Optional[int], bool) -> None
+        self.usage_calls += 1
+        if malformed:
+            self.prompt_complete = False
+            self.completion_complete = False
+            self.total_complete = False
+            return
+        if prompt is None:
+            self.prompt_complete = False
+        else:
+            self.reported_prompt_calls += 1
             self.reported_prompt_tokens = (
                 prompt
                 if self.reported_prompt_tokens is None
                 else self.reported_prompt_tokens + prompt
             )
-        if completion is not None:
+        if completion is None:
+            self.completion_complete = False
+        else:
+            self.reported_completion_calls += 1
             self.reported_completion_tokens = (
                 completion
                 if self.reported_completion_tokens is None
                 else self.reported_completion_tokens + completion
             )
-        if total is not None:
+        if total is None:
+            self.total_complete = False
+        else:
+            self.reported_total_calls += 1
             self.reported_total_tokens = (
                 total
                 if self.reported_total_tokens is None
@@ -146,20 +203,52 @@ class ProbeBudget(object):
 
     def public_dict(self):
         # type: () -> Dict[str, Any]
+        usage_complete = (
+            self.usage_calls > 0
+            and self.prompt_complete
+            and self.completion_complete
+            and self.total_complete
+        )
         return {
             "max_requests": self.max_requests,
             "max_input_tokens": self.max_input_tokens,
             "max_output_tokens": self.max_output_tokens,
             "request_timeout_s": self.request_timeout_s,
             "total_timeout_s": self.total_timeout_s,
+            "timeout_kind": "socket_inactivity",
             "requests_used": self.requests_used,
             "estimated_input_used": self.estimated_input_used,
             "reserved_output_used": self.reserved_output_used,
-            "reported_prompt_tokens": _unknown_if_none(self.reported_prompt_tokens),
-            "reported_completion_tokens": _unknown_if_none(
+            "reported_prompt_tokens": (
+                self.reported_prompt_tokens
+                if self.prompt_complete and self.reported_prompt_tokens is not None
+                else "unknown"
+            ),
+            "reported_completion_tokens": (
+                self.reported_completion_tokens
+                if self.completion_complete
+                and self.reported_completion_tokens is not None
+                else "unknown"
+            ),
+            "reported_total_tokens": (
+                self.reported_total_tokens
+                if self.total_complete and self.reported_total_tokens is not None
+                else "unknown"
+            ),
+            "reported_prompt_known_subtotal": _unknown_if_none(
+                self.reported_prompt_tokens
+            ),
+            "reported_completion_known_subtotal": _unknown_if_none(
                 self.reported_completion_tokens
             ),
-            "reported_total_tokens": _unknown_if_none(self.reported_total_tokens),
+            "reported_total_known_subtotal": _unknown_if_none(
+                self.reported_total_tokens
+            ),
+            "reported_prompt_calls": self.reported_prompt_calls,
+            "reported_completion_calls": self.reported_completion_calls,
+            "reported_total_calls": self.reported_total_calls,
+            "usage_calls": self.usage_calls,
+            "usage_complete": usage_complete,
             "exhausted": self.exhausted,
             "exhaust_reason": self.exhaust_reason or None,
         }
@@ -254,9 +343,70 @@ def _classify_http_status(status):
         return "timeout"
     if status >= 500:
         return "server_error"
-    if status in _NATIVE_UNSUPPORTED_STATUSES:
-        return "protocol_rejected"
+    if status is not None and 400 <= status < 500:
+        return "http_4xx"
     return "http_{0}".format(status)
+
+
+def sanitize_finish_reason(value, secrets_list=None):
+    # type: (object, Optional[Sequence[str]]) -> Optional[str]
+    if not isinstance(value, str) or not value:
+        return None
+    if value in KNOWN_FINISH_REASONS:
+        return value
+    cleaned = public_identifier(value, secrets_list=secrets_list)
+    return cleaned or "unknown"
+
+
+def _decode_error_body(raw):
+    # type: (bytes) -> str
+    if not raw:
+        return ""
+    try:
+        text = raw.decode("utf-8", "replace")
+    except Exception:
+        return ""
+    return text[:_MAX_ERROR_BODY_BYTES]
+
+
+def classify_feature_rejection(error_body, feature):
+    # type: (bytes, str) -> Optional[str]
+    """Return a safe unsupported code only for identifiable feature rejection."""
+    text = _decode_error_body(error_body)
+    if not text:
+        return None
+    if feature == "native_tools" and _NATIVE_REJECT_RE.search(text):
+        return "native_tools_rejected"
+    if feature == "json_fallback" and _JSON_REJECT_RE.search(text):
+        return "json_fallback_rejected"
+    if feature == "reasoning" and _REASONING_REQUIRED_RE.search(text):
+        return "reasoning_required"
+    return None
+
+
+def wrap_probe_opener(opener, holder):
+    # type: (Any, Dict[str, bytes]) -> Any
+    """Capture a bounded HTTP error body for private classification only."""
+
+    def wrapped(request, timeout=None):
+        try:
+            return opener(request, timeout)
+        except urllib.error.HTTPError as exc:
+            raw = b""
+            try:
+                raw = exc.read(_MAX_ERROR_BODY_BYTES + 1) or b""
+            except Exception:
+                raw = b""
+            holder["body"] = raw[:_MAX_ERROR_BODY_BYTES]
+            raise urllib.error.HTTPError(
+                getattr(exc, "filename", None) or request.full_url,
+                exc.code,
+                exc.msg,
+                exc.hdrs,
+                io.BytesIO(holder["body"]),
+            )
+
+    return wrapped
 
 
 def _error_class_from_exc(exc):
@@ -335,11 +485,12 @@ def reasoning_field_meta(message):
         if key not in message:
             continue
         value = message.get(key)
-        meta["present"] = True
         meta["field"] = key
         if value is None:
+            meta["present"] = False
             meta["value_type"] = "null"
         else:
+            meta["present"] = True
             meta["value_type"] = type(value).__name__
         return meta
     return meta
@@ -451,6 +602,9 @@ def validate_native_tool_calls(message, expected_nonce):
         if call_id in seen_ids:
             return [], "duplicate_tool_call_id"
         seen_ids.add(call_id)
+        call_type = item.get("type")
+        if call_type not in (None, "function"):
+            return [], "unexpected_tool_type"
         function = item.get("function")
         if not isinstance(function, Mapping):
             # Some gateways flatten name/arguments onto the call.
@@ -500,9 +654,23 @@ def parse_json_tool_request(content, expected_nonce):
     return {"name": ECHO_TOOL_NAME, "nonce": expected_nonce}, ""
 
 
-def _content_has_nonce(content, nonce):
+def _content_equals(content, expected):
     # type: (object, str) -> bool
-    return isinstance(content, str) and nonce in content
+    return isinstance(content, str) and content.strip() == expected
+
+
+def _message_has_tool_calls(message):
+    # type: (Optional[Mapping[str, object]]) -> bool
+    if not isinstance(message, Mapping):
+        return False
+    calls = message.get("tool_calls")
+    return isinstance(calls, Sequence) and not isinstance(calls, (str, bytes)) and bool(calls)
+
+
+def usable_reasoning_text(message):
+    # type: (Optional[Mapping[str, object]]) -> bool
+    _field, text = _reasoning_text_for_continuation(message)
+    return bool(text)
 
 
 def _assistant_native_message(message, include_reasoning):
@@ -531,8 +699,10 @@ class ProbeSession(object):
         secrets,
         run_id,
         debug=False,
+        model_timeout_s=60.0,
+        error_holder=None,
     ):
-        # type: (Any, str, Optional[str], ProbeBudget, Sequence[str], str, bool) -> None
+        # type: (Any, str, Optional[str], ProbeBudget, Sequence[str], str, bool, float, Optional[Dict[str, bytes]]) -> None
         self.client = client
         self.alias = alias
         self.model_id = model_id
@@ -540,9 +710,44 @@ class ProbeSession(object):
         self.secrets = tuple(secrets)
         self.run_id = run_id
         self.debug = debug
+        self.model_timeout_s = float(model_timeout_s)
+        self.error_holder = error_holder if error_holder is not None else {"body": b""}
         self.calls = []  # type: List[Dict[str, Any]]
         self.prompts = []  # type: List[str]
         self.reasoning_blobs = []  # type: List[str]
+
+    def last_error_body(self):
+        # type: () -> bytes
+        return self.error_holder.get("body") or b""
+
+    def _effective_timeout(self):
+        # type: () -> float
+        remaining = self.budget.remaining_seconds()
+        return min(
+            float(self.model_timeout_s),
+            float(self.budget.request_timeout_s),
+            float(remaining),
+        )
+
+    def _debug_call(self, record):
+        # type: (Mapping[str, Any]) -> None
+        if not self.debug:
+            return
+        usage = record.get("usage") or {}
+        sys.stderr.write(
+            "probe_call step={0} http_status={1} error_class={2} "
+            "finish_reason={3} elapsed_ms={4} request_id={5} "
+            "usage_total={6} timeout_s={7}\n".format(
+                record.get("step"),
+                record.get("http_status"),
+                record.get("error_class"),
+                record.get("finish_reason"),
+                record.get("elapsed_ms"),
+                record.get("request_id"),
+                (usage or {}).get("total_tokens") if isinstance(usage, Mapping) else None,
+                record.get("timeout_s"),
+            )
+        )
 
     def _model_name(self):
         # type: () -> str
@@ -574,48 +779,64 @@ class ProbeSession(object):
             "elapsed_ms": None,
             "usage": None,
             "reasoning": None,
+            "timeout_s": None,
         }  # type: Dict[str, Any]
         try:
             self.budget.preflight(estimated, reserved)
         except ProbeConfigError:
             record["error_class"] = "budget"
             self.calls.append(record)
+            self._debug_call(record)
             raise
-        self.budget.consume_reservation(estimated, reserved)
-        prompt_blob = json.dumps(body, ensure_ascii=False)
-        self.prompts.append(prompt_blob)
         remaining = self.budget.remaining_seconds()
-        if remaining <= 0:
+        effective = self._effective_timeout()
+        if remaining <= 0 or effective <= 0:
             self.budget.exhausted = True
             self.budget.exhaust_reason = "total_timeout"
             record["error_class"] = "timeout"
             self.calls.append(record)
+            self._debug_call(record)
             raise LLMTimeoutError("gateway request timed out", run_id=self.run_id)
+        self.budget.consume_reservation(estimated, reserved)
+        prompt_blob = json.dumps(body, ensure_ascii=False)
+        self.prompts.append(prompt_blob)
+        record["timeout_s"] = effective
+        self.error_holder["body"] = b""
         try:
             status, payload, latency_ms = self.client.post_chat_json(
-                body, run_id=self.run_id, requested_model=self.alias
+                body,
+                run_id=self.run_id,
+                requested_model=self.alias,
+                timeout_seconds=effective,
             )
         except LLMError as exc:
             record["error_class"] = _error_class_from_exc(exc)
             record["http_status"] = exc.http_status
             record["elapsed_ms"] = getattr(exc, "elapsed_ms", None)
-            record["finish_reason"] = public_identifier(
+            record["finish_reason"] = sanitize_finish_reason(
                 exc.finish_reason, secrets_list=self.secrets
-            ) or None
+            )
             record["request_id"] = public_identifier(
                 exc.request_id, secrets_list=self.secrets
             ) or None
             record["actual_model"] = public_identifier(
                 exc.actual_model, secrets_list=self.secrets
             ) or None
+            self.budget.mark_usage_incomplete()
             self.calls.append(record)
+            self._debug_call(record)
             raise
+        if self.budget.remaining_seconds() < 0:
+            # urllib timeout is socket inactivity, not a hard wall-clock cap.
+            record["error_class"] = "timeout"
+            self.budget.exhausted = True
+            self.budget.exhaust_reason = "total_timeout"
         record["http_status"] = status
         record["elapsed_ms"] = latency_ms
         message, finish, request_id, actual_model = _choice_message(payload)
-        record["finish_reason"] = public_identifier(
+        record["finish_reason"] = sanitize_finish_reason(
             finish, secrets_list=self.secrets
-        ) or None
+        )
         record["request_id"] = public_identifier(
             request_id, secrets_list=self.secrets
         ) or None
@@ -632,12 +853,12 @@ class ProbeSession(object):
             "malformed": usage["malformed"],
             "accounting_consistent": usage["accounting_consistent"],
         }
-        if not usage["malformed"]:
-            self.budget.add_reported_usage(
-                usage["prompt_tokens"],
-                usage["completion_tokens"],
-                usage["total_tokens"],
-            )
+        self.budget.add_reported_usage(
+            usage["prompt_tokens"],
+            usage["completion_tokens"],
+            usage["total_tokens"],
+            malformed=bool(usage["malformed"]),
+        )
         record["reasoning"] = reasoning_field_meta(message)
         field_name, reasoning_text = _reasoning_text_for_continuation(message)
         if reasoning_text:
@@ -645,6 +866,9 @@ class ProbeSession(object):
         if usage["malformed"]:
             record["error_class"] = "malformed_usage"
         self.calls.append(record)
+        self._debug_call(record)
+        if record.get("error_class") == "timeout":
+            raise LLMTimeoutError("gateway request timed out", run_id=self.run_id)
         return {
             "status": status,
             "payload": payload,
@@ -675,16 +899,41 @@ def _short_completion(session, nonce):
     return session.post("short_completion", body)
 
 
+def _native_user_prompt(nonce):
+    # type: (str) -> str
+    return (
+        "Call the {0} tool with nonce {1}. Do not answer with ordinary text. "
+        "After the tool returns, reply with exactly the challenge value from "
+        "the tool result and nothing else."
+    ).format(ECHO_TOOL_NAME, nonce)
+
+
+def _json_user_prompt(nonce):
+    # type: (str) -> str
+    return (
+        "Reply with a single JSON object and no other text: "
+        '{{"name":"{0}","arguments":{{"nonce":"{1}"}}}}. '
+        "After the tool result is provided, reply with exactly the challenge "
+        "value from that result and nothing else."
+    ).format(ECHO_TOOL_NAME, nonce)
+
+
+def _tool_result_payload(nonce, challenge):
+    # type: (str, str) -> str
+    return json.dumps(
+        {"nonce": nonce, "challenge": challenge},
+        ensure_ascii=False,
+        sort_keys=True,
+    )
+
+
 def _native_tool_request(session, nonce):
     # type: (ProbeSession, str) -> Dict[str, Any]
     body = {
         "messages": [
             {
                 "role": "user",
-                "content": (
-                    "Call the {0} tool with nonce {1}. "
-                    "Do not answer with ordinary text."
-                ).format(ECHO_TOOL_NAME, nonce),
+                "content": _native_user_prompt(nonce),
             }
         ],
         "tools": [echo_tool_schema()],
@@ -701,42 +950,35 @@ def _native_tool_request(session, nonce):
 def _native_tool_result(
     session,
     nonce,
+    challenge,
     first_message,
     calls,
     include_reasoning,
 ):
-    # type: (ProbeSession, str, Mapping[str, object], List[Dict[str, str]], bool) -> Dict[str, Any]
+    # type: (ProbeSession, str, str, Mapping[str, object], List[Dict[str, str]], bool) -> Dict[str, Any]
     tool_messages = []  # type: List[Dict[str, object]]
     for call in calls:
         tool_messages.append(
             {
                 "role": "tool",
                 "tool_call_id": call["id"],
-                "content": json.dumps(
-                    {"nonce": nonce, "echo": nonce},
-                    ensure_ascii=False,
-                    sort_keys=True,
-                ),
+                "content": _tool_result_payload(nonce, challenge),
             }
         )
     body = {
         "messages": [
             {
                 "role": "user",
-                "content": (
-                    "Call the {0} tool with nonce {1}. "
-                    "Do not answer with ordinary text."
-                ).format(ECHO_TOOL_NAME, nonce),
+                "content": _native_user_prompt(nonce),
             },
             _assistant_native_message(first_message, include_reasoning),
         ]
-        + tool_messages
-        + [
-            {
-                "role": "user",
-                "content": "Reply with the nonce only: {0}".format(nonce),
-            }
-        ],
+        + tool_messages,
+        "tools": [echo_tool_schema()],
+        "tool_choice": {
+            "type": "function",
+            "function": {"name": ECHO_TOOL_NAME},
+        },
         "max_tokens": CAPABILITY_REQUEST_MAX_TOKENS,
         "temperature": 0,
     }  # type: Dict[str, object]
@@ -754,10 +996,7 @@ def _json_tool_request(session, nonce):
         "messages": [
             {
                 "role": "user",
-                "content": (
-                    "Reply with a single JSON object and no other text: "
-                    '{{"name":"{0}","arguments":{{"nonce":"{1}"}}}}'
-                ).format(ECHO_TOOL_NAME, nonce),
+                "content": _json_user_prompt(nonce),
             }
         ],
         "max_tokens": CAPABILITY_REQUEST_MAX_TOKENS,
@@ -766,36 +1005,65 @@ def _json_tool_request(session, nonce):
     return session.post("json_tool_call", body)
 
 
-def _json_tool_result(session, nonce, assistant_content):
-    # type: (ProbeSession, str, str) -> Dict[str, Any]
+def _json_assistant_message(content, message, include_reasoning):
+    # type: (str, Optional[Mapping[str, object]], bool) -> Dict[str, object]
+    out = {"role": "assistant", "content": content}  # type: Dict[str, object]
+    if include_reasoning:
+        field_name, text = _reasoning_text_for_continuation(message)
+        if field_name and text is not None:
+            out[field_name] = text
+    return out
+
+
+def _json_tool_result(
+    session,
+    nonce,
+    challenge,
+    assistant_content,
+    assistant_message,
+    include_reasoning,
+):
+    # type: (ProbeSession, str, str, str, Optional[Mapping[str, object]], bool) -> Dict[str, Any]
     body = {
         "messages": [
             {
                 "role": "user",
-                "content": (
-                    "Reply with a single JSON object and no other text: "
-                    '{{"name":"{0}","arguments":{{"nonce":"{1}"}}}}'
-                ).format(ECHO_TOOL_NAME, nonce),
+                "content": _json_user_prompt(nonce),
             },
-            {"role": "assistant", "content": assistant_content},
+            _json_assistant_message(
+                assistant_content, assistant_message, include_reasoning
+            ),
             {
                 "role": "user",
                 "content": (
-                    "Tool result for {0}: {1}. Reply with the nonce only."
+                    "Tool result for {0}: {1}. Reply with exactly the "
+                    "challenge value and nothing else."
                 ).format(
                     ECHO_TOOL_NAME,
-                    json.dumps(
-                        {"nonce": nonce, "echo": nonce},
-                        ensure_ascii=False,
-                        sort_keys=True,
-                    ),
+                    _tool_result_payload(nonce, challenge),
                 ),
             },
         ],
         "max_tokens": CAPABILITY_REQUEST_MAX_TOKENS,
         "temperature": 0,
     }  # type: Dict[str, object]
-    return session.post("json_tool_result", body)
+    step = (
+        "json_tool_result"
+        if include_reasoning
+        else "json_tool_result_without_reasoning"
+    )
+    return session.post(step, body)
+
+
+def _final_challenge_ok(result, challenge):
+    # type: (Mapping[str, Any], str) -> bool
+    message = result.get("message")
+    content = message.get("content") if isinstance(message, Mapping) else None
+    if result.get("finish_reason") != "stop":
+        return False
+    if _message_has_tool_calls(message if isinstance(message, Mapping) else None):
+        return False
+    return _content_equals(content, challenge)
 
 
 def _capability_entry(status, protocol, evidence, error_code, alias, model_revision):
@@ -830,14 +1098,14 @@ def run_capability_probe(
     if model.api_key_env:
         api_key = (env.get(model.api_key_env) or "").strip()
     secrets = expand_credential_secrets(api_key=api_key)
-    timeout = min(budget.request_timeout_s, max(0.1, budget.remaining_seconds()))
+    error_holder = {"body": b""}  # type: Dict[str, bytes]
     client = build_openai_client(
         model,
         config.tls,
         environ=environ,
         opener=opener,
-        timeout_seconds=timeout,
     )
+    client._opener = wrap_probe_opener(client._opener, error_holder)
     run_id = new_run_id()
     session = ProbeSession(
         client,
@@ -847,8 +1115,11 @@ def run_capability_probe(
         secrets=secrets,
         run_id=run_id,
         debug=debug,
+        model_timeout_s=float(model.timeout_seconds),
+        error_holder=error_holder,
     )
     nonce = "oarprobe" + os.urandom(6).hex()
+    challenge = "oarchal" + os.urandom(6).hex()
     model_revision = model.model_id
     matrix = {
         "short_completion": UNKNOWN,
@@ -871,13 +1142,6 @@ def run_capability_probe(
         message = short["message"]
         finish = short["finish_reason"]
         actual_model = short["actual_model"] or actual_model
-        if short["usage"]["malformed"]:
-            matrix["usage"] = UNKNOWN
-            last_error = "malformed_usage"
-        elif short["usage"]["prompt_tokens"] is None and short["usage"]["total_tokens"] is None:
-            matrix["usage"] = UNKNOWN
-        else:
-            matrix["usage"] = VERIFIED_SUPPORTED
         if isinstance(message, Mapping) and finish == "stop" and isinstance(
             message.get("content"), str
         ) and message.get("content").strip():
@@ -896,9 +1160,10 @@ def run_capability_probe(
             matrix["short_completion"] = UNKNOWN
             last_error = "ambiguous_short_completion"
         meta = reasoning_field_meta(message if isinstance(message, Mapping) else None)
-        if meta["present"] is True:
-            reasoning_present = True
+        if usable_reasoning_text(message if isinstance(message, Mapping) else None):
             matrix["reasoning_field"] = "present"
+        elif meta.get("value_type") == "null":
+            matrix["reasoning_field"] = "null"
         elif meta["present"] is False:
             matrix["reasoning_field"] = "absent"
         else:
@@ -931,39 +1196,27 @@ def run_capability_probe(
             elif not isinstance(message, Mapping):
                 matrix["native_tools"] = UNKNOWN
                 last_error = "malformed"
+            elif finish != "tool_calls":
+                matrix["native_tools"] = UNKNOWN
+                last_error = "contradictory_finish_reason"
             else:
-                meta = reasoning_field_meta(message)
-                if meta["present"] is True:
+                if usable_reasoning_text(message):
                     reasoning_present = True
                     matrix["reasoning_field"] = "present"
                 calls, call_error = validate_native_tool_calls(message, nonce)
                 if call_error:
-                    # Malformed/ambiguous tool payloads are not unsupported.
-                    if call_error == "missing_tool_calls" and finish == "stop":
-                        matrix["native_tools"] = VERIFIED_UNSUPPORTED
-                        evidence.append(
-                            _capability_entry(
-                                VERIFIED_UNSUPPORTED,
-                                "native_tools",
-                                "native tools requested; model finished without tool_calls",
-                                "missing_tool_calls",
-                                alias,
-                                model_revision,
-                            )
+                    matrix["native_tools"] = UNKNOWN
+                    last_error = call_error
+                    evidence.append(
+                        _capability_entry(
+                            UNKNOWN,
+                            "native_tools",
+                            "native tool payload failed closed",
+                            call_error,
+                            alias,
+                            model_revision,
                         )
-                    else:
-                        matrix["native_tools"] = UNKNOWN
-                        last_error = call_error
-                        evidence.append(
-                            _capability_entry(
-                                UNKNOWN,
-                                "native_tools",
-                                "native tool payload failed closed",
-                                call_error,
-                                alias,
-                                model_revision,
-                            )
-                        )
+                    )
                 else:
                     native_calls = calls
                     native_first_message = message
@@ -971,26 +1224,18 @@ def run_capability_probe(
                     result = _native_tool_result(
                         session,
                         nonce,
+                        challenge,
                         message,
                         calls,
                         include_reasoning=include_reasoning,
                     )
-                    final_message = result["message"]
-                    final_content = (
-                        final_message.get("content")
-                        if isinstance(final_message, Mapping)
-                        else None
-                    )
-                    if (
-                        result["finish_reason"] == "stop"
-                        and _content_has_nonce(final_content, nonce)
-                    ):
+                    if _final_challenge_ok(result, challenge):
                         matrix["native_tools"] = VERIFIED_SUPPORTED
                         evidence.append(
                             _capability_entry(
                                 VERIFIED_SUPPORTED,
                                 "native_tools",
-                                "native tool round trip returned matching nonce",
+                                "native tool round trip returned matching challenge",
                                 None,
                                 alias,
                                 model_revision,
@@ -1009,14 +1254,18 @@ def run_capability_probe(
         except LLMHttpError as exc:
             error_class = _error_class_from_exc(exc)
             last_error = error_class
-            if error_class == "protocol_rejected":
+            rejection = classify_feature_rejection(
+                session.last_error_body(), "native_tools"
+            )
+            if rejection:
                 matrix["native_tools"] = VERIFIED_UNSUPPORTED
+                last_error = rejection
                 evidence.append(
                     _capability_entry(
                         VERIFIED_UNSUPPORTED,
                         "native_tools",
-                        "gateway rejected native tools request",
-                        error_class,
+                        "gateway issued an identifiable native tools rejection",
+                        rejection,
                         alias,
                         model_revision,
                     )
@@ -1045,22 +1294,22 @@ def run_capability_probe(
             omitted = _native_tool_result(
                 session,
                 nonce,
+                challenge,
                 native_first_message,
                 native_calls,
                 include_reasoning=False,
             )
-            omitted_message = omitted["message"]
-            omitted_content = (
-                omitted_message.get("content")
-                if isinstance(omitted_message, Mapping)
-                else None
-            )
-            if omitted["finish_reason"] == "stop" and _content_has_nonce(
-                omitted_content, nonce
-            ):
+            if _final_challenge_ok(omitted, challenge):
                 matrix["reasoning_continuation"] = REASONING_OPTIONAL
             else:
+                matrix["reasoning_continuation"] = REASONING_UNKNOWN
+        except LLMHttpError as exc:
+            last_error = _error_class_from_exc(exc)
+            if classify_feature_rejection(session.last_error_body(), "reasoning"):
                 matrix["reasoning_continuation"] = REASONING_REQUIRED
+                last_error = "reasoning_required"
+            else:
+                matrix["reasoning_continuation"] = REASONING_UNKNOWN
         except (LLMError, ProbeConfigError) as exc:
             last_error = (
                 "budget"
@@ -1083,48 +1332,68 @@ def run_capability_probe(
                 else None
             )
             parsed, json_error = parse_json_tool_request(content, nonce)
-            if json_error:
-                if json_call["finish_reason"] == "stop" and isinstance(content, str):
-                    # Well-formed stop without the required JSON object is
-                    # evidence JSON protocol was not followed.
-                    matrix["json_fallback"] = VERIFIED_UNSUPPORTED
-                    evidence.append(
-                        _capability_entry(
-                            VERIFIED_UNSUPPORTED,
-                            "json_fallback",
-                            "explicit JSON tool request did not return the strict object",
-                            json_error,
-                            alias,
-                            model_revision,
-                        )
-                    )
-                else:
-                    matrix["json_fallback"] = UNKNOWN
-                    last_error = json_error
+            if json_call["finish_reason"] != "stop":
+                matrix["json_fallback"] = UNKNOWN
+                last_error = "contradictory_finish_reason"
+            elif json_error:
+                matrix["json_fallback"] = UNKNOWN
+                last_error = json_error
             else:
+                json_include_reasoning = usable_reasoning_text(
+                    json_message if isinstance(json_message, Mapping) else None
+                )
                 json_result = _json_tool_result(
-                    session, nonce, content if isinstance(content, str) else ""
+                    session,
+                    nonce,
+                    challenge,
+                    content if isinstance(content, str) else "",
+                    json_message if isinstance(json_message, Mapping) else None,
+                    include_reasoning=json_include_reasoning,
                 )
-                final_message = json_result["message"]
-                final_content = (
-                    final_message.get("content")
-                    if isinstance(final_message, Mapping)
-                    else None
-                )
-                if json_result["finish_reason"] == "stop" and _content_has_nonce(
-                    final_content, nonce
-                ):
+                if _final_challenge_ok(json_result, challenge):
                     matrix["json_fallback"] = VERIFIED_SUPPORTED
                     evidence.append(
                         _capability_entry(
                             VERIFIED_SUPPORTED,
                             "json_fallback",
-                            "explicit JSON tool round trip returned matching nonce",
+                            "explicit JSON tool round trip returned matching challenge",
                             None,
                             alias,
                             model_revision,
                         )
                     )
+                    if (
+                        reasoning_omit
+                        and json_include_reasoning
+                        and matrix["reasoning_continuation"] == REASONING_UNKNOWN
+                        and not budget.exhausted
+                    ):
+                        try:
+                            json_omitted = _json_tool_result(
+                                session,
+                                nonce,
+                                challenge,
+                                content if isinstance(content, str) else "",
+                                json_message
+                                if isinstance(json_message, Mapping)
+                                else None,
+                                include_reasoning=False,
+                            )
+                            if _final_challenge_ok(json_omitted, challenge):
+                                matrix["reasoning_continuation"] = REASONING_OPTIONAL
+                            else:
+                                matrix["reasoning_continuation"] = REASONING_UNKNOWN
+                        except LLMHttpError as json_exc:
+                            last_error = _error_class_from_exc(json_exc)
+                            if classify_feature_rejection(
+                                session.last_error_body(), "reasoning"
+                            ):
+                                matrix["reasoning_continuation"] = REASONING_REQUIRED
+                                last_error = "reasoning_required"
+                            else:
+                                matrix["reasoning_continuation"] = REASONING_UNKNOWN
+                        except (LLMError, ProbeConfigError):
+                            matrix["reasoning_continuation"] = REASONING_UNKNOWN
                 else:
                     matrix["json_fallback"] = UNKNOWN
                     last_error = "json_continuation_failed"
@@ -1134,8 +1403,12 @@ def run_capability_probe(
         except LLMHttpError as exc:
             error_class = _error_class_from_exc(exc)
             last_error = error_class
-            if error_class == "protocol_rejected":
+            rejection = classify_feature_rejection(
+                session.last_error_body(), "json_fallback"
+            )
+            if rejection:
                 matrix["json_fallback"] = VERIFIED_UNSUPPORTED
+                last_error = rejection
             else:
                 matrix["json_fallback"] = UNKNOWN
         except LLMError as exc:
@@ -1150,6 +1423,10 @@ def run_capability_probe(
     else:
         selected_protocol = None
         probe_ok = False
+    budget_view = budget.public_dict()
+    matrix["usage"] = (
+        VERIFIED_SUPPORTED if budget_view.get("usage_complete") else UNKNOWN
+    )
 
     report = {
         "kind": "capability_probe",
@@ -1166,7 +1443,7 @@ def run_capability_probe(
         "matrix": matrix,
         "evidence": evidence,
         "calls": session.calls,
-        "budget": budget.public_dict(),
+        "budget": budget_view,
         "config_mutated": False,
         "model_switched": False,
         "automatic_probe": False,
@@ -1219,14 +1496,14 @@ def run_limits_probe(
     if model.api_key_env:
         api_key = (env.get(model.api_key_env) or "").strip()
     secrets = expand_credential_secrets(api_key=api_key)
-    timeout = min(budget.request_timeout_s, max(0.1, budget.remaining_seconds()))
+    error_holder = {"body": b""}  # type: Dict[str, bytes]
     client = build_openai_client(
         model,
         config.tls,
         environ=environ,
         opener=opener,
-        timeout_seconds=timeout,
     )
+    client._opener = wrap_probe_opener(client._opener, error_holder)
     run_id = new_run_id()
     session = ProbeSession(
         client,
@@ -1236,16 +1513,22 @@ def run_limits_probe(
         secrets=secrets,
         run_id=run_id,
         debug=debug,
+        model_timeout_s=float(model.timeout_seconds),
+        error_holder=error_holder,
     )
     configured_ceiling = model.server_context_limit
     configured_context = model.context_limit_tokens
     configured_output = model.max_output_tokens
     server_reported = None  # type: Optional[int]
-    empirical_input = None  # type: Optional[int]
-    empirical_output = None  # type: Optional[int]
+    observed_input = None  # type: Optional[int]
+    observed_output = None  # type: Optional[int]
+    verified_input = None  # type: Optional[int]
+    verified_output = None  # type: Optional[int]
     retrieval = UNKNOWN
     finish_reason = None
     last_error = None
+    short_ok = False
+    output_ok = False
     nonce = "oarlimit" + os.urandom(4).hex()
 
     try:
@@ -1265,14 +1548,28 @@ def run_limits_probe(
                 "temperature": 0,
             },
         )
-        finish_reason = short["finish_reason"] or None
+        finish_reason = sanitize_finish_reason(
+            short["finish_reason"], secrets_list=secrets
+        )
         usage = short["usage"]
         if usage["completion_tokens"] is not None:
-            empirical_output = usage["completion_tokens"]
+            observed_output = usage["completion_tokens"]
         if usage["prompt_tokens"] is not None:
-            empirical_input = usage["prompt_tokens"]
+            observed_input = usage["prompt_tokens"]
+        message = short["message"]
+        short_ok = (
+            short["finish_reason"] == "stop"
+            and isinstance(message, Mapping)
+            and isinstance(message.get("content"), str)
+            and bool(message.get("content").strip())
+        )
+        if not short_ok:
+            last_error = "ambiguous_short_completion"
     except LLMHttpError as exc:
         last_error = _error_class_from_exc(exc)
+        parsed_limit = _parse_reported_limit(_decode_error_body(session.last_error_body()))
+        if parsed_limit is not None:
+            server_reported = parsed_limit
     except (LLMError, ProbeConfigError) as exc:
         last_error = (
             "budget" if isinstance(exc, ProbeConfigError) else _error_class_from_exc(exc)
@@ -1293,12 +1590,34 @@ def run_limits_probe(
                     "temperature": 0,
                 },
             )
-            finish_reason = oversized["finish_reason"] or finish_reason
+            finish_reason = (
+                sanitize_finish_reason(
+                    oversized["finish_reason"], secrets_list=secrets
+                )
+                or finish_reason
+            )
             usage = oversized["usage"]
             if usage["completion_tokens"] is not None:
-                empirical_output = usage["completion_tokens"]
+                observed_output = usage["completion_tokens"]
+            message = oversized["message"]
+            if (
+                oversized["finish_reason"] == "stop"
+                and isinstance(message, Mapping)
+                and isinstance(message.get("content"), str)
+                and message.get("content").strip()
+            ):
+                output_ok = True
+                if usage["completion_tokens"] is not None:
+                    verified_output = usage["completion_tokens"]
+            else:
+                last_error = last_error or "output_test_failed"
         except LLMHttpError as exc:
             last_error = _error_class_from_exc(exc)
+            parsed_limit = _parse_reported_limit(
+                _decode_error_body(session.last_error_body())
+            )
+            if parsed_limit is not None:
+                server_reported = parsed_limit
         except (LLMError, ProbeConfigError) as exc:
             last_error = (
                 "budget"
@@ -1331,26 +1650,43 @@ def run_limits_probe(
                     "temperature": 0,
                 },
             )
-            finish_reason = long_call["finish_reason"] or finish_reason
+            finish_reason = (
+                sanitize_finish_reason(
+                    long_call["finish_reason"], secrets_list=secrets
+                )
+                or finish_reason
+            )
             message = long_call["message"]
             content = (
                 message.get("content") if isinstance(message, Mapping) else None
             )
             usage = long_call["usage"]
             if usage["prompt_tokens"] is not None:
-                empirical_input = usage["prompt_tokens"]
-            if (
-                isinstance(content, str)
-                and head in content
-                and mid in content
-                and tail in content
-            ):
+                observed_input = usage["prompt_tokens"]
+            ordered = False
+            if isinstance(content, str) and long_call["finish_reason"] == "stop":
+                head_at = content.find(head)
+                mid_at = content.find(mid)
+                tail_at = content.find(tail)
+                ordered = (
+                    head_at >= 0
+                    and mid_at > head_at
+                    and tail_at > mid_at
+                )
+            if ordered:
                 retrieval = VERIFIED_SUPPORTED
+                if usage["prompt_tokens"] is not None:
+                    verified_input = usage["prompt_tokens"]
             else:
                 # Retrieval failure is not proof of truncation.
                 retrieval = UNKNOWN
         except LLMHttpError as exc:
             last_error = _error_class_from_exc(exc)
+            parsed_limit = _parse_reported_limit(
+                _decode_error_body(session.last_error_body())
+            )
+            if parsed_limit is not None:
+                server_reported = parsed_limit
             retrieval = UNKNOWN
         except (LLMError, ProbeConfigError) as exc:
             last_error = (
@@ -1360,16 +1696,19 @@ def run_limits_probe(
             )
             retrieval = UNKNOWN
 
-    recommended = configured_context
-    if empirical_input is not None and recommended is not None:
-        recommended = min(recommended, max(empirical_input, 1) + (
-            configured_output or CAPABILITY_REQUEST_MAX_TOKENS
-        ))
+    recommended = None  # type: Optional[int]
+    if verified_input is not None:
+        recommended = verified_input
         if configured_context is not None:
             recommended = min(recommended, configured_context)
+    limits_ok = short_ok and last_error is None
+    if input_tokens is not None and retrieval != VERIFIED_SUPPORTED:
+        limits_ok = False
+    if probe_max_tokens is not None and not output_ok:
+        limits_ok = False
     report = {
         "kind": "limits_probe",
-        "ok": last_error is None,
+        "ok": limits_ok,
         "run_id": run_id,
         "alias": alias,
         "model_revision": model.model_id,
@@ -1377,8 +1716,10 @@ def run_limits_probe(
         "configured_context_length": _unknown_if_none(configured_context),
         "configured_max_output_tokens": _unknown_if_none(configured_output),
         "server_reported_limit": _unknown_if_none(server_reported),
-        "empirical_usable_input": _unknown_if_none(empirical_input),
-        "empirical_usable_output": _unknown_if_none(empirical_output),
+        "observed_prompt_tokens": _unknown_if_none(observed_input),
+        "observed_completion_tokens": _unknown_if_none(observed_output),
+        "empirical_usable_input": _unknown_if_none(verified_input),
+        "empirical_usable_output": _unknown_if_none(verified_output),
         "marker_retrieval": retrieval,
         "finish_reason": finish_reason,
         "recommended_working_cap": _unknown_if_none(recommended),
@@ -1431,6 +1772,8 @@ def render_probe_summary(report, secrets_list=None):
         for key in (
             "configured_server_ceiling",
             "server_reported_limit",
+            "observed_prompt_tokens",
+            "observed_completion_tokens",
             "empirical_usable_input",
             "empirical_usable_output",
             "marker_retrieval",
