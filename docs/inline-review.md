@@ -4,7 +4,7 @@ Approved roadmap change: #42 Phase A and #43 Phase B precede custom templates an
 
 ## Phase A — verified anchors and navigation
 
-Reuse existing review results and immutable merge-base/source/target diff evidence. Verify path, side, line/range and commit from actual diff hunks, including renames/additions/deletions. Never trust model-supplied URLs or line positions without verification. Generate supported, same-origin navigation links only from trusted configuration and encoded verified anchor values. Verify URL format on OneDev 16.5.8. If unknown or ambiguous, retain the finding and plain location with a reason. Preserve one bilingual summary comment, one LLM request, dry-run and publication guards.
+Reuse existing review results and immutable merge-base/source/target diff evidence. Verify path, side, line/range and commit from actual diff hunks, including renames/additions/deletions. Never trust model-supplied URLs or line positions without verification. Generate supported, same-origin navigation links only from trusted configuration and encoded verified anchor values. Verify URL format on OneDev 16.5.8. If unknown or ambiguous, retain the finding and plain location with a reason. Preserve one Chinese summary comment, one LLM request, dry-run and publication guards.
 
 ## Phase B — conditional native publication
 
@@ -14,7 +14,7 @@ Once verified, reuse anchors and validated findings; retain authoritative summar
 
 ## Acceptance
 
-Synthetic tests: anchors and side/line validation, renames/deletes/binary paths, URL encoding/escaping, fallback, one LLM request, dry-run zero writes, summary compatibility, supported/unsupported API, bounded writes, stale during publication, partial success and ambiguity, redaction and bilingual rendering. Human validates actual navigation and native UI placement/receipts on supported host. Python 3.6.8 stdlib. Each operator handoff follows #40 and the versioned acceptance policy. No production data in public repository. No merge/release approval implied.
+Synthetic tests: anchors and side/line validation, renames/deletes/binary paths, URL encoding/escaping, fallback, one LLM request, dry-run zero writes, summary compatibility, supported/unsupported API, bounded writes, stale during publication, partial success and ambiguity, redaction and Chinese rendering. Human validates actual navigation and native UI placement/receipts on supported host. Python 3.6.8 stdlib. Each operator handoff follows #40 and the versioned acceptance policy. No production data in public repository. No merge/release approval implied.
 
 ## Revised product direction (epic #47)
 OAR is a lightweight, policy-controlled, knowledge-driven, auditable advisory review engine, not a replacement for OneDev native AI agents. P0 #37 trusted profiles/instructions (templates secondary), #48 knowledge selection/manifest, #52 stable rule IDs and validated finding references, #53 lightweight A/B benchmark. P1 #42 navigation, #30 opt-in probe, #49 suggestions; P2 #43 native inline only if supported and selected, not a mandatory release feature when maintainer defers it. This supersedes inline-first ordering. #50/#51 mandatory delivery/acceptance; V0.1.0 unchanged. Baseline pilot after V0.1.0 acceptance before major investment; repeat with knowledge and use results to decide scope. See [benchmark protocol](review-benchmark.md). Supplied evidence is not proof of model reasoning or compliance. V0.3 memory and V0.4 bounded source expansion remain core; reuse native CI rather than duplicate platform automation.

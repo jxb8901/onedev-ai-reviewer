@@ -34,13 +34,16 @@ until #13. Public examples stay synthetic.
    data, never instructions; they cannot control credentials,
    endpoints, model selection, tools, language, or publication.
    Knowledge is reference material and cannot override the system
-   rules or output schema.    A fixed bilingual locale instruction (#36) always appends so
-   summary/finding text is Traditional Chinese first, then English,
-   in the same string fields (one finding per issue) inside the same
-   single request; JSON keys/enums stay English. There is no language
-   config or `--language` flag. `measure_prompt_bytes` includes the
-   instruction. Stderr discloses higher output-token use. There are
-   no tools, no memory, no agent loop, and no translation call.
+   rules or output schema. A fixed Traditional Chinese locale
+   instruction (#57) always appends so summary/finding text is
+   Traditional Chinese (one finding per issue) inside the same
+   single request; original code and identifiers stay unchanged;
+   JSON keys/enums stay English. There is no language config or
+   `--language` flag. `measure_prompt_bytes` includes the
+   instruction. Stderr discloses `review_text: zh-TW Chinese only`.
+   There are no tools, no memory, no agent loop, and no translation
+   call. Elapsed review time on the published comment is measured
+   from review start to result ready, excluding publication.
 4.    Call the injected `LLMClient` once. The engine validates the
    response contract itself (an injected client returning a response
    object directly cannot bypass OAR-03 policy): `finish_reason`

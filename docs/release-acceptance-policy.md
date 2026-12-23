@@ -23,7 +23,7 @@ Record the tested version and case in the issue. Fix via focused reviewed PR and
 
 ## First integrated handoff
 
-After approved #35 and #39 merges, deliver one version from main (proposed next unused 0.1.0.dev1). Include OneDev version/query, diagnostic redaction/debug, fixed/adaptive budget, timeout and validation failure checks, DeepSeek dry-run, Qwen baseline, auto-clone/reuse, stale/fail-closed, fixed bilingual review without language configuration/CLI options and one real bilingual advisory publication (#36/#13). Avoid duplicate publication and unnecessary LLM calls; real model language compliance remains human-verified. Complete #13's remaining mandatory representative PR cases. No need to deploy separate PR packages.
+After approved #35 and #39 merges, deliver one version from main (proposed next unused 0.1.0.dev1). Include OneDev version/query, diagnostic redaction/debug, fixed/adaptive budget, timeout and validation failure checks, DeepSeek dry-run, Qwen baseline, auto-clone/reuse, stale/fail-closed, fixed Traditional Chinese review without language configuration/CLI options (#57, superseding #36) and one real Chinese-only advisory publication (#13). Avoid duplicate publication and unnecessary LLM calls; real model language compliance remains human-verified. Complete #13's remaining mandatory representative PR cases. No need to deploy separate PR packages.
 
 ## Delivery gate
 

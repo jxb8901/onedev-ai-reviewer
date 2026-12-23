@@ -11,19 +11,22 @@ CLI subcommand yet (see Limitations), and no built-in live transport.
   not approve or merge anything, and does not replace human review. A
   human decides whether to merge. Built-in headings, the advisory
   notice, and verdict/severity **labels** are fixed Traditional
-  Chinese + English (#36). Canonical severity/verdict enums, paths,
+  Chinese (#57). Canonical severity/verdict enums, paths,
   SHAs and the publication marker stay unchanged.
-- The advisory verdict (bilingual labels; enums stay English).
-- Attribution table: actual model, requested model alias, mode, run
-  ID, request ID, finish reason, coverage, project/PR, source /
-  target / merge-base SHAs, diff-evidence source, findings count by
-  severity, token usage, and knowledge names/digest when present.
-  Attribution is never fabricated and must be OAR-07-consistent:
-  requested alias, actual model, run/request ID, mock/simulated mode
-  and `finish_reason=stop` are required; a malformed SHA refuses.
-  Severities/coverage use canonical OAR-08 (`oar.result`) values;
-  legacy engine severity names map onto them.
-- Summary and findings (severity, path:line, message, evidence).
+- The advisory verdict and coverage as concise Traditional Chinese
+  review content, not a metadata table.
+- One compact line for actual model, prompt/completion/total tokens
+  and elapsed review time in seconds. Missing usage or time is
+  marked unavailable. Attribution is never fabricated and must be
+  OAR-07-consistent: requested alias, actual model, run/request ID,
+  mock/simulated mode and `finish_reason=stop` are required; a
+  malformed SHA refuses. Run/request IDs, merge-base SHA, knowledge
+  digest and other machine identity stay in diagnostics and the
+  idempotency marker. Severities/coverage use canonical OAR-08
+  (`oar.result`) values; legacy engine severity names map onto them.
+- Summary and numbered findings. Each finding is an independent
+  Markdown block with blank lines before/after, separating severity,
+  file/line, evidence and recommendation.
 - An idempotency marker (visible line plus an HTML comment):
   `oar-review:v1 source=<sha> target=<sha> digest=<…>` — the run ID
   itself is never embedded (only its digest), so a secret-bearing run
@@ -36,7 +39,7 @@ CLI subcommand yet (see Limitations), and no built-in live transport.
   reports without complete coverage or a determined verdict, are
   refused before any write; they are never published as a current
   verdict. `render_markdown(..., allow_noncurrent=True)` renders such
-  a report only with a NOT CURRENT banner and the verdict labelled as
+  a report only with a 非目前結果 banner and the verdict labelled as
   the verdict at review time, for local inspection — publishing still
   refuses.
 - **Injection escaping.** Every report-derived field (model output,
@@ -46,24 +49,20 @@ CLI subcommand yet (see Limitations), and no built-in live transport.
   collapsed for single-line fields, and Markdown/HTML structure
   characters (`\` `` ` `` `* _` `[ ] ( ) # | < > @ ~ : . &` etc.) are
   backslash-escaped, neutralising headings, tables, links, images,
-  code fences, mentions, and autolinks.   Summary / finding message /
-  evidence use `escape_bilingual_markdown`: each language part is
-  escaped independently, then rejoined with one renderer-owned
-  paragraph break (`\\n\\n`) so Chinese and English render on distinct
-  visual lines without reopening Markdown injection. Finding
-  message/evidence emit that blank line as separate paragraphs (not a
-  soft break). The full escaped pair is kept when it fits the field
-  bound; only then is budget split/truncated with an explicit marker.
+  code fences, mentions, and autolinks. Summary and finding
+  recommendations use `escape_review_prose`: multiline paragraphs are
+  normalized, then each paragraph is escaped independently. Evidence
+  uses `render_evidence_markdown` so original code stays inside a
+  renderer-owned fence whose length exceeds any backtick run in the
+  evidence.
 - **Bounded size.** Default bound 12,000 chars and 50 findings
   (configurable). Complete mandatory attribution and the marker are
-  reserved first; optional rows/sections/findings are added whole or
-  dropped whole — never hard-cut, so the table and escapes cannot be
-  split. If the minimum cannot fit, rendering refuses.   Truncation
-  carries an explicit bilingual note listing shown/total findings and
-  any omitted optional rows/Summary (Usage, Knowledge, …); note budget
-  is reserved while packing so those omissions cannot be silent.
-  Coverage/omission/truncation explanatory labels are bilingual;
-  canonical status tokens, identifiers and the marker stay English.
+  reserved first; summary/findings are added whole or dropped whole —
+  never hard-cut. If the minimum cannot fit, rendering refuses.
+  Truncation carries an explicit Traditional Chinese note listing
+  shown/total findings and any omitted Summary; note budget is
+  reserved while packing so those omissions cannot be silent.
+  Canonical status tokens, identifiers and the marker stay English.
 - **Dry-run default.** `CommentPublisher(transport)` defaults to
   `dry_run=True`: it renders `last_preview` and returns a receipt
   with explicit `published=False` status without touching the
@@ -137,7 +136,7 @@ classification by HTTP status / timeout type.
   non-completed reports but does not perform identity or SHA reads.
 
 ## Planned localization and custom templates
-#36 uses one fixed Traditional Chinese + English Markdown format, paired per finding without duplicating findings or locations. No language selection or other languages. #37 adds trusted external Markdown templates using finite placeholders. Canonical results, mandatory attribution, marker, escaping, bounds and publication guards remain unchanged. See [review presentation design](review-presentation.md). These options are planned, not implemented by this documentation change.
+#57 uses one fixed Traditional Chinese Markdown format with numbered separated findings. No language selection or other languages. #37 adds trusted external Markdown templates using finite placeholders. Canonical results, marker, escaping, bounds and publication guards remain unchanged. See [review presentation design](review-presentation.md). Template options are planned, not implemented by this documentation change.
 
 ## Planned V0.2.0 inline comments (#42/#43)
 Phase A adds verified code navigation while preserving one summary POST. Phase B adds native inline writes only after the target API is verified, with explicit opt-in, bounded plan, per-write freshness and receipt tracking, stop-on-failure/stale/ambiguity, and manual reconciliation. The existing summary remains authoritative and retains unanchorable findings. No automatic resolve/reopen or blind retries. See [inline review design](inline-review.md). This is planned, not current implementation.

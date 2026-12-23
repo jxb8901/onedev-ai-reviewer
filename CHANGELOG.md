@@ -4,6 +4,17 @@ All notable changes to OneDev AI Reviewer (OAR) are documented here.
 Public entries describe synthetic/mock capabilities only; live OneDev and
 gateway contracts remain unverified until internal probes succeed.
 
+## [0.1.0.dev2] — development acceptance candidate
+
+Issue #57: human-facing review Markdown is Traditional Chinese only
+and supersedes the bilingual presentation from #36. Findings render
+as numbered independent blocks; the visible comment uses a compact
+model/token/elapsed line instead of a large metadata table. Review
+safety, stale checks, idempotency and diagnostics stay in place.
+This candidate includes a matching acceptance guide. Live OneDev
+rendering remains unverified until operator acceptance. No formal
+release is claimed; #13 remains human-owned.
+
 ## [0.1.0.dev1] — development acceptance candidate
 
 Integrated #35 and #39 after #33 live CLI integration. Fixed Traditional
