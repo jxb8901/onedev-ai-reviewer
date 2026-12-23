@@ -7,6 +7,6 @@ debug CLI (#56). Live review stays single-shot; native mode is not
 enabled. Live gateway contracts remain unverified until human probes.
 """
 
-__version__ = "0.2.0.dev2"
+__version__ = "0.2.0.dev5"
 
 __all__ = ["__version__"]
