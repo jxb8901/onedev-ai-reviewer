@@ -829,9 +829,198 @@ class CliTelemetryTests(unittest.TestCase):
             "--skill-root",
             "--skill-mandatory",
             "--skill-optional",
+            "--profile",
+            "--instructions-file",
         ):
             self.assertIn(flag, help_text)
         self.assertNotIn("--language", help_text)
+
+    def _debug_field(self, err, name):
+        line = None
+        for candidate in err.splitlines():
+            if "review_debug:" in candidate and (name + "=") in candidate:
+                line = candidate
+                break
+        self.assertIsNotNone(line, err)
+        token = [
+            part for part in line.split() if part.startswith(name + "=")
+        ][0]
+        return int(token.split(":", 1)[1])
+
+    def _write_profile_config(
+        self,
+        root,
+        *,
+        default_model="qwen",
+        profile_model="deepseek",
+        instructions=None,
+        skills=None,
+    ):
+        profiles = root / "profiles"
+        profiles.mkdir()
+        if instructions:
+            (profiles / "java-service-instructions.md").write_text(
+                instructions, encoding="utf-8"
+            )
+        profile = {
+            "version": 1,
+            "id": "java-service",
+            "default_model": profile_model,
+            "focus": "Check synthetic resource cleanup.",
+            "tool_protocol": "none",
+        }
+        if instructions:
+            profile["instructions_file"] = "java-service-instructions.md"
+        if skills is not None:
+            profile["skills"] = skills
+        (profiles / "java-service.json").write_text(
+            json.dumps(profile, indent=2) + "\n", encoding="utf-8"
+        )
+        config_path = root / "config.json"
+        config_path.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "default_model": default_model,
+                    "models": {
+                        "qwen": {"enabled": True},
+                        "deepseek": {"enabled": True},
+                    },
+                    "profiles": {
+                        "root": str(profiles),
+                        "default": "java-service",
+                    },
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        return config_path
+
+    def test_profile_selected_model_must_match_capability_alias(self):
+        root = Path(self.diff).parent
+        config_path = self._write_profile_config(root)
+        qwen_evidence = root / "qwen-capability.json"
+        qwen_evidence.write_text(
+            json.dumps(capability_payload(alias="qwen")), encoding="utf-8"
+        )
+        deepseek_evidence = root / "deepseek-capability.json"
+        deepseek_evidence.write_text(
+            json.dumps(capability_payload(alias="deepseek")), encoding="utf-8"
+        )
+        env = {"OAR_MODEL": ""}
+        with mock.patch.dict(os.environ, env, clear=False):
+            os.environ.pop("OAR_MODEL", None)
+            code, out, err = self._run(
+                extra=[
+                    "--config",
+                    str(config_path),
+                    "--capability-evidence",
+                    str(qwen_evidence),
+                ]
+            )
+            self.assertEqual(code, 2, err)
+            self.assertIn("does not match the selected model", err)
+            self.assertEqual(out, "")
+            self.assertNotIn("review_usage:", err)
+
+            code, out, err = self._run(
+                extra=[
+                    "--debug",
+                    "--config",
+                    str(config_path),
+                    "--capability-evidence",
+                    str(deepseek_evidence),
+                ]
+            )
+            self.assertEqual(code, 0, err)
+            self.assertIn("model_alias: deepseek (selection: profile-default)", err)
+            self.assertIn("review_capability:", err)
+            self.assertIn("alias=deepseek", err)
+
+            code, out, err = self._run(
+                extra=[
+                    "--config",
+                    str(config_path),
+                    "--model",
+                    "qwen",
+                    "--capability-evidence",
+                    str(qwen_evidence),
+                ]
+            )
+            self.assertEqual(code, 0, err)
+
+            live_out = io.StringIO()
+            live_err = io.StringIO()
+            with redirect_stdout(live_out), redirect_stderr(live_err):
+                live_code = main(
+                    [
+                        "review",
+                        "--project",
+                        "group/name",
+                        "--pr-number",
+                        "7",
+                        "--config",
+                        str(config_path),
+                        "--capability-evidence",
+                        str(qwen_evidence),
+                    ]
+                )
+            self.assertEqual(live_code, 2, live_err.getvalue())
+            self.assertIn(
+                "does not match the selected model", live_err.getvalue()
+            )
+            self.assertEqual(live_out.getvalue(), "")
+
+    def test_profile_instructions_and_skills_count_in_telemetry_and_budget(self):
+        root = Path(self.diff).parent
+        skill_root = Path(__file__).resolve().parents[1] / "samples" / "skills"
+        skill_body = (skill_root / "always-on" / "SKILL.md").read_text(
+            encoding="utf-8"
+        )
+        instructions = (
+            "Prefer explicit synthetic error handling and bounded retries.\n"
+        )
+        config_path = self._write_profile_config(
+            root,
+            profile_model="qwen",
+            instructions=instructions,
+            skills={
+                "roots": [str(skill_root)],
+                "mandatory": ["always-on"],
+            },
+        )
+        env = {"OAR_MODEL": ""}
+        with mock.patch.dict(os.environ, env, clear=False):
+            os.environ.pop("OAR_MODEL", None)
+            code0, _out0, err0 = self._run(extra=["--debug"])
+            self.assertEqual(code0, 0, err0)
+            code, out, err = self._run(
+                extra=["--debug", "--config", str(config_path)]
+            )
+        self.assertEqual(code, 0, err)
+        self.assertIn("review_profile: java-service (selection: default)", err)
+        self.assertIn("review_instructions: profile", err)
+        self.assertNotIn(instructions.strip(), err)
+        self.assertNotIn(skill_body.strip(), err)
+        self.assertNotIn(instructions.strip(), out)
+        self.assertGreater(
+            self._debug_field(err, "est_instructions"),
+            self._debug_field(err0, "est_instructions"),
+        )
+        self.assertGreaterEqual(
+            self._debug_field(err, "est_skills"),
+            len(skill_body.encode("utf-8")),
+        )
+        self.assertGreater(
+            self._debug_field(err, "est_skills"),
+            self._debug_field(err0, "est_skills"),
+        )
+        self.assertGreater(
+            self._debug_field(err, "estimated_input"),
+            self._debug_field(err0, "estimated_input"),
+        )
 
 
 class SubsetParseTests(unittest.TestCase):

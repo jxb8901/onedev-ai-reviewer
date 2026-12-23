@@ -117,7 +117,14 @@ Review diagnostics stay on stderr. The stdout review report is unchanged.
   on a trusted interactive terminal. CI and non-TTY runs suppress it.
 - Raw reasoning, prompts and tool payloads are never persisted or
   published. Secrets and terminal controls are redacted/sanitized.
-- `--capability-evidence PATH` consumes a sanitized #30 probe report.
-  Unknown capability stays unknown. No extra LLM calls. No streaming.
+- `--capability-evidence PATH` consumes a sanitized #30 probe report
+  for the profile-resolved model alias (CLI / `OAR_MODEL` / profile
+  default / config default). A report for a different alias fails
+  closed. Unknown capability stays unknown. No extra LLM calls.
+  No streaming.
+- Debug `est_instructions` includes trusted profile and instruction
+  text. Debug `est_skills` counts supplied #48 skill content, including
+  skills selected by the active profile. Those bytes also count toward
+  the prompt budget.
 
 See [llm-gateway.md](llm-gateway.md) and [review-engine.md](review-engine.md).

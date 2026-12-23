@@ -227,6 +227,8 @@ oar review ... --capability-evidence /path/to/sanitized-capability.json
 
 Default progress and usage go to stderr. `--show-reasoning` requires
 `--debug` and a trusted interactive terminal. Capability evidence is
-operator-supplied #30 output; review never probes the gateway and never
-mutates configuration. Live alias usage, reasoning and continuation
-remain unverified until a human records probe results.
+operator-supplied #30 output for the profile-resolved model alias;
+review never probes the gateway and never mutates configuration. A
+report whose alias does not match that resolved alias fails closed.
+Live alias usage, reasoning and continuation remain unverified until a
+human records probe results.

@@ -67,6 +67,7 @@ Capability/limits probes never run during `oar review`.
 | Need endpoint/TLS/cause on real review failure | Public stderr is `console_summary` only | Pass `review --debug` for per-call telemetry and redacted traceback chains; trusted failure lines (endpoint/method/TLS/cause) emit on engine failures without dumping prompts/responses. Doctor uses `--debug` the same way |
 | Need gateway-returned reasoning locally | Default and CI/non-TTY runs hide it | Use `review --debug --show-reasoning` only on a trusted interactive terminal; never paste reasoning into issues or comments |
 | Review usage shows `unknown` | Gateway omitted usage or a call failed | Treat unknown as unknown, not zero; conservative accounted totals are separate from reported usage |
+| Capability evidence alias mismatch | Probe report alias differs from the profile-resolved model | Supply a sanitized #30 report for the alias actually selected; no silent fallback |
 | `Authorization: Basic …` in cause text | Encoded credential must be redacted | Known secrets include `base64(user:token)`; heuristics redact full Basic/Bearer values |
 
 ## Installation
