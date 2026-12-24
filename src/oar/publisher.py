@@ -80,6 +80,7 @@ __all__ = [
 DEFAULT_MAX_CHARS = 12000
 MIN_MAX_CHARS = 1000
 DEFAULT_MAX_FINDINGS = 50
+DEFAULT_MAX_SUGGESTIONS = 20
 MAX_SUMMARY_CHARS = 2000
 MAX_FINDING_TEXT_CHARS = 1000
 MAX_FIELD_CHARS = 256
@@ -868,6 +869,98 @@ def render_markdown(
     if not findings:
         blocks = [[str(catalog["no_findings"])]]
 
+    suggestions = tuple(getattr(report, "knowledge_suggestions", ()) or ())
+    suggestion_blocks: List[List[str]] = []
+    suggestions_header: List[str] = []
+    if suggestions:
+        suggestions_header = [
+            "",
+            str(catalog["suggestions_heading"]).format(count=len(suggestions)),
+            "",
+            str(catalog["suggestions_notice"]),
+            "",
+        ]
+        action_labels = catalog.get("suggestion_actions") or {}
+        for index, suggestion in enumerate(
+            suggestions[:DEFAULT_MAX_SUGGESTIONS], start=1
+        ):
+            action = getattr(suggestion, "action", "")
+            action_label = action
+            if isinstance(action_labels, dict):
+                action_label = str(action_labels.get(action, action))
+            related = tuple(getattr(suggestion, "related_findings", ()) or ())
+            related_text = (
+                ", ".join(esc(item, 128) for item in related if isinstance(item, str))
+                or str(catalog["findings_none"])
+            )
+            block = [
+                "",
+                str(catalog["suggestion_heading"]).format(
+                    index=index,
+                    id=esc(getattr(suggestion, "id", ""), 128) or not_recorded,
+                ),
+                "",
+                str(catalog["suggestion_action_label"]).format(
+                    label=esc(action_label, 64)
+                ),
+                "",
+                str(catalog["suggestion_target_label"]).format(
+                    target=esc(getattr(suggestion, "target", ""), 129)
+                    or not_recorded
+                ),
+                "",
+                str(catalog["suggestion_related_label"]).format(
+                    findings=related_text
+                ),
+                "",
+            ]
+            cited = tuple(getattr(suggestion, "rule_ids", ()) or ())
+            rendered_rules = ", ".join(
+                esc(rule_id, 64) for rule_id in cited if isinstance(rule_id, str)
+            )
+            if rendered_rules:
+                block.extend(
+                    [
+                        str(catalog["suggestion_rules_label"]).format(
+                            rules=rendered_rules
+                        ),
+                        "",
+                    ]
+                )
+            block.extend(
+                [
+                    str(catalog["suggestion_title_label"]).format(
+                        title=esc_prose(
+                            getattr(suggestion, "title", ""), 256
+                        )
+                        or not_recorded
+                    ),
+                    "",
+                    str(catalog["suggestion_content_label"]),
+                    "",
+                ]
+            )
+            content = render_evidence_markdown(
+                getattr(suggestion, "proposed_content", ""),
+                known_secrets=secrets,
+                max_chars=8000,
+            )
+            if content:
+                block.extend(content.split("\n"))
+            else:
+                block.append(not_recorded)
+            block.extend(
+                [
+                    "",
+                    str(catalog["suggestion_rationale_label"]),
+                    "",
+                    esc_prose(getattr(suggestion, "rationale", ""), 2000)
+                    or not_recorded,
+                    "",
+                ]
+            )
+            suggestion_blocks.append(block)
+
     footer = [
         "",
         "---",
@@ -876,15 +969,22 @@ def render_markdown(
         f"<!-- {marker} -->",
     ]
 
-    def omitted_names(*, has_summary: bool) -> List[str]:
+    def omitted_names(
+        *, has_summary: bool, suggestions_shown: int = 0
+    ) -> List[str]:
         names = []  # type: List[str]
         if not has_summary:
             names.append(summary_label)
+        if suggestions and suggestions_shown < len(suggestions):
+            names.append(str(catalog["section_suggestions"]))
         return names
 
-    def truncation_lines(shown: int, omitted: List[str]) -> List[str]:
+    def truncation_lines(
+        shown: int, omitted: List[str], suggestions_shown: int = 0
+    ) -> List[str]:
         findings_cut = shown < len(findings)
-        if not omitted and not findings_cut:
+        suggestions_cut = bool(suggestions) and suggestions_shown < len(suggestions)
+        if not omitted and not findings_cut and not suggestions_cut:
             return []
         bits: List[str] = []
         if findings_cut:
@@ -912,22 +1012,32 @@ def render_markdown(
         omitted: List[str],
         *,
         reserve_note: bool = False,
+        suggestions_shown: int = 0,
     ) -> str:
         parts = list(mandatory_lines)
         for section in sections:
             parts = parts + section
-        note = truncation_lines(shown, omitted)
+        note = truncation_lines(shown, omitted, suggestions_shown)
         if reserve_note and not note:
             note = truncation_lines(
                 min(shown, max(0, len(findings) - 1)) if findings else 0,
                 omitted or [summary_label],
+                suggestions_shown,
             )
         parts = parts + note
         return "\n".join(parts + footer) + "\n"
 
     blocks_shown = len(findings[:max_findings]) if findings else 0
+    suggestions_shown_full = min(len(suggestions), DEFAULT_MAX_SUGGESTIONS)
     full_sections = [summary_section, findings_header] + blocks
-    full = assemble(full_sections, blocks_shown, [])
+    if suggestion_blocks:
+        full_sections = full_sections + [suggestions_header] + suggestion_blocks
+    full = assemble(
+        full_sections,
+        blocks_shown,
+        [],
+        suggestions_shown=suggestions_shown_full,
+    )
     if len(full) <= max_chars:
         return full
 
@@ -965,8 +1075,38 @@ def render_markdown(
         sections.append(block)
         if is_finding:
             shown += 1
-    omitted = omitted_names(has_summary=has_summary)
-    text = assemble(sections, shown, omitted)
+    suggestions_shown = 0
+    if suggestion_blocks and shown >= (len(findings[:max_findings]) if findings else 0):
+        trial = assemble(
+            sections + [suggestions_header],
+            shown,
+            omitted_names(has_summary=has_summary, suggestions_shown=0),
+            reserve_note=True,
+            suggestions_shown=0,
+        )
+        if len(trial) <= max_chars:
+            sections.append(suggestions_header)
+            for block in suggestion_blocks:
+                next_shown = suggestions_shown + 1
+                trial = assemble(
+                    sections + [block],
+                    shown,
+                    omitted_names(
+                        has_summary=has_summary, suggestions_shown=next_shown
+                    ),
+                    reserve_note=True,
+                    suggestions_shown=next_shown,
+                )
+                if len(trial) > max_chars:
+                    break
+                sections.append(block)
+                suggestions_shown = next_shown
+    omitted = omitted_names(
+        has_summary=has_summary, suggestions_shown=suggestions_shown
+    )
+    text = assemble(
+        sections, shown, omitted, suggestions_shown=suggestions_shown
+    )
     assert len(text) <= max_chars
     # Truncation is never silent once phase 2 runs.
     assert "[已截斷：" in text

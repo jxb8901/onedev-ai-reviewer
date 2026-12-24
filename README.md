@@ -1,7 +1,7 @@
 # OneDev AI Reviewer (OAR)
 Lightweight, memory-aware and knowledge-aware AI code reviewer for self-hosted OneDev.
 
-**Status:** V0.2.0 development (`0.2.0.dev9`). Includes the #54 tool controller, #48 skill registry, #37 trusted profiles, #56 LLM observability, #55 skill retrieval, #52 rule IDs with validated finding references, #67 optional per-alias configured capability evidence, and #42 Phase A verified finding anchors with source-derived code navigation. Live CLI review (`oar review --project … --pr-number … --repo …`) resolves identity via OneDev+Git, uses the OpenAI-compatible adapter and adaptive budget, and publishes one advisory comment only with explicit `--publish` (dry-run default). Synthetic mock review remains separate and never publishes to OneDev. Default review makes no extra LLM calls. Enterprise OneDev/gateway contracts are unverified until human probes.
+**Status:** V0.2.0 development (`0.2.0.dev10`). Includes the #54 tool controller, #48 skill registry, #37 trusted profiles, #56 LLM observability, #55 skill retrieval, #52 rule IDs with validated finding references, #67 optional per-alias configured capability evidence, #42 Phase A verified finding anchors with source-derived code navigation, and #49 human-only knowledge suggestions. Live CLI review (`oar review --project … --pr-number … --repo …`) resolves identity via OneDev+Git, uses the OpenAI-compatible adapter and adaptive budget, and publishes one advisory comment only with explicit `--publish` (dry-run default). Synthetic mock review remains separate and never publishes to OneDev. Default review makes no extra LLM calls. Enterprise OneDev/gateway contracts are unverified until human probes.
 
 Python CLI for native Linux, initially targeting OneDev 16.5.8 Community and configurable enterprise LLM gateways. No Docker, database or agent framework. Advisory review only; humans merge.
 
@@ -18,6 +18,7 @@ V1 goals: external knowledge, shared PR memory, bounded read-only source expansi
 - [Review result validation](docs/review-result.md)
 - [Knowledge loader & context budget](docs/knowledge.md) (samples: `samples/knowledge/`)
 - [Skill registry, catalog and manifest](docs/skills.md) (samples: `samples/skills/`)
+- [Knowledge suggestions](docs/suggestions.md) (#49; human edits only)
 - [Trusted profiles and review instructions](docs/profiles.md) (samples: `samples/profiles/`)
 - [Review engine](docs/review-engine.md) (live project+PR or synthetic mock; dry-run default)
 - [Bounded tool controller](docs/tools.md) (default review stays single-shot; explicit json/native may retrieve skills)

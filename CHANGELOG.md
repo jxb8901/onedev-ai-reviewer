@@ -4,6 +4,24 @@ All notable changes to OneDev AI Reviewer (OAR) are documented here.
 Public entries describe synthetic/mock capabilities only; live OneDev and
 gateway contracts remain unverified until internal probes succeed.
 
+## [0.2.0.dev10] — V0.2.0 knowledge suggestions
+
+Issue #49 (parent #47): after knowledge selection, a review may emit
+structured advisory suggestions with id, action, target, related
+findings, title, proposed content and rationale. Targets are skill
+IDs and approved reference IDs. Path targets, executable assets and
+unknown IDs are isolated so otherwise valid findings stay available.
+Optional `rule_ids` preserve traceability against supplied rule
+content. Suggestion labels are bilingual; finding presentation stays
+Traditional Chinese. Humans edit knowledge; OAR never writes skills.
+Suggestions use the same review completion and do not add an LLM
+call by default. Paths, schema and bounds are validated and output
+is escaped. Findings and publication guards are unchanged. This
+build includes #42 Phase A from 0.2.0.dev9. Does not reuse
+`0.2.0.dev2` through `0.2.0.dev9`. Matching
+[acceptance guide](docs/acceptance/0.2.0.dev10.md). Live gateway and
+OneDev contracts are not claimed.
+
 ## [0.2.0.dev9] — V0.2.0 verified finding anchors and code navigation
 
 Issue #42 Phase A (parent #47): derive path, side, line/range and

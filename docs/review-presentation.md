@@ -8,6 +8,14 @@ All human-facing reviews use Traditional Chinese only. No language configuration
 
 Synthetic example: `oar review --project group/example --pr-number 7 --publish`.
 
+## V0.2.0 (#49)
+
+Finding presentation stays fixed Traditional Chinese (#57). Knowledge
+suggestion labels are bilingual (Traditional Chinese and English) so a
+human can review proposed skill edits. There is still no language
+configuration, CLI selector or extra LLM call. See
+[suggestions.md](suggestions.md).
+
 ## V0.2.0 (#37)
 
 Optional `review.instructions_file` defaults to null; project profiles integrate with the current knowledge layout. Explicit trusted paths, bounded UTF-8 reads, documented deterministic precedence; PR content cannot control them. Additional instructions cannot override immutable safety/schema requirements or the fixed Traditional Chinese locale instruction, and they count toward prompt budget. Custom templates (`publication.template_file`) remain deferred; when implemented they must keep the Traditional Chinese publication contract, allowlisted placeholders only, and mandatory advisory notice, attribution, coverage, omission disclosure and marker. See [profiles.md](profiles.md).

@@ -1,0 +1,36 @@
+{
+  "schema_id": "oar.review_result.v1",
+  "schema_version": 1,
+  "execution_status": "COMPLETED",
+  "verdict": "CHANGES_SUGGESTED",
+  "summary": "合成範例：發現一項風格問題。",
+  "coverage": {
+    "mandatory_complete": true,
+    "truncated": false,
+    "omitted": [],
+    "detail": ""
+  },
+  "findings": [
+    {
+      "id": "F1",
+      "severity": "suggestion",
+      "summary": "問題：輔助名稱不夠清楚。\n\n建議：改用描述性名稱。",
+      "evidence": "helper_fn is used once.",
+      "path": "src/example.py",
+      "start_line": 10,
+      "rule_ids": ["syn-style"]
+    }
+  ],
+  "knowledge_suggestions": [
+    {
+      "id": "KS1",
+      "action": "update",
+      "target": "python-style",
+      "related_findings": ["F1"],
+      "title": "補充命名範例",
+      "proposed_content": "在技能說明中加入描述性輔助函式命名範例。",
+      "rationale": "對應發現項 F1 與已提供規則 syn-style。",
+      "rule_ids": ["syn-style"]
+    }
+  ]
+}

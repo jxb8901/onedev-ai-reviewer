@@ -1,9 +1,10 @@
 """Fixed Traditional Chinese review text (#57).
 
 Every review uses one trusted Chinese system instruction and one
-built-in Traditional Chinese Markdown catalog. There is no language
-configuration, CLI flag, locale selection, bilingual mode, or other
-language. Canonical JSON schema keys/enums, paths, SHAs, evidence
+built-in Traditional Chinese Markdown catalog for findings. There is
+no language configuration, CLI flag, locale selection, or other
+language. Knowledge suggestion labels (#49) are bilingual; finding
+presentation stays Traditional Chinese. Canonical JSON schema keys/enums, paths, SHAs, evidence
 structure and the publication marker stay English/unchanged. Summary
 and finding string fields are Traditional Chinese in one LLM request
 (one finding per issue; no translation call). Reviewer-authored
@@ -117,6 +118,28 @@ _MARKDOWN = {
         "suggestion": "建議",
         "warning": "警告",
         "required": "必須",
+    },
+    "suggestions_heading": "### 知識建議 / Knowledge suggestions（{count}）",
+    "suggestions_notice": (
+        "僅供參考：以下建議須由人工審閱後自行修改知識庫；"
+        "OAR 不會寫入技能或知識。"
+        " / Advisory only: a human must edit knowledge. "
+        "OAR never writes skills or references."
+    ),
+    "suggestion_heading": "**{index}. {id}**",
+    "suggestion_action_label": "**動作 / Action：** {label}",
+    "suggestion_target_label": "**目標 / Target：** {target}",
+    "suggestion_related_label": "**相關發現 / Related findings：** {findings}",
+    "suggestion_rules_label": "**規則引用 / Rule IDs：** {rules}",
+    "suggestion_title_label": "**標題 / Title：** {title}",
+    "suggestion_content_label": "**建議內容 / Proposed content：**",
+    "suggestion_rationale_label": "**理由 / Rationale：**",
+    "suggestion_none": "（未提出知識建議） / (no knowledge suggestions)",
+    "section_suggestions": "知識建議 / Knowledge suggestions",
+    "suggestion_actions": {
+        "add": "新增 / add",
+        "update": "更新 / update",
+        "remove": "移除 / remove",
     },
 }  # type: Dict[str, object]
 

@@ -33,9 +33,12 @@ Required top-level fields (no defaults):
 
 Optional:
 
-- `knowledge_suggestions` — array of structured knowledge proposals
-  (`action` add/update/remove, `target`, optional `proposed_text`,
-  `rationale`, `related_finding`)
+- `knowledge_suggestions` — array of structured skill proposals (#49).
+  Each item requires `id`, `action` (`add`/`update`/`remove`), `target`
+  (skill ID or `skill_id/reference_id`), `related_findings`, `title`,
+  `proposed_content` and `rationale`. Optional `rule_ids` preserve
+  traceability. Path targets and the previous `proposed_text` /
+  `related_finding` shape are rejected. See [suggestions.md](suggestions.md).
 
 Each finding requires `severity`, `summary`, `evidence` and repository-relative
 `path`. Optional `id`, `start_line`, `end_line` (positive ints;
@@ -110,5 +113,7 @@ callers that need execution-status exit codes should read
 
 No publisher, memory store, or full orchestrator integration in this issue.
 Knowledge suggestions are validated structure only; AI must never modify
-knowledge (architecture). Aligning OAR-07’s temporary validator onto this
-schema is an integration step, not scope expansion here.
+knowledge (architecture). The review engine additionally checks targets
+against the approved run catalog and supplied rule IDs. Aligning OAR-07’s
+temporary validator onto this schema is an integration step, not scope
+expansion here.
