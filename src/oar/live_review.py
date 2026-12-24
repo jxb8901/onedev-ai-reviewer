@@ -1072,12 +1072,33 @@ def _run_live_review_body(
         onedev,
         resolve_request_id=lambda _project, _number: request_id,
     )
+    inline_cfg = getattr(
+        getattr(config, "publication", None), "inline_comments", None
+    )
+    inline_enabled = bool(getattr(inline_cfg, "enabled", False))
+    inline_max = getattr(inline_cfg, "max_comments", 20)
+
+    def _inline_freshness(report):
+        # type: (ReviewReport) -> None
+        source, target = sha_provider.current_shas(review)
+        if source != review.source_sha or target != review.target_sha:
+            raise LiveReviewError(
+                "source or target SHA moved during inline publication",
+                stage="publish.stale_check",
+            )
+
     publisher = CommentPublisher(
         transport,
         dry_run=not publish,
         known_secrets=tuple(known_secrets),
         navigation_base_url=base_url,
         allow_http=allow_http,
+        inline_enabled=inline_enabled,
+        inline_max_comments=inline_max if isinstance(inline_max, int) else 20,
+        onedev_client=onedev if inline_enabled else None,
+        request_id=request_id if inline_enabled else None,
+        project_id=target_project_id if inline_enabled else None,
+        freshness_check=_inline_freshness if inline_enabled and publish else None,
     )
     engine = ReviewEngine(
         llm,

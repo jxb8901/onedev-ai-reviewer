@@ -405,6 +405,40 @@ class EmptyEnvTests(unittest.TestCase):
         self.assertEqual(resolve_model(parsed(), environ={}).alias, "deepseek")
 
 
+class PublicationConfigTests(unittest.TestCase):
+    def test_omitted_publication_defaults_disabled(self):
+        cfg = parsed()
+        self.assertFalse(cfg.publication.inline_comments.enabled)
+        self.assertEqual(cfg.publication.inline_comments.max_comments, 20)
+
+    def test_explicit_false_and_true(self):
+        disabled = parsed(
+            publication={"inline_comments": {"enabled": False, "max_comments": 20}}
+        )
+        self.assertFalse(disabled.publication.inline_comments.enabled)
+        enabled = parsed(
+            publication={"inline_comments": {"enabled": True, "max_comments": 5}}
+        )
+        self.assertTrue(enabled.publication.inline_comments.enabled)
+        self.assertEqual(enabled.publication.inline_comments.max_comments, 5)
+
+    def test_invalid_inline_comment_settings(self):
+        cases = [
+            {"publication": {"inline_comments": {"enabled": "yes"}}},
+            {"publication": {"inline_comments": {"max_comments": 0}}},
+            {"publication": {"inline_comments": {"max_comments": True}}},
+            {"publication": {"inline_comments": {"max_comments": 101}}},
+            {"publication": {"inline_comments": {"unknown": 1}}},
+            {"publication": {"template_file": None}},
+        ]
+        for extra in cases:
+            raw = json.loads(json.dumps(SAMPLE))
+            raw.update(extra)
+            with self.subTest(extra=extra):
+                with self.assertRaises(ConfigError):
+                    parse_config(raw, source="test")
+
+
 class DoctorCliStrictTests(unittest.TestCase):
     def run_cli(self, argv, env):
         out, err = io.StringIO(), io.StringIO()

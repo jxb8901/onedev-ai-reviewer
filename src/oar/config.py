@@ -82,8 +82,13 @@ _TOP_KEYS = frozenset(
         "repository",
         "review",
         "profiles",
+        "publication",
     }
 )
+_PUBLICATION_KEYS = frozenset({"inline_comments"})
+_INLINE_COMMENT_KEYS = frozenset({"enabled", "max_comments"})
+DEFAULT_INLINE_MAX_COMMENTS = 20
+MAX_INLINE_MAX_COMMENTS = 100
 _REVIEW_KEYS = frozenset({"instructions_file", "default_profile"})
 _PROFILES_KEYS = frozenset({"root", "default", "projects"})
 _PROFILE_ID_RE = re.compile(r"^[a-z][a-z0-9_-]{0,63}$")
@@ -381,6 +386,30 @@ class ProfilesConfig:
 
 
 @dataclass(frozen=True)
+class InlineCommentsConfig:
+    """Trusted native inline-comment publication settings (#43)."""
+
+    enabled: bool = False
+    max_comments: int = DEFAULT_INLINE_MAX_COMMENTS
+
+    def redacted_summary(self) -> Dict[str, object]:
+        return {
+            "enabled": self.enabled,
+            "max_comments": self.max_comments,
+        }
+
+
+@dataclass(frozen=True)
+class PublicationConfig:
+    inline_comments: InlineCommentsConfig = field(
+        default_factory=InlineCommentsConfig
+    )
+
+    def redacted_summary(self) -> Dict[str, object]:
+        return {"inline_comments": self.inline_comments.redacted_summary()}
+
+
+@dataclass(frozen=True)
 class Config:
     models: Mapping[str, ModelConfig]
     default_model: Optional[str] = None
@@ -390,6 +419,7 @@ class Config:
     repository: RepositoryConfig = RepositoryConfig()
     review: ReviewConfig = ReviewConfig()
     profiles: ProfilesConfig = ProfilesConfig()
+    publication: PublicationConfig = field(default_factory=PublicationConfig)
     source: str = "built-in defaults"
 
     def __post_init__(self) -> None:
@@ -405,6 +435,7 @@ class Config:
             "repository": self.repository.redacted_summary(),
             "review": self.review.redacted_summary(),
             "profiles": self.profiles.redacted_summary(),
+            "publication": self.publication.redacted_summary(),
             "models": {
                 alias: model.redacted_summary()
                 for alias, model in sorted(self.models.items())
@@ -940,6 +971,42 @@ def _parse_profile_id(raw: object, where: str) -> Optional[str]:
     return raw
 
 
+def _parse_publication(raw: object) -> PublicationConfig:
+    where = "publication"
+    if raw is None:
+        return PublicationConfig()
+    if not isinstance(raw, dict):
+        raise ConfigError("{0}: must be an object or null".format(where))
+    _check_unknown(set(raw), _PUBLICATION_KEYS, where)
+    inline_raw = raw.get("inline_comments")
+    if inline_raw is None:
+        return PublicationConfig()
+    inline_where = "publication.inline_comments"
+    if not isinstance(inline_raw, dict):
+        raise ConfigError("{0}: must be an object or null".format(inline_where))
+    _check_unknown(set(inline_raw), _INLINE_COMMENT_KEYS, inline_where)
+    enabled = inline_raw.get("enabled", False)
+    if not isinstance(enabled, bool):
+        raise ConfigError("{0}.enabled: must be a boolean".format(inline_where))
+    max_comments = inline_raw.get("max_comments", DEFAULT_INLINE_MAX_COMMENTS)
+    if (
+        isinstance(max_comments, bool)
+        or not isinstance(max_comments, int)
+        or max_comments < 1
+        or max_comments > MAX_INLINE_MAX_COMMENTS
+    ):
+        raise ConfigError(
+            "{0}.max_comments: must be an integer in 1..{1}".format(
+                inline_where, MAX_INLINE_MAX_COMMENTS
+            )
+        )
+    return PublicationConfig(
+        inline_comments=InlineCommentsConfig(
+            enabled=enabled, max_comments=max_comments
+        )
+    )
+
+
 def _parse_review(raw: object) -> ReviewConfig:
     where = "review"
     if raw is None:
@@ -1059,6 +1126,7 @@ def parse_config(raw: object, *, source: str) -> Config:
     repository = _parse_repository(raw.get("repository"))
     review = _parse_review(raw.get("review"))
     profiles = _parse_profiles(raw.get("profiles"))
+    publication = _parse_publication(raw.get("publication"))
     if review.default_profile is not None and profiles.root is None:
         raise ConfigError(
             "profiles.root: required when review.default_profile is set"
@@ -1081,6 +1149,7 @@ def parse_config(raw: object, *, source: str) -> Config:
         repository=repository,
         review=review,
         profiles=profiles,
+        publication=publication,
         source=source,
     )
 

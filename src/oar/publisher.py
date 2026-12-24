@@ -66,6 +66,7 @@ __all__ = [
     "PublishError",
     "PublishRefusedError",
     "TransportError",
+    "PartialPublishError",
     "escape_bilingual_markdown",
     "escape_markdown",
     "escape_review_prose",
@@ -151,6 +152,29 @@ class AmbiguousPublishError(PublishError):
     blindly; search for the idempotency marker first."""
 
     ambiguous = True
+
+
+class PartialPublishError(PublishError):
+    """Summary and/or some inline comments were written; stop and reconcile.
+
+    Already-created comments are never deleted or retried blindly.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        marker: str = "",
+        summary_receipt_id: str = "",
+        inline_receipts: Sequence[Any] = (),
+        stale: bool = False,
+        ambiguous: bool = False,
+    ) -> None:
+        super().__init__(message, marker=marker)
+        self.summary_receipt_id = summary_receipt_id
+        self.inline_receipts = tuple(inline_receipts)
+        self.stale = stale
+        self.ambiguous = ambiguous
 
 
 class TransportError(Exception):
@@ -1177,6 +1201,12 @@ class CommentPublisher:
         max_findings: int = DEFAULT_MAX_FINDINGS,
         navigation_base_url: str = "",
         allow_http: bool = False,
+        inline_enabled: bool = False,
+        inline_max_comments: int = 20,
+        onedev_client: Any = None,
+        request_id: Optional[int] = None,
+        project_id: Optional[int] = None,
+        freshness_check: Optional[Callable[[ReviewReport], None]] = None,
     ) -> None:
         if not dry_run and transport is None:
             raise ValueError(
@@ -1194,7 +1224,21 @@ class CommentPublisher:
             navigation_base_url if isinstance(navigation_base_url, str) else ""
         )
         self._allow_http = bool(allow_http)
+        self._inline_enabled = bool(inline_enabled)
+        self._inline_max_comments = (
+            inline_max_comments
+            if isinstance(inline_max_comments, int)
+            and not isinstance(inline_max_comments, bool)
+            and inline_max_comments > 0
+            else 20
+        )
+        self._onedev_client = onedev_client
+        self._request_id = request_id
+        self._project_id = project_id
+        self._freshness_check = freshness_check
         self.last_preview: str = ""
+        self.last_inline_diagnostic: str = ""
+        self.last_inline_receipts: Tuple[Any, ...] = ()
 
     @property
     def dry_run(self) -> bool:
@@ -1233,9 +1277,16 @@ class CommentPublisher:
         if self._dry_run:
             # Preview only: explicit published=False so the engine
             # reports published=False despite the nonempty receipt id.
+            # Inline comments stay unwritten even when enabled.
+            self.last_inline_diagnostic = (
+                "inline_comments_dry_run: zero writes"
+                if self._inline_enabled
+                else ""
+            )
             return PublishReceipt(
                 receipt_id=f"dry-run:{marker.rsplit('digest=', 1)[-1]}",
                 published=False,
+                publication_outcome="dry_run",
             )
         assert self._transport is not None
         # Never publish mock/simulated results through the OneDev adapter
@@ -1249,6 +1300,21 @@ class CommentPublisher:
                 "synthetic reviews cannot write to a real pull request",
                 marker=marker,
             )
+        inline_assessment = None
+        inline_plan = None
+        if self._inline_enabled:
+            from oar.inline_comments import assess_inline_api, build_inline_plan
+
+            inline_assessment = assess_inline_api(
+                self._onedev_client, self._request_id or 0
+            )
+            self.last_inline_diagnostic = inline_assessment.reason
+            if inline_assessment.status == "supported":
+                inline_plan = build_inline_plan(
+                    report,
+                    max_comments=self._inline_max_comments,
+                    known_secrets=self._known_secrets,
+                )
         try:
             receipt = self._transport.post_comment(
                 project=report.project,
@@ -1292,4 +1358,161 @@ class CommentPublisher:
                 "marker before any manual re-publish",
                 marker=marker,
             )
-        return PublishReceipt(receipt_id=receipt_id)
+        if not self._inline_enabled:
+            return PublishReceipt(
+                receipt_id=receipt_id,
+                publication_outcome="summary_only",
+            )
+        return self._publish_inline_after_summary(
+            report,
+            marker=marker,
+            summary_receipt_id=receipt_id,
+            assessment=inline_assessment,
+            plan=inline_plan,
+        )
+
+    def _publish_inline_after_summary(
+        self,
+        report: ReviewReport,
+        *,
+        marker: str,
+        summary_receipt_id: str,
+        assessment: Any,
+        plan: Any,
+    ) -> PublishReceipt:
+        from oar.inline_comments import (
+            API_SUPPORTED,
+            OUTCOME_COMPLETE,
+            OUTCOME_SUMMARY_ONLY,
+            InlineItemReceipt,
+        )
+
+        if assessment is None or assessment.status != API_SUPPORTED or plan is None:
+            detail = (
+                assessment.reason
+                if assessment is not None
+                else "inline_comments_unverified: API was not assessed"
+            )
+            self.last_inline_diagnostic = detail
+            return PublishReceipt(
+                receipt_id=summary_receipt_id,
+                published=True,
+                publication_outcome=OUTCOME_SUMMARY_ONLY,
+                publication_detail=detail,
+            )
+        if (
+            isinstance(self._project_id, bool)
+            or not isinstance(self._project_id, int)
+            or self._project_id <= 0
+            or isinstance(self._request_id, bool)
+            or not isinstance(self._request_id, int)
+            or self._request_id <= 0
+        ):
+            self.last_inline_diagnostic = (
+                "inline_comments_unverified: missing project or request id"
+            )
+            return PublishReceipt(
+                receipt_id=summary_receipt_id,
+                published=True,
+                publication_outcome=OUTCOME_SUMMARY_ONLY,
+                publication_detail=self.last_inline_diagnostic,
+            )
+        receipts = []  # type: List[Any]
+        merge_base = getattr(report, "merge_base_sha", "") or ""
+        source_sha = getattr(report, "source_sha", "") or ""
+        for item in plan.items:
+            if self._freshness_check is not None:
+                try:
+                    self._freshness_check(report)
+                except Exception as exc:
+                    receipts.append(
+                        InlineItemReceipt(
+                            finding_index=item.finding_index,
+                            outcome="not_attempted",
+                            reason="stale_or_freshness_check_failed",
+                        )
+                    )
+                    self.last_inline_receipts = tuple(receipts)
+                    raise PartialPublishError(
+                        "inline publication stopped: source or target SHA "
+                        "moved or could not be rechecked; already-created "
+                        "comments were not deleted",
+                        marker=marker,
+                        summary_receipt_id=summary_receipt_id,
+                        inline_receipts=receipts,
+                        stale=True,
+                    ) from exc
+            try:
+                created = self._onedev_client.create_code_comment(
+                    project_id=self._project_id,
+                    content=item.content,
+                    commit_hash=item.commit_hash,
+                    path=item.path,
+                    from_row=item.from_row,
+                    to_row=item.to_row,
+                    old_commit_hash=merge_base,
+                    new_commit_hash=source_sha,
+                    pull_request_id=self._request_id,
+                )
+            except Exception as exc:
+                outcome = "unknown" if _classify(exc) else "failed"
+                receipts.append(
+                    InlineItemReceipt(
+                        finding_index=item.finding_index,
+                        outcome=outcome,
+                        reason=type(exc).__name__,
+                    )
+                )
+                for remaining in plan.items[len(receipts) :]:
+                    receipts.append(
+                        InlineItemReceipt(
+                            finding_index=remaining.finding_index,
+                            outcome="not_attempted",
+                            reason="stopped_after_failure",
+                        )
+                    )
+                self.last_inline_receipts = tuple(receipts)
+                raise PartialPublishError(
+                    "inline publication stopped after a {0} write; "
+                    "already-created comments were not deleted and "
+                    "must be reconciled manually using the marker".format(
+                        outcome
+                    ),
+                    marker=marker,
+                    summary_receipt_id=summary_receipt_id,
+                    inline_receipts=receipts,
+                    ambiguous=_classify(exc),
+                ) from exc
+            if isinstance(created, bool) or not isinstance(created, int) or created <= 0:
+                receipts.append(
+                    InlineItemReceipt(
+                        finding_index=item.finding_index,
+                        outcome="unknown",
+                        reason="malformed_receipt",
+                    )
+                )
+                self.last_inline_receipts = tuple(receipts)
+                raise PartialPublishError(
+                    "inline publication returned a malformed receipt; "
+                    "outcome unknown -- search for the marker before "
+                    "any manual re-publish",
+                    marker=marker,
+                    summary_receipt_id=summary_receipt_id,
+                    inline_receipts=receipts,
+                    ambiguous=True,
+                )
+            receipts.append(
+                InlineItemReceipt(
+                    finding_index=item.finding_index,
+                    outcome="created",
+                    receipt_id=str(created),
+                )
+            )
+        self.last_inline_receipts = tuple(receipts)
+        return PublishReceipt(
+            receipt_id=summary_receipt_id,
+            published=True,
+            publication_outcome=OUTCOME_COMPLETE,
+            publication_detail=assessment.reason,
+        )
+

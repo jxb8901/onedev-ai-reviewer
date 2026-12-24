@@ -742,6 +742,8 @@ class PublishReceipt:
 
     receipt_id: str = ""
     published: bool = True
+    publication_outcome: str = "summary_only"
+    publication_detail: str = ""
 
 
 class Publisher(Protocol):
@@ -806,6 +808,8 @@ class ReviewReport:
     diff: str = field(default="", repr=False)
     published: bool = False
     publish_receipt_id: str = ""
+    publication_outcome: str = ""
+    publication_detail: str = ""
     duration_ms: Optional[int] = None
     error_stage: str = ""
     error_message: str = ""
@@ -840,6 +844,18 @@ class ReviewReport:
             f"findings: {len(self.findings)}",
             f"published: {str(self.published).lower()}",
         ]
+        if self.publication_outcome:
+            lines.append(
+                "publication_outcome: {0}".format(
+                    _escape_line(self.publication_outcome)
+                )
+            )
+        if self.publication_detail:
+            lines.append(
+                "publication_detail: {0}".format(
+                    _escape_line(self.publication_detail)
+                )
+            )
         if self.summary:
             lines.append(f"summary: {_escape_line(self.summary)}")
         for finding in self.findings:
@@ -1301,6 +1317,7 @@ class ReviewEngine:
             **extra: Any,
         ) -> ReviewReport:
             diagnostics = session.finalize(status=status)
+            preserve_verdict = bool(extra.pop("preserve_verdict", False))
             duration = extra.pop("duration_ms", None)
             if duration is None:
                 if result_ready_ms is not None:
@@ -1315,7 +1332,10 @@ class ReviewEngine:
                 status=diagnostics.status,
                 verdict=(
                     verdict
-                    if diagnostics.status is ExecutionStatus.COMPLETED
+                    if (
+                        diagnostics.status is ExecutionStatus.COMPLETED
+                        or preserve_verdict
+                    )
                     else Verdict.UNDETERMINED
                 ),
                 error_stage=error.stage if error else "",
@@ -2357,6 +2377,12 @@ class ReviewEngine:
                 status, Verdict.UNDETERMINED, error=err,
                 summary=report.summary, findings=report.findings,
                 coverage=report.coverage,
+                knowledge_suggestions=tuple(
+                    getattr(report, "knowledge_suggestions", ()) or ()
+                ),
+                suggestion_rejections=tuple(
+                    getattr(report, "suggestion_rejections", ()) or ()
+                ),
                 trusted_failure_diagnostic=self._trusted_failure_text(
                     err, session
                 ),
@@ -2424,6 +2450,41 @@ class ReviewEngine:
             ):
                 raise TypeError("publisher receipt id is malformed")
         except Exception as exc:
+            from oar.publisher import PartialPublishError
+
+            if isinstance(exc, PartialPublishError):
+                summary_id = exc.summary_receipt_id or ""
+                status = (
+                    ExecutionStatus.STALE if exc.stale else ExecutionStatus.FAILED
+                )
+                session.record_exception(
+                    "publish",
+                    exc,
+                    status=status,
+                    message=str(exc),
+                )
+                return finish(
+                    status,
+                    report.verdict,
+                    error=ReviewError(str(exc), stage="publish", status=status),
+                    summary=report.summary,
+                    findings=report.findings,
+                    coverage=report.coverage,
+                    knowledge_suggestions=tuple(
+                        getattr(report, "knowledge_suggestions", ()) or ()
+                    ),
+                    suggestion_rejections=tuple(
+                        getattr(report, "suggestion_rejections", ()) or ()
+                    ),
+                    published=bool(summary_id),
+                    publish_receipt_id=summary_id,
+                    publication_outcome="partial",
+                    publication_detail=str(exc),
+                    preserve_verdict=True,
+                    trusted_failure_diagnostic=self._trusted_failure_text(
+                        exc, session
+                    ),
+                )
             return fail_with(
                 "publish",
                 "publisher failed; publication state is unknown",
@@ -2437,15 +2498,38 @@ class ReviewEngine:
                 ExecutionStatus.COMPLETED, report.verdict,
                 summary=report.summary, findings=report.findings,
                 coverage=report.coverage,
+                knowledge_suggestions=tuple(
+                    getattr(report, "knowledge_suggestions", ()) or ()
+                ),
+                suggestion_rejections=tuple(
+                    getattr(report, "suggestion_rejections", ()) or ()
+                ),
                 published=False, publish_receipt_id="",
+                publication_outcome=getattr(
+                    receipt, "publication_outcome", "dry_run"
+                )
+                or "dry_run",
             )
-        session.record_stage("publish", ExecutionStatus.COMPLETED,
-                             message="published")
+        outcome = getattr(receipt, "publication_outcome", "") or "summary_only"
+        detail = getattr(receipt, "publication_detail", "") or ""
+        session.record_stage(
+            "publish",
+            ExecutionStatus.COMPLETED,
+            message="published ({0})".format(outcome),
+        )
         return finish(
             ExecutionStatus.COMPLETED, report.verdict,
             summary=report.summary, findings=report.findings,
             coverage=report.coverage,
+            knowledge_suggestions=tuple(
+                getattr(report, "knowledge_suggestions", ()) or ()
+            ),
+            suggestion_rejections=tuple(
+                getattr(report, "suggestion_rejections", ()) or ()
+            ),
             published=True, publish_receipt_id=receipt_id,
+            publication_outcome=outcome,
+            publication_detail=detail,
         )
 
     @staticmethod

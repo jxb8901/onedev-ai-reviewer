@@ -26,7 +26,8 @@ Top level: `version` (must be `1`), optional `default_model`, optional
 `knowledge` (OAR-10; see [knowledge.md](knowledge.md)), optional
 `skills` (#48; see [skills.md](skills.md)), optional
 `repository` (#33 live Git mapping), optional `review` / `profiles`
-(#37; see [profiles.md](profiles.md)), and a non-empty `models` object.
+(#37; see [profiles.md](profiles.md)), optional `publication`
+(#43 native inline comments), and a non-empty `models` object.
 Each model entry may set:
 
 - `enabled` (boolean, default `true`)
@@ -206,3 +207,17 @@ See [llm-gateway.md](llm-gateway.md).
 
 ## Review presentation and profiles
 #57 (V0.1.0) requires fixed Traditional Chinese review output and supersedes the bilingual presentation from #36. No language setting or CLI language option is needed or supported. #37 implements optional `review.instructions_file` (null default) and project profiles. Custom `publication.template_file` stays deferred. See [profiles.md](profiles.md) and [review presentation design](review-presentation.md).
+
+### Native inline comments (#43)
+
+Optional trusted `publication.inline_comments`:
+
+```json
+{"publication":{"inline_comments":{"enabled":false,"max_comments":20}}}
+```
+
+- `enabled` defaults to `false`. `max_comments` defaults to `20` and must be an integer in `1..100`.
+- No CLI flag or profile override. Enabling inline comments alone never authorizes writes. Dry-run remains the default; `--publish` remains the write authorization.
+- Disabled or omitted: existing summary-only publication.
+- Enabled: OAR preflights the tagged OneDev 16.8.0 Code Comment list path. If the live API is unsupported or unverified, publication stays summary-only with an explicit diagnostic and does not POST `/code-comments`.
+- Unanchorable or capped findings stay in the summary. The live 16.8 contract is unverified until a human probe.

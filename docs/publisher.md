@@ -145,11 +145,13 @@ classification by HTTP status / timeout type.
   literally); OneDev's exact Markdown flavour is unverified, so
   rendering should be eyeballed on the internal instance.
 - Publish ordering on the live path: authenticated identity → final
-  stale/freshness check → single POST. The publisher itself refuses
-  non-completed reports but does not perform identity or SHA reads.
+  stale/freshness check → summary POST. When
+  `publication.inline_comments.enabled` is true and the 16.8 Code
+  Comment preflight succeeds, each inline write is preceded by another
+  SHA recheck. The publisher itself refuses non-completed reports.
 
 ## Planned localization and custom templates
 #57 uses one fixed Traditional Chinese Markdown format with numbered separated findings. No language selection or other languages. #37 adds trusted external Markdown templates using finite placeholders. Canonical results, marker, escaping, bounds and publication guards remain unchanged. See [review presentation design](review-presentation.md). Template options are planned, not implemented by this documentation change.
 
 ## V0.2.0 inline comments (#42/#43)
-Phase A (`0.2.0.dev9`) adds verified code navigation in the existing Chinese summary while preserving one summary POST. The URL shape is derived from upstream OneDev 16.5.8 source; the live host contract remains unverified until a human probe. Phase B adds native inline writes only after the target API is verified, with explicit opt-in, bounded plan, per-write freshness and receipt tracking, stop-on-failure/stale/ambiguity, and manual reconciliation. The existing summary remains authoritative and retains unanchorable findings. No automatic resolve/reopen or blind retries. See [inline review design](inline-review.md).
+Phase A (`0.2.0.dev9`) adds verified code navigation in the existing Chinese summary while preserving one summary POST. The URL shape is derived from upstream OneDev 16.5.8 source; the live host contract remains unverified until a human probe. Phase B (`0.2.0.dev11`) adds optional native inline writes behind `publication.inline_comments`, using the tagged 16.8.0 REST contract only after a read-only preflight. Unsupported or unverified API stays summary-only. Bounded plan, per-write freshness and receipt tracking, stop-on-failure/stale/ambiguity, and manual reconciliation. The existing summary remains authoritative and retains unanchorable findings. No automatic resolve/reopen or blind retries. The live 16.8 contract is unverified. See [inline review design](inline-review.md).

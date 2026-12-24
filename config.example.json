@@ -49,6 +49,12 @@
     "default": null,
     "projects": {}
   },
+  "publication": {
+    "inline_comments": {
+      "enabled": false,
+      "max_comments": 20
+    }
+  },
   "models": {
     "qwen": {
       "enabled": true,

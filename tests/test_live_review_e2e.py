@@ -214,6 +214,8 @@ def _write_config(
     max_output_tokens=16000,
     allow_fetch=True,
     repository_root=None,
+    inline_enabled=False,
+    inline_max_comments=20,
 ):
     raw = {
         "version": 1,
@@ -247,6 +249,12 @@ def _write_config(
                 "safety_margin_ratio": 0.15,
                 "timeout_seconds": 30,
             },
+        },
+        "publication": {
+            "inline_comments": {
+                "enabled": bool(inline_enabled),
+                "max_comments": inline_max_comments,
+            }
         },
     }
     path.write_text(json.dumps(raw), encoding="utf-8")
@@ -1263,6 +1271,126 @@ class LiveReviewCliE2ETests(unittest.TestCase):
         self.assertEqual(onedev_calls, [])
         self.assertEqual(comment_calls, [])
         self.assertNotIn("status: COMPLETED", out)
+
+    def test_inline_enabled_on_16_5_stays_summary_only(self):
+        _write_config(
+            self.config_path,
+            inline_enabled=True,
+        )
+        router = _onedev_router(self.fixture)
+        router.add("GET", "/version/server", json_response("16.5.8"))
+        code_posts = []
+
+        def code_handler(request, timeout=None):
+            code_posts.append(request)
+            return FakeResponse(json.dumps(701).encode("utf-8"))
+
+        router.add("POST", "/code-comments", code_handler)
+        adapters, llm_calls, _ = self._adapters(
+            router,
+            lambda request: _llm_payload(
+                _review_json(
+                    findings=[
+                        {
+                            "severity": "major",
+                            "path": "app.py",
+                            "line": 1,
+                            "message": "問題：合成缺陷。",
+                            "evidence": "print('feature')",
+                        }
+                    ]
+                )
+            ),
+        )
+        code, out, err = self._run_cli(
+            self._base_args() + ["--publish"], adapters
+        )
+        self.assertEqual(code, 0, err)
+        self.assertIn("published: true", out)
+        self.assertIn("publication_outcome: summary_only", out)
+        self.assertIn("inline_comments_unsupported", err)
+        self.assertEqual(code_posts, [])
+        self.assertEqual(len(llm_calls), 1)
+
+    def test_inline_enabled_dry_run_zero_writes(self):
+        _write_config(
+            self.config_path,
+            inline_enabled=True,
+        )
+        router = _onedev_router(self.fixture)
+        code_posts = []
+
+        def code_handler(request, timeout=None):
+            code_posts.append(request)
+            return FakeResponse(json.dumps(702).encode("utf-8"))
+
+        router.add("POST", "/code-comments", code_handler)
+        adapters, llm_calls, _ = self._adapters(
+            router, lambda request: _llm_payload()
+        )
+        code, out, err = self._run_cli(self._base_args(), adapters)
+        self.assertEqual(code, 0, err)
+        self.assertIn("published: false", out)
+        self.assertEqual(code_posts, [])
+        self.assertNotIn(
+            ("POST", "/pull-request-comments"),
+            [
+                (
+                    c.get_method().upper(),
+                    c.full_url.split("/~api", 1)[-1].split("?", 1)[0],
+                )
+                for c in router.calls
+            ],
+        )
+        self.assertEqual(len(llm_calls), 1)
+
+    def test_inline_enabled_16_8_posts_code_comment(self):
+        _write_config(
+            self.config_path,
+            inline_enabled=True,
+        )
+        router = _onedev_router(self.fixture)
+        router.add("GET", "/version/server", json_response("16.8.0"))
+        router.add("GET", "/pulls/77/code-comments", json_response([]))
+        code_bodies = []
+
+        def code_handler(request, timeout=None):
+            raw = request.data
+            body = json.loads(
+                raw.decode("utf-8") if isinstance(raw, bytes) else raw
+            )
+            code_bodies.append(body)
+            return FakeResponse(json.dumps(703).encode("utf-8"))
+
+        router.add("POST", "/code-comments", code_handler)
+        adapters, llm_calls, _ = self._adapters(
+            router,
+            lambda request: _llm_payload(
+                _review_json(
+                    findings=[
+                        {
+                            "severity": "major",
+                            "path": "app.py",
+                            "line": 1,
+                            "message": "問題：合成缺陷。",
+                            "evidence": "print('feature')",
+                        }
+                    ]
+                )
+            ),
+        )
+        code, out, err = self._run_cli(
+            self._base_args() + ["--publish"], adapters
+        )
+        self.assertEqual(code, 0, err + out)
+        self.assertIn("publication_outcome: complete", out)
+        self.assertEqual(len(code_bodies), 1)
+        self.assertEqual(code_bodies[0]["mark"]["path"], "app.py")
+        self.assertEqual(
+            code_bodies[0]["mark"]["commitHash"], self.fixture.source
+        )
+        self.assertNotIn("userId", code_bodies[0])
+        self.assertEqual(len(llm_calls), 1)
 
 
 class MockPublishRefusalTests(unittest.TestCase):
