@@ -32,6 +32,7 @@ from oar.publisher import (
     PartialPublishError,
 )
 from oar.reviewer import Finding, ReviewReport, Verdict
+from oar.suggestions import KnowledgeSuggestion
 
 
 SRC = "a" * 40
@@ -154,12 +155,24 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(plan.capped, (2,))
 
     def test_inline_body_is_chinese_and_escaped(self):
+        secret = "synth-secret-token"
+        finding = Finding(
+            severity="major",
+            path="app.py",
+            line=2,
+            message="問題：<script>alert(1)</script> 與 {0}".format(secret),
+            evidence="new",
+        )
         text = render_inline_comment(
-            FINDING, make_report(), finding_index=1
+            finding,
+            make_report(findings=(finding,)),
+            finding_index=1,
+            known_secrets=(secret,),
         )
         self.assertIn("嚴重程度", text)
         self.assertIn("不是正式核准", text)
         self.assertNotIn("<script>", text)
+        self.assertNotIn(secret, text)
         self.assertIn("finding=1", text)
 
 
@@ -275,6 +288,38 @@ class PublisherInlineTests(unittest.TestCase):
         summary = transport.calls[0]["body"]
         self.assertIn("missing", summary)
         self.assertIn("合成摘要", summary)
+
+    def test_inline_publish_keeps_knowledge_suggestions_in_summary(self):
+        suggestion = KnowledgeSuggestion(
+            id="KS1",
+            action="update",
+            target="always-on",
+            related_findings=("F1",),
+            title="補充合成邊界說明",
+            proposed_content="在必要技能中補充合成邊界範例。",
+            rationale="對應發現項 F1。",
+        )
+        transport = MockTransport()
+        client = FakeInlineClient(version="16.8.0")
+        publisher = CommentPublisher(
+            transport,
+            dry_run=False,
+            inline_enabled=True,
+            onedev_client=client,
+            request_id=77,
+            project_id=42,
+        )
+        receipt = publisher.publish(
+            make_report(knowledge_suggestions=(suggestion,)), user_id=9
+        )
+        self.assertEqual(receipt.publication_outcome, "complete")
+        self.assertEqual(len(client.creates), 1)
+        summary = transport.calls[0]["body"]
+        self.assertIn("知識建議", summary)
+        self.assertIn("不會寫入技能或知識", summary)
+        self.assertIn("補充合成邊界說明", summary)
+        self.assertIn("合成摘要", summary)
+        self.assertNotIn("不會寫入技能或知識", client.creates[0]["content"])
 
     def test_partial_failure_stops_without_retry_or_delete(self):
         transport = MockTransport()
