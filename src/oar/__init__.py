@@ -19,6 +19,6 @@ gateway, navigation, suggestion and Code Comment contracts remain
 unverified until human probes.
 """
 
-__version__ = "0.2.0.dev11"
+__version__ = "0.2.0.dev12"
 
 __all__ = ["__version__"]
