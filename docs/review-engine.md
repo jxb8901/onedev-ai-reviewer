@@ -80,8 +80,9 @@ until #13. Public examples stay synthetic.
    rules cannot be cited. Generic findings are not force-mapped.
    Optional `knowledge_suggestions` (#49) may accompany findings on the
    same completion. Targets must be approved skill or reference IDs.
-   Invalid suggestions fail closed and do not drop findings into a
-   successful empty review. Dynamic #55 retrieval, when enabled, still
+   Invalid optional suggestions are isolated with sanitized rejection
+   paths; otherwise valid findings, coverage gates and verdict stay
+   available for publication. Dynamic #55 retrieval, when enabled, still
    uses the shared controller; suggestions do not add an LLM call.
    Finding path checks are unconditional: empty changed paths
    disable nothing. After validation, #42 maps each finding onto

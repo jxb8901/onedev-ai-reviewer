@@ -827,11 +827,25 @@ def render_markdown(
             "",
             str(catalog["finding_heading"]).format(index=index),
             "",
-            str(catalog["severity_label"]).format(label=severity),
-            "",
-            str(catalog["location_label"]).format(location=location),
-            "",
         ]
+        finding_id = getattr(finding, "id", "") or ""
+        if finding_id:
+            block.extend(
+                [
+                    str(catalog["finding_id_label"]).format(
+                        id=esc(finding_id, 128)
+                    ),
+                    "",
+                ]
+            )
+        block.extend(
+            [
+                str(catalog["severity_label"]).format(label=severity),
+                "",
+                str(catalog["location_label"]).format(location=location),
+                "",
+            ]
+        )
         cited = tuple(getattr(finding, "rule_ids", ()) or ())
         if cited:
             rendered_rules = ", ".join(

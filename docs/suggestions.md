@@ -31,13 +31,16 @@ Related findings' rule citations are retained on the suggestion.
 
 Targets are catalog skill IDs and approved reference IDs, not filesystem
 paths. Path traversal, absolute paths, Markdown filenames and executable
-suffixes fail closed. `update`/`remove` require an ID already approved
-in the run catalog. `add` may propose a new skill ID, or a new reference
-under an approved skill. Executable payloads such as shebang scripts
-are rejected. Catalog listing is approval of the ID, not proof that the
-model understood the skill.
+suffixes are rejected for that suggestion. `update`/`remove` require an
+ID already approved in the run catalog. `add` may propose a new skill
+ID, or a new reference under an approved skill. Executable payloads
+such as shebang scripts are rejected. Catalog listing is approval of
+the ID, not proof that the model understood the skill.
 
-If no skill catalog was loaded, any suggestion fails closed.
+Invalid optional suggestions are isolated: the review keeps otherwise
+valid findings, coverage gates and verdict, and records a bounded
+sanitized rejection path. If no skill catalog was loaded, suggestions
+are omitted rather than failing the review.
 
 ## Presentation
 

@@ -207,40 +207,82 @@ class SuggestionEngineTests(unittest.TestCase):
         }
         self.assertEqual(before, after)
 
-    def test_unknown_skill_target_fails_closed(self):
+    def test_unknown_skill_target_is_isolated(self):
         item = dict(SUGGESTION)
         item["target"] = "not-approved"
-        client = MockLLMClient(content=result_json([FINDING], [item]))
+        finding = dict(FINDING)
+        finding["severity"] = "major"
+        client = MockLLMClient(content=result_json([finding], [item]))
         report = ReviewEngine(client, knowledge=skill_provider()).run(
             make_input(), model="mock"
         )
-        self.assertNotEqual(report.status, ExecutionStatus.COMPLETED)
-        self.assertEqual(report.verdict, Verdict.UNDETERMINED)
-        self.assertFalse(report.published)
+        self.assertEqual(report.status, ExecutionStatus.COMPLETED)
+        self.assertEqual(report.verdict, Verdict.CHANGES_REQUIRED)
+        self.assertEqual(len(report.findings), 1)
+        self.assertEqual(report.knowledge_suggestions, ())
+        self.assertTrue(report.suggestion_rejections)
+        self.assertNotIn("not-approved", report.render_result())
 
-    def test_unsupplied_rule_id_fails_closed(self):
+    def test_unsupplied_rule_id_is_isolated(self):
         item = dict(SUGGESTION)
         item["rule_ids"] = ["not-supplied"]
         client = MockLLMClient(content=result_json([FINDING], [item]))
         report = ReviewEngine(client, knowledge=skill_provider()).run(
             make_input(), model="mock"
         )
-        self.assertNotEqual(report.status, ExecutionStatus.COMPLETED)
+        self.assertEqual(report.status, ExecutionStatus.COMPLETED)
+        self.assertEqual(len(report.findings), 1)
+        self.assertEqual(report.knowledge_suggestions, ())
 
-    def test_suggestions_without_catalog_fail_closed(self):
-        client = MockLLMClient(content=result_json([FINDING], [SUGGESTION]))
+    def test_suggestions_without_catalog_are_isolated(self):
+        finding = dict(FINDING)
+        finding.pop("rule_ids")
+        suggestion = dict(SUGGESTION)
+        suggestion["rule_ids"] = []
+        client = MockLLMClient(content=result_json([finding], [suggestion]))
         report = ReviewEngine(client).run(make_input(), model="mock")
-        self.assertNotEqual(report.status, ExecutionStatus.COMPLETED)
+        self.assertEqual(report.status, ExecutionStatus.COMPLETED)
+        self.assertEqual(len(report.findings), 1)
+        self.assertEqual(report.knowledge_suggestions, ())
 
-    def test_missing_related_finding_fails_closed(self):
+    def test_missing_related_finding_is_isolated(self):
         item = dict(SUGGESTION)
         item["related_findings"] = ["F9"]
         client = MockLLMClient(content=result_json([FINDING], [item]))
         report = ReviewEngine(client, knowledge=skill_provider()).run(
             make_input(), model="mock"
         )
-        self.assertNotEqual(report.status, ExecutionStatus.COMPLETED)
-        self.assertEqual(len(report.findings), 0)
+        self.assertEqual(report.status, ExecutionStatus.COMPLETED)
+        self.assertEqual(len(report.findings), 1)
+        self.assertEqual(report.knowledge_suggestions, ())
+
+    def test_invalid_suggestion_does_not_block_publication(self):
+        from oar.publisher import CommentPublisher, MockTransport
+
+        class StaticShas:
+            def current_shas(self, review):
+                return review.source_sha, review.target_sha
+
+        item = dict(SUGGESTION)
+        item["target"] = "knowledge/style.md"
+        finding = dict(FINDING)
+        finding["severity"] = "major"
+        transport = MockTransport()
+        publisher = CommentPublisher(transport, dry_run=False)
+        client = MockLLMClient(content=result_json([finding], [item]))
+        report = ReviewEngine(
+            client,
+            knowledge=skill_provider(),
+            publisher=publisher,
+            sha_provider=StaticShas(),
+        ).run(make_input(), model="mock", publish=True)
+        self.assertEqual(report.status, ExecutionStatus.COMPLETED)
+        self.assertEqual(report.verdict, Verdict.CHANGES_REQUIRED)
+        self.assertTrue(report.published)
+        self.assertEqual(len(transport.calls), 1)
+        self.assertEqual(len(report.findings), 1)
+        self.assertEqual(report.knowledge_suggestions, ())
+        self.assertIn("F1", transport.calls[0]["body"])
 
     def test_reference_target_accepted_when_catalogued(self):
         item = dict(SUGGESTION)
@@ -306,7 +348,9 @@ class SuggestionEngineTests(unittest.TestCase):
         report = ReviewEngine(client, knowledge=provider).run(
             make_input(), model="mock"
         )
-        self.assertNotEqual(report.status, ExecutionStatus.COMPLETED)
+        self.assertEqual(report.status, ExecutionStatus.COMPLETED)
+        self.assertEqual(report.knowledge_suggestions, ())
+        self.assertEqual(len(report.findings), 1)
 
     def test_bounds_reject_oversized_title(self):
         item = dict(SUGGESTION)
@@ -319,6 +363,50 @@ class SuggestionEngineTests(unittest.TestCase):
         payload = json.loads(example.read_text(encoding="utf-8"))
         parsed = parse_review_result(payload)
         self.assertEqual(len(parsed.knowledge_suggestions), 1)
+
+    def test_finding_id_collision_does_not_misattribute(self):
+        payload = {
+            "schema_id": "oar.review_result.v1",
+            "schema_version": 1,
+            "execution_status": "COMPLETED",
+            "verdict": "CHANGES_SUGGESTED",
+            "summary": "Synthetic review.",
+            "coverage": {
+                "mandatory_complete": True,
+                "truncated": False,
+                "omitted": [],
+            },
+            "findings": [
+                {
+                    "id": "F2",
+                    "severity": "suggestion",
+                    "summary": "First finding.",
+                    "evidence": "print(1)",
+                    "path": "src/example.py",
+                },
+                {
+                    "severity": "suggestion",
+                    "summary": "Second finding.",
+                    "evidence": "print(2)",
+                    "path": "src/other.py",
+                },
+            ],
+            "knowledge_suggestions": [
+                {
+                    "id": "KS1",
+                    "action": "update",
+                    "target": "always-on",
+                    "related_findings": ["F2"],
+                    "title": "對應第一個發現項",
+                    "proposed_content": "補充說明。",
+                    "rationale": "只對應明確識別碼 F2。",
+                }
+            ],
+        }
+        parsed = parse_review_result(payload)
+        self.assertEqual(parsed.findings[0].id, "F2")
+        self.assertEqual(parsed.findings[1].id, "F2_1")
+        self.assertEqual(parsed.knowledge_suggestions[0].related_findings, ("F2",))
 
 
 class SuggestionTempCatalogTests(unittest.TestCase):

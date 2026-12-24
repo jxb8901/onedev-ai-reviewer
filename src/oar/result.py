@@ -31,6 +31,7 @@ from oar.suggestions import (
     MAX_PROPOSED_CONTENT_CHARS,
     KnowledgeSuggestion,
     SuggestionError,
+    assign_finding_ids,
     parse_knowledge_suggestions,
     validate_related_findings,
 )
@@ -656,25 +657,20 @@ def parse_review_result(payload: object) -> ReviewResult:
         _parse_finding(item, index=i) for i, item in enumerate(findings_raw)
     )
 
-    # Duplicate finding ids are rejected so memory can key on them later.
-    seen_ids: Set[str] = set()
-    for i, finding in enumerate(findings):
-        if not finding.id:
-            continue
-        if finding.id in seen_ids:
-            raise ValidationError(
-                "duplicate finding id",
-                path=f"findings[{i}].id",
-            )
-        seen_ids.add(finding.id)
+    try:
+        findings = assign_finding_ids(findings)
+    except SuggestionError as exc:
+        raise ValidationError(
+            "duplicate finding id",
+            path=exc.path or "findings",
+        )
 
     suggestions_raw = obj.get("knowledge_suggestions", [])
     try:
         suggestions = parse_knowledge_suggestions(suggestions_raw)
-        finding_ids = []
-        for index, finding in enumerate(findings, start=1):
-            finding_ids.append(finding.id or "F{0}".format(index))
-        validate_related_findings(suggestions, finding_ids)
+        validate_related_findings(
+            suggestions, [finding.id for finding in findings]
+        )
     except SuggestionError as exc:
         raise _suggestion_error(exc)
 

@@ -272,6 +272,7 @@ class ValidatedResult:
     findings: Tuple[Finding, ...] = ()
     coverage: str = "complete"
     knowledge_suggestions: Tuple[Any, ...] = ()
+    suggestion_rejections: Tuple[str, ...] = ()
 
 
 class ResultValidator(Protocol):
@@ -715,24 +716,19 @@ class BasicStructuralValidator:
                 expected="unique_finding_id",
             ) from exc
         suggestions = ()  # type: Tuple[Any, ...]
+        rejections = ()  # type: Tuple[str, ...]
         if "knowledge_suggestions" in raw:
-            try:
-                suggestions = parse_knowledge_suggestions(raw["knowledge_suggestions"])
-                validate_related_findings(
-                    suggestions, [item.id for item in assigned]
-                )
-            except SuggestionError as exc:
-                raise fail(
-                    "schema: knowledge suggestion is invalid",
-                    rule="knowledge_suggestion_schema",
-                    validation_kind="schema",
-                    field_path=exc.path or "knowledge_suggestions",
-                    expected="knowledge_suggestion",
-                ) from exc
+            from oar.suggestions import isolate_knowledge_suggestions
+
+            suggestions, rejections = isolate_knowledge_suggestions(
+                raw["knowledge_suggestions"],
+                finding_ids=[item.id for item in assigned],
+            )
         return ValidatedResult(
             summary=summary,
             findings=assigned,
             knowledge_suggestions=suggestions,
+            suggestion_rejections=rejections,
         )
 
 
@@ -798,6 +794,7 @@ class ReviewReport:
     knowledge_skipped: Tuple[str, ...] = ()
     knowledge_estimates: Tuple[str, ...] = ()
     knowledge_suggestions: Tuple[Any, ...] = ()
+    suggestion_rejections: Tuple[str, ...] = ()
     rule_digest: str = ""
     supplied_rule_ids: Tuple[str, ...] = ()
     diff_evidence_source: str = ""
@@ -850,6 +847,9 @@ class ReviewReport:
                 f"finding: {_escape_line(finding.severity)} {location} "
                 f"{_escape_line(finding.message)}"
             )
+            finding_id = getattr(finding, "id", "") or ""
+            if finding_id:
+                lines.append("finding_id: {0}".format(_escape_line(finding_id)))
             cited = tuple(getattr(finding, "rule_ids", ()) or ())
             if cited:
                 lines.append(
@@ -858,6 +858,13 @@ class ReviewReport:
                 )
         suggestions = tuple(getattr(self, "knowledge_suggestions", ()) or ())
         lines.append("knowledge_suggestions: {0}".format(len(suggestions)))
+        rejections = tuple(getattr(self, "suggestion_rejections", ()) or ())
+        if rejections:
+            lines.append(
+                "suggestion_rejections: {0}".format(len(rejections))
+            )
+            for item in rejections:
+                lines.append("suggestion_rejected: {0}".format(_escape_line(item)))
         for suggestion in suggestions:
             lines.append(
                 "suggestion: {0} {1} {2} {3}".format(
@@ -1539,6 +1546,9 @@ class ReviewEngine:
             coverage=result.coverage,
             knowledge_suggestions=tuple(
                 getattr(result, "knowledge_suggestions", ()) or ()
+            ),
+            suggestion_rejections=tuple(
+                getattr(result, "suggestion_rejections", ()) or ()
             ),
             duration_ms=result_ready_ms,
         )
@@ -2268,50 +2278,30 @@ class ReviewEngine:
         )
 
         parsed = []  # type: List[Any]
-        try:
-            from oar.suggestions import assign_finding_ids
+        from oar.suggestions import assign_finding_ids, isolate_knowledge_suggestions
 
+        try:
             findings = assign_finding_ids(findings)
-            if not isinstance(suggestions, tuple):
-                raise SuggestionError(
-                    "must be an array", path="knowledge_suggestions"
-                )
-            if suggestions and not isinstance(suggestions[0], KnowledgeSuggestion):
-                raw = []
-                for item in suggestions:
-                    if isinstance(item, KnowledgeSuggestion):
-                        raw.append(item.to_dict())
-                    elif isinstance(item, dict):
-                        raw.append(item)
-                    else:
-                        raise SuggestionError(
-                            "must be an object", path="knowledge_suggestions"
-                        )
-                suggestions = parse_knowledge_suggestions(raw)
-            if suggestions and not self._approved_suggestion_targets:
-                raise SuggestionError(
-                    "suggestions require an approved skill catalog",
-                    path="knowledge_suggestions",
-                )
-            finding_ids = []
-            for index, finding in enumerate(findings, start=1):
-                finding_ids.append(getattr(finding, "id", "") or "F{0}".format(index))
-            validate_related_findings(suggestions, finding_ids)
-            validate_approved_targets(
-                suggestions, self._approved_suggestion_targets
-            )
-            validate_supplied_rule_ids(suggestions, self._citable_rule_ids)
         except SuggestionError as exc:
             raise ReviewError(
-                "schema: {0}".format(exc.message),
+                "schema: finding ids are invalid",
                 stage="validate",
                 diag_extra={
                     "validation_kind": "schema",
-                    "rule": "engine_knowledge_suggestion",
-                    "field_path": exc.path or "knowledge_suggestions",
-                    "expected": "approved_skill_or_reference_id",
+                    "rule": "engine_finding_id_duplicate",
+                    "field_path": exc.path or "findings",
+                    "expected": "unique_finding_id",
                 },
             ) from exc
+        isolated, extra_rejections = isolate_knowledge_suggestions(
+            suggestions,
+            finding_ids=[getattr(item, "id", "") for item in findings],
+            approved=self._approved_suggestion_targets,
+            citable_rule_ids=self._citable_rule_ids,
+        )
+        prior = tuple(getattr(result, "suggestion_rejections", ()) or ())
+        rejections = prior + extra_rejections
+        suggestions = isolated
         for suggestion in suggestions:
             rules = derived_rule_ids(suggestion, findings)
             if rules != suggestion.rule_ids:
@@ -2332,6 +2322,7 @@ class ReviewEngine:
                 findings=tuple(findings),
                 coverage=result.coverage,
                 knowledge_suggestions=tuple(parsed),
+                suggestion_rejections=rejections,
             )
         return result
 

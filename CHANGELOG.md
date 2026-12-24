@@ -10,7 +10,8 @@ Issue #49 (parent #47): after knowledge selection, a review may emit
 structured advisory suggestions with id, action, target, related
 findings, title, proposed content and rationale. Targets are skill
 IDs and approved reference IDs. Path targets, executable assets and
-unknown IDs are isolated so otherwise valid findings stay available.
+unknown IDs are isolated so otherwise valid findings stay
+available and publishable.
 Optional `rule_ids` preserve traceability against supplied rule
 content. Suggestion labels are bilingual; finding presentation stays
 Traditional Chinese. Humans edit knowledge; OAR never writes skills.

@@ -359,6 +359,76 @@ def parse_knowledge_suggestions(raw, *, path="knowledge_suggestions"):
     return tuple(parsed)
 
 
+def _rejection_record(path, index):
+    # type: (str, int) -> str
+    field = path or "knowledge_suggestions[{0}]".format(index)
+    if len(field) > 80:
+        field = field[:80]
+    return "{0}: rejected".format(field)
+
+
+def isolate_knowledge_suggestions(
+    raw,
+    *,
+    finding_ids=None,
+    approved=None,
+    citable_rule_ids=None,
+    path="knowledge_suggestions",
+):
+    # type: (object, Optional[Iterable[str]], Optional[Mapping[str, Set[str]]], Optional[Iterable[str]], str) -> Tuple[Tuple[KnowledgeSuggestion, ...], Tuple[str, ...]]
+    """Keep valid suggestions and record bounded rejection paths.
+
+    Invalid advisory suggestions are omitted. Findings are not discarded.
+    Rejection records use field paths only; untrusted values are not echoed.
+    """
+    if raw is None or raw == () or raw == []:
+        return (), ()
+    if isinstance(raw, tuple) and all(
+        isinstance(item, KnowledgeSuggestion) for item in raw
+    ):
+        items = list(raw)
+    else:
+        items = raw
+    if not isinstance(items, list):
+        return (), ("{0}: rejected".format(path),)
+    if len(items) > MAX_KNOWLEDGE_SUGGESTIONS:
+        return (), ("{0}: rejected".format(path),)
+    accepted = []  # type: List[KnowledgeSuggestion]
+    rejections = []  # type: List[str]
+    seen_ids = set()  # type: Set[str]
+    known_findings = None if finding_ids is None else set(finding_ids)
+    known_rules = None if citable_rule_ids is None else set(citable_rule_ids)
+    for index, item in enumerate(items):
+        try:
+            if isinstance(item, KnowledgeSuggestion):
+                suggestion = item
+            else:
+                suggestion = parse_knowledge_suggestion(
+                    item, index=index, path_prefix=path
+                )
+            if suggestion.id in seen_ids:
+                raise SuggestionError(
+                    "duplicate suggestion id",
+                    path="{0}[{1}].id".format(path, index),
+                )
+            if known_findings is not None:
+                validate_related_findings((suggestion,), known_findings)
+            if approved is not None:
+                if suggestion and not approved:
+                    raise SuggestionError(
+                        "suggestions require an approved skill catalog",
+                        path="{0}[{1}].target".format(path, index),
+                    )
+                validate_approved_targets((suggestion,), approved)
+            if known_rules is not None:
+                validate_supplied_rule_ids((suggestion,), known_rules)
+            seen_ids.add(suggestion.id)
+            accepted.append(suggestion)
+        except SuggestionError as exc:
+            rejections.append(_rejection_record(exc.path, index))
+    return tuple(accepted), tuple(rejections)
+
+
 def validate_related_findings(suggestions, finding_ids):
     # type: (Sequence[KnowledgeSuggestion], Iterable[str]) -> None
     known = set(finding_ids)
@@ -467,8 +537,8 @@ def assign_finding_ids(findings):
         candidate = "F{0}".format(index)
         suffix = 1
         while candidate in used:
-            suffix += 1
             candidate = "F{0}_{1}".format(index, suffix)
+            suffix += 1
         used.add(candidate)
         assigned.append(_replace_finding_id(finding, candidate))
     return tuple(assigned)
@@ -491,6 +561,7 @@ __all__ = [
     "approved_targets_from_catalog",
     "assign_finding_ids",
     "derived_rule_ids",
+    "isolate_knowledge_suggestions",
     "parse_knowledge_suggestion",
     "parse_knowledge_suggestions",
     "parse_suggestion_target",

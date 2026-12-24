@@ -74,6 +74,7 @@ _MARKDOWN = {
     "summary_heading": "### 摘要",
     "findings_heading": "### 發現項（{count}）",
     "finding_heading": "#### {index}.",
+    "finding_id_label": "**發現項識別碼：** {id}",
     "severity_label": "**嚴重程度：** {label}",
     "location_label": "**位置：** {location}",
     "location_unlinked": "{location}（無法建立已驗證連結：{reason}）",
