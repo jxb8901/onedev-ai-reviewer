@@ -4,6 +4,30 @@ All notable changes to OneDev AI Reviewer (OAR) are documented here.
 Public entries describe synthetic/mock capabilities only; live OneDev and
 gateway contracts remain unverified until internal probes succeed.
 
+## [0.2.0.dev12] — V0.2.0 integrated regression and offline delivery
+
+Issue #50 (parent #47): integrated regression over the merged V0.2.0
+builds `0.2.0.dev1`–`0.2.0.dev11` — #30 capability probe/evidence,
+#54 bounded tool controller, #48 skill registry/catalog/manifest,
+#37 trusted profiles/instructions, #56 LLM observability, #55 skill
+retrieval, #52 rule IDs, #67 configured capability evidence, #42
+verified anchors/navigation, #49 knowledge suggestions and optional
+#43 native inline publication. Adds
+`tests/test_integrated_regression.py`: one synthetic live-CLI scenario
+for both aliases combining profile selection, mandatory/optional
+skills, explicit JSON retrieval, rule-ID validation, a knowledge
+suggestion, Traditional Chinese presentation, stderr debug telemetry
+and dry-run zero writes, plus publish with inline enabled but
+unverified falling back to exactly one summary comment. Delivery
+identity (VERSION, runtime, README, changelog, acceptance index and
+guide, packaged synthetic samples) is regression-tested. No runtime
+behavior change. #53 remains optional and is not a delivery gate.
+This is a development acceptance build, not a formal RC: RC/final
+numbering and release approval stay with human acceptance #51.
+Matching [acceptance guide](docs/acceptance/0.2.0.dev12.md). Does not
+reuse `0.2.0.dev1` through `0.2.0.dev11`. Live gateway and OneDev
+contracts are not claimed from synthetic tests.
+
 ## [0.2.0.dev11] — V0.2.0 optional native inline publication
 
 Issue #43 Phase B (parent #47): trusted
