@@ -635,8 +635,12 @@ def render_finding_location(
     )
     if url:
         # Renderer-owned destination: never interpolate model text into
-        # the URL. Link text is the escaped verified path/line.
-        return "[{0}]({1})".format(plain, url)
+        # the URL. Link text is the escaped verified path/line. The
+        # live OneDev host contract is unverified, so the summary
+        # labels the source-derived link rather than presenting it as
+        # a confirmed navigation contract.
+        link = "[{0}]({1})".format(plain, url)
+        return str(catalog["location_unverified_link"]).format(link=link)
     label = navigation_reason_label(reason or anchor.reason)
     if not label:
         return plain

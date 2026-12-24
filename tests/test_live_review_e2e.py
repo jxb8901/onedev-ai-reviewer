@@ -584,6 +584,7 @@ class LiveReviewCliE2ETests(unittest.TestCase):
         )
         self.assertIn("https://onedev.example.invalid/", content)
         self.assertIn("position=source-1.", content)
+        self.assertIn("來源推導連結，尚未實機驗證", content)
         self.assertNotIn("javascript:", content)
 
     def test_users_me_before_stale_check_advances_source_zero_post(self):

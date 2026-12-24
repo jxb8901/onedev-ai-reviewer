@@ -30,9 +30,10 @@ CLI subcommand yet (see Limitations), and no built-in live transport.
   preserves the issue description and any suggested correction.
   When a finding maps onto verified diff hunks and a trusted OneDev
   base URL is available, the location is a renderer-owned same-origin
-  blob link built from encoded verified values (#42). Otherwise the
-  finding remains with a plain path/line and a reason. Model-supplied
-  URLs are never used.
+  blob link built from encoded verified values (#42), labelled as a
+  source-derived unverified link until a human host probe. Otherwise
+  the finding remains with a plain path/line and a reason.
+  Model-supplied URLs are never used.
 - An idempotency marker (visible line plus an HTML comment):
   `oar-review:v1 source=<sha> target=<sha> digest=<…>` — the run ID
   itself is never embedded (only its digest), so a secret-bearing run

@@ -41,6 +41,7 @@ REASON_AMBIGUOUS = "ambiguous_anchor"
 REASON_UNTRUSTED_URL = "untrusted_or_missing_base_url"
 REASON_UNSAFE_PATH = "unsafe_path"
 REASON_LINK_CONTRACT = "link_contract_unverified"
+REASON_MALFORMED = "malformed_diff_hunk"
 
 _SHA_RE = re.compile(r"^[0-9a-f]{40}([0-9a-f]{24})?$")
 _HUNK_RE = re.compile(
@@ -61,6 +62,7 @@ class DiffFile:
     old_lines: Tuple[int, ...]
     new_line_text: Tuple[Tuple[int, str], ...]
     old_line_text: Tuple[Tuple[int, str], ...]
+    malformed: bool = False
 
 
 @dataclass(frozen=True)
@@ -96,7 +98,10 @@ class FindingAnchor:
 def parse_unified_diff(diff_text: str) -> Tuple[DiffFile, ...]:
     """Parse a Git unified diff into per-file hunk line maps.
 
-    Unknown or truncated fragments are skipped rather than guessed.
+    Hunk bodies are consumed before ``---`` / ``+++`` header checks so
+    source lines that begin with ``-- `` or ``++ `` stay hunk content.
+    Declared hunk old/new counts are tracked. Truncated or malformed
+    hunks mark the file unusable for anchors.
     """
     if not isinstance(diff_text, str) or not diff_text:
         return ()
@@ -104,13 +109,25 @@ def parse_unified_diff(diff_text: str) -> Tuple[DiffFile, ...]:
     current = None  # type: Optional[_FileBuilder]
     hunk_old = 0
     hunk_new = 0
+    old_left = 0
+    new_left = 0
     in_hunk = False
     line_count = 0
+
+    def close_hunk():
+        nonlocal in_hunk
+        if current is not None and in_hunk and (old_left or new_left):
+            current.malformed = True
+        in_hunk = False
+
     for raw in diff_text.splitlines():
         line_count += 1
         if line_count > MAX_HUNK_LINES:
+            if current is not None:
+                current.malformed = True
             break
         if raw.startswith("diff --git "):
+            close_hunk()
             if current is not None:
                 files.append(current.freeze())
                 if len(files) >= MAX_DIFF_FILES:
@@ -118,31 +135,57 @@ def parse_unified_diff(diff_text: str) -> Tuple[DiffFile, ...]:
                     break
             old_path, new_path = _parse_diff_git_paths(raw[11:])
             current = _FileBuilder(old_path, new_path)
-            in_hunk = False
             continue
         if current is None:
             continue
+        if in_hunk:
+            if raw.startswith("\\"):
+                continue
+            if old_left == 0 and new_left == 0:
+                in_hunk = False
+            else:
+                if not raw:
+                    current.malformed = True
+                    in_hunk = False
+                    continue
+                prefix = raw[0]
+                body = raw[1:]
+                if prefix == " " and old_left > 0 and new_left > 0:
+                    current.add_context(hunk_old, hunk_new, body)
+                    hunk_old += 1
+                    hunk_new += 1
+                    old_left -= 1
+                    new_left -= 1
+                elif prefix == "-" and old_left > 0:
+                    current.add_old(hunk_old, body)
+                    hunk_old += 1
+                    old_left -= 1
+                elif prefix == "+" and new_left > 0:
+                    current.add_new(hunk_new, body)
+                    hunk_new += 1
+                    new_left -= 1
+                else:
+                    current.malformed = True
+                    in_hunk = False
+                if in_hunk and old_left == 0 and new_left == 0:
+                    in_hunk = False
+                continue
         if raw.startswith("rename from "):
             current.old_path = _unquote_git_path(raw[12:])
             current.status = "R"
-            in_hunk = False
             continue
         if raw.startswith("rename to "):
             current.new_path = _unquote_git_path(raw[10:])
             current.status = "R"
-            in_hunk = False
             continue
         if raw.startswith("deleted file mode "):
             current.status = "D"
-            in_hunk = False
             continue
         if raw.startswith("new file mode "):
             current.status = "A"
-            in_hunk = False
             continue
         if raw.startswith("Binary files ") or raw.startswith("GIT binary patch"):
             current.binary = True
-            in_hunk = False
             continue
         if raw.startswith("--- "):
             path = _strip_ab_prefix(_unquote_git_path(raw[4:]))
@@ -150,7 +193,6 @@ def parse_unified_diff(diff_text: str) -> Tuple[DiffFile, ...]:
                 current.old_path = path
             elif path == "/dev/null":
                 current.status = "A"
-            in_hunk = False
             continue
         if raw.startswith("+++ "):
             path = _strip_ab_prefix(_unquote_git_path(raw[4:]))
@@ -158,38 +200,16 @@ def parse_unified_diff(diff_text: str) -> Tuple[DiffFile, ...]:
                 current.new_path = path
             elif path == "/dev/null":
                 current.status = "D"
-            in_hunk = False
             continue
         match = _HUNK_RE.match(raw)
         if match:
             hunk_old = int(match.group(1))
             hunk_new = int(match.group(3))
+            old_left = int(match.group(2)) if match.group(2) is not None else 1
+            new_left = int(match.group(4)) if match.group(4) is not None else 1
             in_hunk = True
             continue
-        if not in_hunk:
-            continue
-        if raw.startswith("\\"):
-            continue
-        if not raw:
-            # Empty context line; Git still prefixes a space, but tolerate.
-            current.add_context(hunk_old, hunk_new, "")
-            hunk_old += 1
-            hunk_new += 1
-            continue
-        prefix = raw[0]
-        body = raw[1:]
-        if prefix == " ":
-            current.add_context(hunk_old, hunk_new, body)
-            hunk_old += 1
-            hunk_new += 1
-        elif prefix == "-":
-            current.add_old(hunk_old, body)
-            hunk_old += 1
-        elif prefix == "+":
-            current.add_new(hunk_new, body)
-            hunk_new += 1
-        else:
-            in_hunk = False
+    close_hunk()
     if current is not None and len(files) < MAX_DIFF_FILES:
         files.append(current.freeze())
     return tuple(files)
@@ -271,6 +291,17 @@ def locate_finding(
             )
     item = matches[0]
     display_path = item.new_path if item.status != "D" else (item.old_path or item.new_path)
+    if item.malformed:
+        return FindingAnchor(
+            path=display_path,
+            start_line=start,
+            end_line=end,
+            side="",
+            commit_sha="",
+            anchored=False,
+            reason=REASON_MALFORMED,
+            display_path=display_path,
+        )
     if item.binary:
         return FindingAnchor(
             path=display_path,
@@ -310,22 +341,40 @@ def locate_finding(
         )
     new_ok = _range_covered(start, end, item.new_lines)
     old_ok = _range_covered(start, end, item.old_lines)
-    # Deleted files only exist on the old side. Added files only on new.
+    # Live wire findings have no side field. Source-side contract:
+    # interpret the finding line as the new/source file unless the
+    # path is a verified deletion. Old-side anchors are used only for
+    # that deletion. Modified-file old-only or conflicting side/text
+    # matches stay unanchored.
     if item.status == "D":
-        new_ok = False
-    if item.status == "A":
-        old_ok = False
-    if new_ok and old_ok:
-        # Context lines exist on both sides. Prefer the immutable source
-        # commit (new side) for merge-base-to-source review.
-        if item.status == "D":
-            chosen = SIDE_OLD
-        else:
-            chosen = SIDE_NEW
+        if not old_ok:
+            return FindingAnchor(
+                path=display_path,
+                start_line=start,
+                end_line=end,
+                side="",
+                commit_sha="",
+                anchored=False,
+                reason=REASON_OUT_OF_RANGE,
+                display_path=display_path,
+            )
+        chosen = SIDE_OLD
     elif new_ok:
+        # Source-side contract: a verified new-side line is the live
+        # finding location even if the same number also appears on the
+        # old side with different text.
         chosen = SIDE_NEW
     elif old_ok:
-        chosen = SIDE_OLD
+        return FindingAnchor(
+            path=display_path,
+            start_line=start,
+            end_line=end,
+            side="",
+            commit_sha="",
+            anchored=False,
+            reason=REASON_AMBIGUOUS,
+            display_path=display_path,
+        )
     else:
         return FindingAnchor(
             path=display_path,
@@ -421,6 +470,7 @@ def navigation_reason_label(reason: str) -> str:
         REASON_UNTRUSTED_URL: "未設定受信任的 OneDev 位址",
         REASON_UNSAFE_PATH: "路徑未通過安全檢查",
         REASON_LINK_CONTRACT: "連結格式尚未經實機驗證",
+        REASON_MALFORMED: "差異區塊不完整或格式無效",
     }
     if not reason:
         return ""
@@ -634,6 +684,7 @@ class _FileBuilder(object):
         self.new_path = new_path
         self.status = "M"
         self.binary = False
+        self.malformed = False
         self._new_lines = []  # type: List[int]
         self._old_lines = []  # type: List[int]
         self._new_text = {}  # type: Dict[int, str]
@@ -667,6 +718,7 @@ class _FileBuilder(object):
             old_lines=tuple(self._old_lines),
             new_line_text=tuple(sorted(self._new_text.items())),
             old_line_text=tuple(sorted(self._old_text.items())),
+            malformed=self.malformed,
         )
 
 
@@ -676,6 +728,7 @@ __all__ = [
     "REASON_AMBIGUOUS",
     "REASON_BINARY",
     "REASON_LINK_CONTRACT",
+    "REASON_MALFORMED",
     "REASON_NO_DIFF",
     "REASON_NO_LINE",
     "REASON_OUT_OF_RANGE",

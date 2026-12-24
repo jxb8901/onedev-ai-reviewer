@@ -86,7 +86,7 @@ class DiffParseAndAnchorTests(unittest.TestCase):
         self.assertIn("position=source-2.1-2.", url)
         self.assertNotIn("evil", url)
 
-    def test_deleted_line_maps_to_old_side_merge_base(self):
+    def test_modified_file_deleted_line_is_ambiguous_without_side(self):
         diff = (
             "diff --git a/app.py b/app.py\n"
             "--- a/app.py\n"
@@ -102,9 +102,75 @@ class DiffParseAndAnchorTests(unittest.TestCase):
             source_sha=SRC,
             merge_base_sha=BASE,
         )
+        self.assertFalse(anchor.anchored)
+        self.assertEqual(anchor.reason, "ambiguous_anchor")
+        self.assertEqual(anchor.plain_location(), "app.py:2")
+
+    def test_deleted_file_maps_to_old_side_merge_base(self):
+        diff = (
+            "diff --git a/gone.py b/gone.py\n"
+            "deleted file mode 100644\n"
+            "--- a/gone.py\n"
+            "+++ /dev/null\n"
+            "@@ -1 +0,0 @@\n"
+            "-gone\n"
+        )
+        anchor = locate_finding(
+            path="gone.py",
+            line=1,
+            diff_text=diff,
+            source_sha=SRC,
+            merge_base_sha=BASE,
+        )
         self.assertTrue(anchor.anchored)
         self.assertEqual(anchor.side, SIDE_OLD)
         self.assertEqual(anchor.commit_sha, BASE)
+
+    def test_hunk_body_keeps_source_lines_starting_with_minus_or_plus(self):
+        diff = (
+            "diff --git a/query.sql b/query.sql\n"
+            "--- a/query.sql\n"
+            "+++ b/query.sql\n"
+            "@@ -1,2 +1,2 @@\n"
+            "--- old comment\n"
+            "+++ new comment\n"
+            " SELECT 1;\n"
+        )
+        files = parse_unified_diff(diff)
+        self.assertEqual(len(files), 1)
+        self.assertEqual(files[0].new_path, "query.sql")
+        self.assertFalse(files[0].malformed)
+        self.assertEqual(dict(files[0].old_line_text).get(1), "-- old comment")
+        self.assertEqual(dict(files[0].new_line_text).get(1), "++ new comment")
+        anchor = locate_finding(
+            path="query.sql",
+            line=1,
+            diff_files=files,
+            source_sha=SRC,
+            merge_base_sha=BASE,
+        )
+        self.assertTrue(anchor.anchored)
+        self.assertEqual(anchor.side, SIDE_NEW)
+
+    def test_truncated_hunk_is_rejected(self):
+        diff = (
+            "diff --git a/app.py b/app.py\n"
+            "--- a/app.py\n"
+            "+++ b/app.py\n"
+            "@@ -1,2 +1,2 @@\n"
+            " keep\n"
+        )
+        files = parse_unified_diff(diff)
+        self.assertTrue(files[0].malformed)
+        anchor = locate_finding(
+            path="app.py",
+            line=1,
+            diff_files=files,
+            source_sha=SRC,
+            merge_base_sha=BASE,
+        )
+        self.assertFalse(anchor.anchored)
+        self.assertEqual(anchor.reason, "malformed_diff_hunk")
 
     def test_out_of_range_and_wrong_path_keep_plain_reason(self):
         diff = (
@@ -420,6 +486,7 @@ class SummaryNavigationTests(unittest.TestCase):
             text,
         )
         self.assertIn("需要修改", text)
+        self.assertIn("來源推導連結，尚未實機驗證", text)
         self.assertNotIn("javascript:", text)
 
     def test_fallback_keeps_finding_and_plain_location_with_reason(self):
