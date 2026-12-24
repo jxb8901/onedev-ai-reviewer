@@ -26,7 +26,7 @@ import re
 import stat
 from oar.compat import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
 
 from oar.knowledge import (
     ContextBudget,
@@ -65,16 +65,22 @@ __all__ = [
     "SkillSpec",
     "SkillToolResult",
     "SKILL_TOOL_SYSTEM_INSTRUCTION",
+    "SUPPLIED_RULES_ITEM_NAME",
     "build_skill_catalog",
     "build_skill_tool_registry",
+    "collect_supplied_rules",
     "manifest_to_summary",
+    "skill_manifest_of",
     "skill_provider_from",
+    "supplied_rules_item",
     "finalize_skill_supplies",
     "reconcile_fitted_knowledge",
+    "validate_rule_id",
     "validate_skill_id",
 ]
 
 CATALOG_ITEM_NAME = "skills/catalog.json"
+SUPPLIED_RULES_ITEM_NAME = "rules/supplied.json"
 MAX_CATALOG_SKILLS = 64
 MAX_SKILL_JSON_BYTES = 16 * 1024
 MAX_TAGS = 16
@@ -132,7 +138,7 @@ def validate_skill_id(value, *, what="skill id"):
     return value
 
 
-def _validate_rule_id(value):
+def validate_rule_id(value):
     # type: (object) -> str
     if not isinstance(value, str) or not _ID_RE.fullmatch(value):
         raise SkillError(
@@ -140,6 +146,11 @@ def _validate_rule_id(value):
             stage="validate_id",
         )
     return value
+
+
+def _validate_rule_id(value):
+    # type: (object) -> str
+    return validate_rule_id(value)
 
 
 def _bounded_text(value, *, what, limit, allow_empty=False):
@@ -475,6 +486,7 @@ class SkillManifest:
     prompt_bytes: Optional[int] = None
     match_optional: bool = True
     tool_results: Tuple[SkillToolResult, ...] = ()
+    rule_digest: str = ""
 
     def to_public_dict(self):
         # type: () -> Dict[str, Any]
@@ -485,6 +497,7 @@ class SkillManifest:
             "selected": [item.to_public_dict() for item in self.selected],
             "skipped": [item.to_public_dict() for item in self.skipped],
             "content_digest": self.content_digest,
+            "rule_digest": self.rule_digest,
             "estimated_tokens": self.estimated_tokens,
             "available_bytes": self.available_bytes,
             "output_reserve_tokens": self.output_reserve_tokens,
@@ -1088,6 +1101,7 @@ def manifest_to_summary(manifest):
         "selected_count={0}".format(len(manifest.selected)),
         "skipped_count={0}".format(len(manifest.skipped)),
         "content_digest={0}".format(manifest.content_digest),
+        "rule_digest={0}".format(manifest.rule_digest),
         "estimated_tokens={0}".format(manifest.estimated_tokens),
         "available_bytes={0}".format(manifest.available_bytes),
         "prompt_bytes={0}".format(manifest.prompt_bytes),
@@ -1609,6 +1623,8 @@ class SkillKnowledgeProvider:
             match_optional=self.spec.match_optional,
             tool_results=tuple(self._tool_results),
         )
+        _records, _citable, rule_digest = collect_supplied_rules(items, manifest)
+        manifest.rule_digest = rule_digest
         self._items = items
         self._last_manifest = manifest
         return items, manifest
@@ -2249,6 +2265,10 @@ class SkillKnowledgeProvider:
         self._last_manifest.content_digest = digest_knowledge(self._items)
         self._last_manifest.estimated_tokens += nbytes
         self._last_manifest.tool_results = tuple(self._tool_results)
+        _records, _citable, rule_digest = collect_supplied_rules(
+            self._items, self._last_manifest
+        )
+        self._last_manifest.rule_digest = rule_digest
         return selection
 
 
@@ -2407,6 +2427,7 @@ def _merge_skill_manifests(first, second):
         prompt_bytes=second.prompt_bytes,
         match_optional=first.match_optional,
         tool_results=tuple(first.tool_results) + tuple(second.tool_results),
+        rule_digest=second.rule_digest or first.rule_digest,
     )
 
 
@@ -2504,6 +2525,11 @@ class CombinedKnowledgeProvider:
             skipped=tuple(skipped),
             content_digest=digest_knowledge(items),
         )
+        if skill_manifest is not None:
+            _records, _citable, rule_digest = collect_supplied_rules(
+                items, manifest
+            )
+            skill_manifest.rule_digest = rule_digest
         if self.skills is not None and skill_manifest is not None:
             # Align the skill provider with the merged run manifest so
             # later retrieval records supplies against every loaded path.
@@ -2599,3 +2625,107 @@ class CombinedKnowledgeProvider:
         if self.skills is not None:
             self.skills.abort_pending_supplies()
             self.sync_from_skills()
+
+
+def skill_manifest_of(manifest):
+    # type: (object) -> Optional[SkillManifest]
+    if manifest is None:
+        return None
+    if isinstance(manifest, SkillManifest):
+        return manifest
+    skills = getattr(manifest, "skills", None)
+    if isinstance(skills, SkillManifest):
+        return skills
+    return None
+
+
+def _skill_md_item_name(skill_id):
+    # type: (str) -> str
+    return _item_name(skill_id, SKILL_MD_NAME)
+
+
+def collect_supplied_rules(knowledge, manifest):
+    # type: (Sequence[KnowledgeItem], object) -> Tuple[Tuple[Dict[str, str], ...], FrozenSet[str], str]
+    """Digest exact supplied skill/reference bodies that carry rule IDs.
+
+    Catalog metadata is not supply. A rule is citable when a skill or
+    reference body that carries that rule ID is among the supplied
+    knowledge items, including content committed after a delivered
+    retrieval.
+    """
+    skill_manifest = skill_manifest_of(manifest)
+    empty_digest = hashlib.sha256(b"[]").hexdigest()
+    if skill_manifest is None:
+        return (), frozenset(), empty_digest
+    items = {}  # type: Dict[str, KnowledgeItem]
+    for item in knowledge:
+        if isinstance(item, KnowledgeItem) and isinstance(item.name, str):
+            items[item.name] = item
+    records = []  # type: List[Dict[str, str]]
+    citable = set()  # type: Set[str]
+    for sel in skill_manifest.selected:
+        if not sel.skill_id or not sel.rule_ids:
+            continue
+        item = items.get(sel.path)
+        if item is None:
+            continue
+        digest = hashlib.sha256(item.content.encode("utf-8")).hexdigest()
+        if sel.sha256 and digest != sel.sha256:
+            raise SkillError(
+                "supplied skill content digest does not match the manifest",
+                stage="skills",
+                path=sel.path,
+            )
+        for rule_id in sel.rule_ids:
+            validate_rule_id(rule_id)
+            records.append(
+                {
+                    "rule_id": rule_id,
+                    "skill_id": sel.skill_id,
+                    "reference_id": sel.reference_id or "",
+                    "path": sel.path,
+                    "sha256": digest,
+                }
+            )
+            citable.add(rule_id)
+    records.sort(
+        key=lambda row: (
+            row["rule_id"],
+            row["skill_id"],
+            row["reference_id"],
+            row["path"],
+        )
+    )
+    payload = json.dumps(
+        records, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    )
+    digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    return tuple(records), frozenset(citable), digest
+
+
+def supplied_rules_item(knowledge, manifest):
+    # type: (Sequence[KnowledgeItem], object) -> Optional[KnowledgeItem]
+    """Mandatory model-facing list of actually supplied, citable rules."""
+    if skill_manifest_of(manifest) is None:
+        return None
+    records, citable, digest = collect_supplied_rules(knowledge, manifest)
+    payload = {
+        "citable_rule_ids": sorted(citable),
+        "rule_digest": digest,
+        "supplied": list(records),
+        "coverage_note": (
+            "Supplied rule content is coverage evidence only. It is not "
+            "proof of model reasoning or compliance. Cite a rule_id only "
+            "when it is listed in citable_rule_ids. Catalog metadata is "
+            "not supply. Omit rule_ids for generic findings."
+        ),
+        "supply_note": (
+            "Only initially loaded or delivered skill and reference "
+            "content is supply. Denied or undelivered retrieval is not "
+            "citable."
+        ),
+    }
+    content = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+    return KnowledgeItem(
+        name=SUPPLIED_RULES_ITEM_NAME, content=content, mandatory=True
+    )

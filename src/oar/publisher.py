@@ -723,9 +723,27 @@ def render_markdown(
             "",
             str(catalog["location_label"]).format(location=location),
             "",
-            str(catalog["evidence_label"]),
-            "",
         ]
+        cited = tuple(getattr(finding, "rule_ids", ()) or ())
+        if cited:
+            rendered_rules = ", ".join(
+                esc(rule_id, 64) for rule_id in cited if isinstance(rule_id, str)
+            )
+            if rendered_rules:
+                block.extend(
+                    [
+                        str(catalog["rule_refs_label"]).format(
+                            rules=rendered_rules
+                        ),
+                        "",
+                    ]
+                )
+        block.extend(
+            [
+                str(catalog["evidence_label"]),
+                "",
+            ]
+        )
         if evidence:
             block.extend(evidence.split("\n"))
         else:

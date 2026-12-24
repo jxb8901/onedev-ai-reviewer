@@ -23,3 +23,8 @@ PYTHONPATH=src python3 -m oar skill-load \
   --optional python-style \
   --changed-path app.py
 ```
+
+Sample `skill.json` files declare stable synthetic `rule_ids`
+(`syn-bounds`, `syn-style`). Finding citations may use those IDs only
+when the corresponding skill body was supplied.
+```

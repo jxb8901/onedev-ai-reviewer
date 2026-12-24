@@ -34,7 +34,7 @@ import time
 from oar.compat import dataclass, field
 from enum import Enum
 from oar.compat import Protocol
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 from oar.diagnostics import (
     CommitIdentity,
@@ -100,6 +100,9 @@ _SHA_RE = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 _SEVERITIES = frozenset({"critical", "major", "minor", "info"})
 _RESULT_KEYS = frozenset({"version", "summary", "coverage", "findings"})
 _FINDING_KEYS = frozenset({"severity", "path", "line", "message", "evidence"})
+_FINDING_OPTIONAL_KEYS = frozenset({"rule_ids"})
+_RULE_ID_RE = re.compile(r"^[a-z][a-z0-9_-]{0,63}$")
+MAX_FINDING_RULE_IDS = 32
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 
@@ -255,6 +258,7 @@ class Finding:
     line: Optional[int]
     message: str = field(repr=False)
     evidence: str = field(repr=False)
+    rule_ids: Tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -520,11 +524,16 @@ class BasicStructuralValidator:
         findings = []  # type: List[Finding]
         for index, item in enumerate(findings_raw):
             prefix = "findings[{0}]".format(index)
-            if not isinstance(item, dict) or set(item) != _FINDING_KEYS:
+            allowed_keys = _FINDING_KEYS | _FINDING_OPTIONAL_KEYS
+            if (
+                not isinstance(item, dict)
+                or not _FINDING_KEYS.issubset(item)
+                or set(item) - allowed_keys
+            ):
                 extra_n = None  # type: Optional[int]
                 missing_n = None  # type: Optional[int]
                 if isinstance(item, dict):
-                    extra_n = len(set(item) - _FINDING_KEYS)
+                    extra_n = len(set(item) - allowed_keys)
                     missing_n = len(_FINDING_KEYS - set(item))
                 raise fail(
                     "schema: each finding needs "
@@ -608,7 +617,56 @@ class BasicStructuralValidator:
                             len(text) if isinstance(text, str) else None
                         ),
                     )
-            findings.append(Finding(severity, path, line, message, evidence))
+            rule_ids = ()  # type: Tuple[str, ...]
+            if "rule_ids" in item:
+                raw_rules = item["rule_ids"]
+                if (
+                    not isinstance(raw_rules, list)
+                    or len(raw_rules) > MAX_FINDING_RULE_IDS
+                ):
+                    raise fail(
+                        "schema: finding rule_ids must be a bounded list",
+                        rule="finding_rule_ids_list",
+                        validation_kind="schema",
+                        field_path="{0}.rule_ids".format(prefix),
+                        expected="array:len<=0..{0}".format(MAX_FINDING_RULE_IDS),
+                        actual=raw_rules,
+                    )
+                parsed_rules = []  # type: List[str]
+                seen_rules = set()  # type: set
+                for rule_index, rule_id in enumerate(raw_rules):
+                    rule_path = "{0}.rule_ids[{1}]".format(prefix, rule_index)
+                    if (
+                        not isinstance(rule_id, str)
+                        or _RULE_ID_RE.fullmatch(rule_id) is None
+                    ):
+                        raise fail(
+                            "schema: finding rule id is invalid",
+                            rule="finding_rule_id_format",
+                            validation_kind="schema",
+                            field_path=rule_path,
+                            expected="rule_id",
+                            actual_type=_json_type_name(rule_id),
+                            actual_count=(
+                                len(rule_id) if isinstance(rule_id, str) else None
+                            ),
+                        )
+                    if rule_id in seen_rules:
+                        raise fail(
+                            "schema: finding rule_ids contain a duplicate",
+                            rule="finding_rule_id_duplicate",
+                            validation_kind="schema",
+                            field_path=rule_path,
+                            expected="unique_rule_id",
+                            actual_type="str",
+                            actual_count=len(rule_id),
+                        )
+                    seen_rules.add(rule_id)
+                    parsed_rules.append(rule_id)
+                rule_ids = tuple(parsed_rules)
+            findings.append(
+                Finding(severity, path, line, message, evidence, rule_ids)
+            )
         return ValidatedResult(summary=summary, findings=tuple(findings))
 
 
@@ -673,6 +731,8 @@ class ReviewReport:
     knowledge_digest: str = ""
     knowledge_skipped: Tuple[str, ...] = ()
     knowledge_estimates: Tuple[str, ...] = ()
+    rule_digest: str = ""
+    supplied_rule_ids: Tuple[str, ...] = ()
     diff_evidence_source: str = ""
     published: bool = False
     publish_receipt_id: str = ""
@@ -720,6 +780,12 @@ class ReviewReport:
                 f"finding: {_escape_line(finding.severity)} {location} "
                 f"{_escape_line(finding.message)}"
             )
+            cited = tuple(getattr(finding, "rule_ids", ()) or ())
+            if cited:
+                lines.append(
+                    "finding_rules: "
+                    + ",".join(_escape_line(rule_id) for rule_id in cited)
+                )
         return "\n".join(lines) + "\n"
 
     def render_diagnostics(self) -> str:
@@ -769,7 +835,13 @@ _SYSTEM_PROMPT = (
     "string, \"coverage\": \"complete\" or \"incomplete\", \"findings\": "
     "[{\"severity\": \"critical|major|minor|info\", \"path\": changed "
     "path, \"line\": positive integer or null, \"message\": string, "
-    "\"evidence\": string}]}. Report coverage incomplete rather than "
+    "\"evidence\": string, \"rule_ids\": optional array of supplied "
+    "operator rule IDs}]}. Optional rule_ids may cite only rule IDs "
+    "whose exact skill or reference content was supplied; catalog "
+    "metadata alone is not supply. Omit rule_ids for generic findings "
+    "and do not invent citations or force a mapping. Supplied rules "
+    "are coverage evidence, not proof of reasoning or compliance. "
+    "Report coverage incomplete rather than "
     "guessing when the diff or requirements are insufficient."
 )
 
@@ -987,6 +1059,9 @@ class ReviewEngine:
         self._safety_margin_ratio = safety_margin_ratio
         self._last_budget = None  # type: Optional[Any]
         self._last_mandatory_estimate = None  # type: Optional[int]
+        self._citable_rule_ids = frozenset()  # type: Any
+        self._rule_digest = ""
+        self._supplied_rule_ids = ()  # type: Tuple[str, ...]
         self._debug = bool(debug)
         if extra_system is None:
             extra_system = ""
@@ -1041,6 +1116,9 @@ class ReviewEngine:
         self._last_budget = None
         self._last_mandatory_estimate = None
         self._pruned_optional = False
+        self._citable_rule_ids = frozenset()
+        self._rule_digest = ""
+        self._supplied_rule_ids = ()
         telemetry = self._telemetry
         if telemetry is None:
             from oar.telemetry import TelemetrySession, unknown_capability
@@ -1188,6 +1266,9 @@ class ReviewEngine:
                     stage="publish",
                 )
             knowledge = self._load_knowledge(review)
+            knowledge, bound_skips = self._prune_optional_for_fixed_bounds(
+                knowledge
+            )
             knowledge, trimmed_skips = self._fit_optional_knowledge(
                 review, knowledge, limit
             )
@@ -1195,6 +1276,17 @@ class ReviewEngine:
 
             reconcile_fitted_knowledge(
                 self._knowledge, tuple(item.name for item in knowledge)
+            )
+            knowledge, trimmed_skips = self._attach_supplied_rules(
+                review, knowledge, limit, bound_skips + trimmed_skips
+            )
+            reconcile_fitted_knowledge(
+                self._knowledge,
+                tuple(
+                    item.name
+                    for item in knowledge
+                    if item.name != "rules/supplied.json"
+                ),
             )
             self._pruned_optional = bool(trimmed_skips)
             skipped, estimates = self._knowledge_skip_attribution(
@@ -1205,6 +1297,8 @@ class ReviewEngine:
                 knowledge_digest=digest_knowledge(knowledge),
                 knowledge_skipped=skipped,
                 knowledge_estimates=estimates,
+                rule_digest=self._rule_digest,
+                supplied_rule_ids=self._supplied_rule_ids,
             )
             session.add_redaction_context(
                 prompts=tuple(k.content for k in knowledge)
@@ -1285,6 +1379,11 @@ class ReviewEngine:
                 "llm", ExecutionStatus.COMPLETED, message="response received",
                 request_id=attribution.get("request_id", ""),
                 actual_model=attribution.get("actual_model", ""),
+            )
+            self._refresh_citable_rules(knowledge)
+            attribution.update(
+                rule_digest=self._rule_digest,
+                supplied_rule_ids=self._supplied_rule_ids,
             )
             result = self._validate(response, review)
             run_telemetry = getattr(self, "_run_telemetry", None)
@@ -1957,6 +2056,70 @@ class ReviewEngine:
                         "actual_type": "Finding",
                     },
                 )
+            rule_ids = getattr(finding, "rule_ids", ())
+            if rule_ids is None:
+                rule_ids = ()
+            if (
+                not isinstance(rule_ids, tuple)
+                or len(rule_ids) > MAX_FINDING_RULE_IDS
+            ):
+                raise ReviewError(
+                    "schema: validated finding rule_ids are malformed",
+                    stage="validate",
+                    diag_extra={
+                        "validation_kind": "schema",
+                        "rule": "engine_finding_rule_ids",
+                        "field_path": "{0}.rule_ids".format(prefix),
+                        "expected": "tuple_of_rule_ids",
+                        "actual_type": _json_type_name(rule_ids),
+                    },
+                )
+            seen_rules = set()  # type: set
+            for rule_index, rule_id in enumerate(rule_ids):
+                rule_path = "{0}.rule_ids[{1}]".format(prefix, rule_index)
+                if (
+                    not isinstance(rule_id, str)
+                    or _RULE_ID_RE.fullmatch(rule_id) is None
+                ):
+                    raise ReviewError(
+                        "schema: validated finding rule id is invalid",
+                        stage="validate",
+                        diag_extra={
+                            "validation_kind": "schema",
+                            "rule": "engine_finding_rule_id_format",
+                            "field_path": rule_path,
+                            "expected": "rule_id",
+                            "actual_type": _json_type_name(rule_id),
+                        },
+                    )
+                if rule_id in seen_rules:
+                    raise ReviewError(
+                        "schema: validated finding rule_ids contain a duplicate",
+                        stage="validate",
+                        diag_extra={
+                            "validation_kind": "schema",
+                            "rule": "engine_finding_rule_id_duplicate",
+                            "field_path": rule_path,
+                            "expected": "unique_rule_id",
+                            "actual_type": "str",
+                            "actual_count": len(rule_id),
+                        },
+                    )
+                seen_rules.add(rule_id)
+                if rule_id not in self._citable_rule_ids:
+                    raise ReviewError(
+                        "finding_evidence: finding rule id was not in supplied "
+                        "skill or reference content",
+                        stage="validate",
+                        diag_extra={
+                            "validation_kind": "finding_evidence",
+                            "rule": "engine_finding_rule_id_supplied",
+                            "field_path": rule_path,
+                            "expected": "supplied_rule_id",
+                            "actual_type": "str",
+                            "actual_count": len(rule_id),
+                        },
+                    )
         return result
 
     def _publish(self, review, report, session, started, finish) -> ReviewReport:
@@ -2268,7 +2431,9 @@ class ReviewEngine:
         try:
             raw = self._knowledge.load(review)
             items = tuple(raw)
-            if len(items) > MAX_KNOWLEDGE_ITEMS:
+            if len(items) > MAX_KNOWLEDGE_ITEMS and all(
+                getattr(item, "mandatory", False) for item in items
+            ):
                 raise ReviewError(
                     "fixed_input_bound: knowledge item count exceeds the "
                     "review bound (actual_count={0} limit_count={1})".format(
@@ -2365,7 +2530,7 @@ class ReviewEngine:
                 ) from exc
             # Includes encoding failures (surrogates) during processing.
             raise self._normalize(exc, stage="knowledge") from exc
-        if total > MAX_KNOWLEDGE_BYTES:
+        if total > MAX_KNOWLEDGE_BYTES and all(item.mandatory for item in items):
             raise ReviewError(
                 "fixed_input_bound: knowledge exceeds the review bound; "
                 "not truncated (actual_bytes={0} limit_bytes={1})".format(
@@ -2436,12 +2601,8 @@ class ReviewEngine:
                 **self._context_kwargs()
             ):
                 break
-            drop_idx = None
-            for i in range(len(items) - 1, -1, -1):
-                if not items[i].mandatory:
-                    drop_idx = i
-                    break
-            if drop_idx is None:
+            dropped = self._drop_trailing_optional_unit(items)
+            if not dropped:
                 # Remaining items are all mandatory at this point.
                 self._record_budget_plan(
                     size,
@@ -2457,9 +2618,299 @@ class ReviewEngine:
                     status=ExecutionStatus.INCOMPLETE,
                     diag_extra={"bound_kind": "adaptive_budget"},
                 )
-            dropped = items.pop(drop_idx)
-            trimmed.append("{0}:budget".format(dropped.name))
+            for item in dropped:
+                trimmed.append("{0}:budget".format(item.name))
+            self._reconcile_manifest_after_prune(
+                tuple(item.name for item in dropped), tuple(items)
+            )
         return tuple(items), tuple(trimmed)
+
+    def _skill_id_from_item_name(self, name):
+        # type: (str) -> str
+        if not isinstance(name, str) or not name.startswith("skill/"):
+            return ""
+        parts = name.split("/")
+        if len(parts) < 3:
+            return ""
+        return parts[1]
+
+    def _drop_trailing_optional_unit(self, items):
+        # type: (List[KnowledgeItem]) -> Tuple[KnowledgeItem, ...]
+        """Drop one optional unit. Skill bodies and required refs drop together."""
+        drop_idx = None
+        for i in range(len(items) - 1, -1, -1):
+            if not items[i].mandatory:
+                drop_idx = i
+                break
+        if drop_idx is None:
+            return ()
+        skill_id = self._skill_id_from_item_name(items[drop_idx].name)
+        if not skill_id:
+            return (items.pop(drop_idx),)
+        dropped = tuple(
+            item
+            for item in items
+            if (not item.mandatory)
+            and self._skill_id_from_item_name(item.name) == skill_id
+        )
+        items[:] = [
+            item
+            for item in items
+            if item.mandatory
+            or self._skill_id_from_item_name(item.name) != skill_id
+        ]
+        return dropped
+
+    def _knowledge_payload_bytes(self, items):
+        # type: (Sequence[KnowledgeItem],) -> int
+        total = 0
+        for item in items:
+            total += len(item.name.encode("utf-8"))
+            total += len(item.content.encode("utf-8"))
+        return total
+
+    def _raise_fixed_bound(self, items):
+        # type: (Sequence[KnowledgeItem],) -> None
+        if len(items) > MAX_KNOWLEDGE_ITEMS:
+            raise ReviewError(
+                "fixed_input_bound: knowledge item count exceeds the "
+                "review bound (actual_count={0} limit_count={1})".format(
+                    len(items), MAX_KNOWLEDGE_ITEMS
+                ),
+                stage="knowledge",
+                status=ExecutionStatus.INCOMPLETE,
+                diag_extra={
+                    "bound_kind": "fixed_input",
+                    "bound_name": "knowledge_items",
+                    "actual_count": len(items),
+                    "limit_count": MAX_KNOWLEDGE_ITEMS,
+                },
+            )
+        total = self._knowledge_payload_bytes(items)
+        if total > MAX_KNOWLEDGE_BYTES:
+            raise ReviewError(
+                "fixed_input_bound: knowledge exceeds the review bound; "
+                "not truncated (actual_bytes={0} limit_bytes={1})".format(
+                    total, MAX_KNOWLEDGE_BYTES
+                ),
+                stage="knowledge",
+                status=ExecutionStatus.INCOMPLETE,
+                diag_extra={
+                    "bound_kind": "fixed_input",
+                    "bound_name": "knowledge_bytes",
+                    "actual_bytes": total,
+                    "limit_bytes": MAX_KNOWLEDGE_BYTES,
+                },
+            )
+
+    def _prune_optional_for_fixed_bounds(self, knowledge):
+        # type: (Tuple[KnowledgeItem, ...]) -> Tuple[Tuple[KnowledgeItem, ...], Tuple[str, ...]]
+        items = list(knowledge)
+        skips = []  # type: List[str]
+        while (
+            len(items) > MAX_KNOWLEDGE_ITEMS
+            or self._knowledge_payload_bytes(items) > MAX_KNOWLEDGE_BYTES
+        ):
+            dropped = self._drop_trailing_optional_unit(items)
+            if not dropped:
+                self._raise_fixed_bound(items)
+            for item in dropped:
+                skips.append("{0}:budget".format(item.name))
+            self._reconcile_manifest_after_prune(
+                tuple(item.name for item in dropped), tuple(items)
+            )
+        return tuple(items), tuple(skips)
+
+    def _reconcile_manifest_after_prune(self, dropped_names, remaining):
+        # type: (Tuple[str, ...], Tuple[KnowledgeItem, ...]) -> None
+        manifest = getattr(self._knowledge, "last_manifest", None)
+        if manifest is None or not dropped_names:
+            return
+        dropped = set(dropped_names)
+        remaining_names = set(item.name for item in remaining)
+        try:
+            from oar.skills import SkillManifest, SkillSkip, skill_manifest_of
+        except Exception:
+            return
+        skill_manifest = skill_manifest_of(manifest)
+        if skill_manifest is None:
+            return
+        kept = []
+        skipped = list(skill_manifest.skipped)
+        already = set(
+            (skip.path, skip.reason) for skip in skipped
+        )
+        for sel in skill_manifest.selected:
+            if sel.path in dropped or (
+                sel.skill_id and sel.path not in remaining_names
+            ):
+                key = (sel.path, "budget")
+                if key not in already:
+                    skipped.append(
+                        SkillSkip(
+                            skill_id=sel.skill_id,
+                            reference_id=sel.reference_id,
+                            path=sel.path,
+                            reason="budget",
+                            estimated_bytes=sel.byte_length,
+                            mandatory=sel.mandatory,
+                        )
+                    )
+                    already.add(key)
+                continue
+            kept.append(sel)
+        skill_manifest.selected = tuple(kept)
+        skill_manifest.skipped = tuple(skipped)
+        skill_items = tuple(
+            item
+            for item in remaining
+            if item.name == "skills/catalog.json" or item.name.startswith("skill/")
+        )
+        skill_manifest.content_digest = digest_knowledge(skill_items)
+        try:
+            from oar.skills import collect_supplied_rules
+
+            _records, _citable, rule_digest = collect_supplied_rules(
+                remaining, skill_manifest
+            )
+            skill_manifest.rule_digest = rule_digest
+        except Exception:
+            pass
+        if isinstance(manifest, SkillManifest):
+            return
+        if hasattr(manifest, "skills"):
+            selected = []
+            skipped_combined = []
+            if getattr(manifest, "knowledge", None) is not None:
+                selected.extend(manifest.knowledge.selected)
+                skipped_combined.extend(manifest.knowledge.skipped)
+            selected.extend(skill_manifest.selected)
+            skipped_combined.extend(skill_manifest.skipped)
+            manifest.selected = tuple(selected)
+            manifest.skipped = tuple(skipped_combined)
+            manifest.content_digest = digest_knowledge(remaining)
+
+    def _refresh_citable_rules(self, knowledge):
+        # type: (Tuple[KnowledgeItem, ...]) -> None
+        """Recompute citable rule IDs from content supplied before validation."""
+        try:
+            from oar.skills import collect_supplied_rules, skill_manifest_of
+        except Exception:
+            return
+        manifest = getattr(self._knowledge, "last_manifest", None)
+        if skill_manifest_of(manifest) is None:
+            return
+        _records, citable, digest = collect_supplied_rules(knowledge, manifest)
+        self._citable_rule_ids = citable
+        self._rule_digest = digest
+        self._supplied_rule_ids = tuple(sorted(citable))
+
+    def _attach_supplied_rules(
+        self,
+        review,  # type: ReviewInput
+        knowledge,  # type: Tuple[KnowledgeItem, ...]
+        context_limit_tokens,  # type: Union[int, None]
+        trimmed_skips,  # type: Tuple[str, ...]
+    ):
+        # type: (...) -> Tuple[Tuple[KnowledgeItem, ...], Tuple[str, ...]]
+        """Attach the supplied-rule manifest after optional fitting.
+
+        Citations are validated against content actually supplied now,
+        including skill and reference bodies delivered during retrieval.
+        """
+        from oar.skills import (
+            SUPPLIED_RULES_ITEM_NAME,
+            collect_supplied_rules,
+            skill_manifest_of,
+            supplied_rules_item,
+        )
+
+        manifest = getattr(self._knowledge, "last_manifest", None)
+        if skill_manifest_of(manifest) is None:
+            self._citable_rule_ids = frozenset()
+            self._rule_digest = ""
+            self._supplied_rule_ids = ()
+            return knowledge, trimmed_skips
+
+        items = [
+            item for item in knowledge if item.name != SUPPLIED_RULES_ITEM_NAME
+        ]
+        skips = list(trimmed_skips)
+        while True:
+            try:
+                records, citable, digest = collect_supplied_rules(
+                    tuple(items), manifest
+                )
+                rule_item = supplied_rules_item(tuple(items), manifest)
+            except Exception as exc:
+                if type(exc).__name__ in ("KnowledgeError", "SkillError"):
+                    raise ReviewError(
+                        str(exc),
+                        stage=getattr(exc, "stage", "skills") or "skills",
+                        status=(
+                            ExecutionStatus.INCOMPLETE
+                            if getattr(exc, "incomplete", False)
+                            else ExecutionStatus.FAILED
+                        ),
+                    ) from exc
+                raise
+            candidate = tuple(items)
+            if rule_item is not None:
+                candidate = candidate + (rule_item,)
+            over_fixed = (
+                len(candidate) > MAX_KNOWLEDGE_ITEMS
+                or self._knowledge_payload_bytes(candidate) > MAX_KNOWLEDGE_BYTES
+            )
+            size = None  # type: Optional[int]
+            if not over_fixed:
+                try:
+                    size = measure_prompt_bytes(
+                        review,
+                        candidate,
+                        self._extra_system,
+                        tool_protocol=self._tool_protocol,
+                    )
+                except (UnicodeEncodeError, ValueError, TypeError) as exc:
+                    err = ReviewError(
+                        "prompt is not encodable text", stage="context"
+                    )
+                    err.__cause__ = exc
+                    raise err from exc
+                if prompt_fits_context(
+                    size,
+                    context_limit_tokens,
+                    **self._context_kwargs()
+                ):
+                    self._citable_rule_ids = citable
+                    self._rule_digest = digest
+                    self._supplied_rule_ids = tuple(sorted(citable))
+                    del records
+                    return candidate, tuple(skips)
+            dropped = self._drop_trailing_optional_unit(items)
+            if not dropped:
+                if over_fixed:
+                    self._raise_fixed_bound(candidate)
+                self._record_budget_plan(
+                    size if size is not None else 0,
+                    context_limit_tokens,
+                    pruned_optional=bool(skips),
+                    estimated_mandatory_tokens=size,
+                )
+                raise ReviewError(
+                    "adaptive_budget: aggregate prompt exceeds the "
+                    "configured context limit (conservative byte bound); "
+                    "not truncated",
+                    stage="context",
+                    status=ExecutionStatus.INCOMPLETE,
+                    diag_extra={"bound_kind": "adaptive_budget"},
+                )
+            for item in dropped:
+                skips.append("{0}:budget".format(item.name))
+            self._reconcile_manifest_after_prune(
+                tuple(item.name for item in dropped), tuple(items)
+            )
+            # Manifest changed; recompute supply on the next loop.
+            manifest = getattr(self._knowledge, "last_manifest", None)
 
     def _record_budget_plan(
         self,

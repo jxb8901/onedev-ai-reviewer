@@ -75,6 +75,7 @@ _MARKDOWN = {
     "finding_heading": "#### {index}.",
     "severity_label": "**嚴重程度：** {label}",
     "location_label": "**位置：** {location}",
+    "rule_refs_label": "**規則引用：** {rules}",
     "recommendation_label": "**問題及建議：**",
     "no_summary": "（未記錄摘要）",
     "no_findings": "針對所審閱的差異未報告發現項。",

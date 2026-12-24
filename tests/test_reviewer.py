@@ -376,7 +376,11 @@ class ReviewEngineTests(unittest.TestCase):
 
         class Oversized:
             def load(self, review: ReviewInput) -> Tuple[KnowledgeItem, ...]:
-                return (KnowledgeItem("big.md", "x" * (128 * 1024 + 1)),)
+                return (
+                    KnowledgeItem(
+                        "big.md", "x" * (128 * 1024 + 1), mandatory=True
+                    ),
+                )
 
         report = ReviewEngine(
             MockLLMClient(content=result_json()), knowledge=Oversized()
@@ -675,7 +679,8 @@ class ReviewP1RegressionTests(unittest.TestCase):
         class ManyItems:
             def load(self, review):
                 return tuple(
-                    KnowledgeItem(f"k{i}.md", "x") for i in range(65)
+                    KnowledgeItem(f"k{i}.md", "x", mandatory=True)
+                    for i in range(65)
                 )
 
         report = ReviewEngine(

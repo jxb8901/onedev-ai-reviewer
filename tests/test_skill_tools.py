@@ -399,9 +399,17 @@ class SkillSupplyDeliveryTests(unittest.TestCase):
                 SkillSpec(roots=(tmp,), optional=("notes",), match_optional=False)
             )
             review = make_input()
-            items = provider.load(review)
+            items, manifest = provider.load_with_manifest(review)
             self.assertIn("skill/notes/SKILL.md", [item.name for item in items])
-            limit = _tight_limit(review, items, 64)
+            from oar.reviewer import measure_prompt_bytes
+            from oar.skills import supplied_rules_item
+
+            mandatory = tuple(item for item in items if item.mandatory)
+            rules = supplied_rules_item(mandatory, manifest)
+            kept = mandatory + ((rules,) if rules is not None else ())
+            # Fit mandatory catalog plus the supplied-rule manifest; the
+            # optional notes body still does not fit.
+            limit = measure_prompt_bytes(review, kept) + 16 + 64
             client = ScriptedClient([_response(review_json())])
             engine = ReviewEngine(
                 client,

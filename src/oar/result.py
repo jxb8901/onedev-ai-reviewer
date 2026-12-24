@@ -16,6 +16,7 @@ validators in the review engine (OAR-07) are replaced at integration.
 
 
 import json
+import re
 from oar.compat import dataclass
 from enum import Enum
 from pathlib import Path
@@ -44,6 +45,8 @@ MAX_FINDINGS = 500
 MAX_KNOWLEDGE_SUGGESTIONS = 100
 MAX_PATH_CHARS = 512
 MAX_FINDING_ID_CHARS = 128
+MAX_FINDING_RULE_IDS = 32
+_RULE_ID_RE = re.compile(r"^[a-z][a-z0-9_-]{0,63}$")
 
 
 class Verdict(str, Enum):
@@ -95,6 +98,7 @@ _FINDING_KEYS = frozenset(
         "path",
         "start_line",
         "end_line",
+        "rule_ids",
     }
 )
 _KNOWLEDGE_KEYS = frozenset(
@@ -192,6 +196,7 @@ class Finding:
     id: str = ""
     start_line: Optional[int] = None
     end_line: Optional[int] = None
+    rule_ids: Tuple[str, ...] = ()
 
     def to_dict(self) -> Dict[str, Any]:
         out: Dict[str, Any] = {
@@ -206,6 +211,8 @@ class Finding:
             out["start_line"] = self.start_line
         if self.end_line is not None:
             out["end_line"] = self.end_line
+        if self.rule_ids:
+            out["rule_ids"] = list(self.rule_ids)
         return out
 
 
@@ -543,6 +550,38 @@ def _parse_finding(raw: object, *, index: int) -> Finding:
             "end_line must be >= start_line", path=f"{path_prefix}.end_line"
         )
 
+    rule_ids: Tuple[str, ...] = ()
+    if "rule_ids" in obj:
+        raw_rules = obj["rule_ids"]
+        if not isinstance(raw_rules, list):
+            raise ValidationError(
+                "must be an array", path=f"{path_prefix}.rule_ids"
+            )
+        if len(raw_rules) > MAX_FINDING_RULE_IDS:
+            raise ValidationError(
+                f"exceeds {MAX_FINDING_RULE_IDS} rule ids",
+                path=f"{path_prefix}.rule_ids",
+            )
+        parsed_rules: List[str] = []
+        seen_rules: Set[str] = set()
+        for i, rule_id in enumerate(raw_rules):
+            field_path = f"{path_prefix}.rule_ids[{i}]"
+            if not isinstance(rule_id, str) or _RULE_ID_RE.fullmatch(rule_id) is None:
+                raise ValidationError(
+                    "invalid rule id",
+                    path=field_path,
+                    trusted_detail=(
+                        f"type={type(rule_id).__name__}"
+                        if not isinstance(rule_id, str)
+                        else f"value_len={len(rule_id)}"
+                    ),
+                )
+            if rule_id in seen_rules:
+                raise ValidationError("duplicate rule id", path=field_path)
+            seen_rules.add(rule_id)
+            parsed_rules.append(rule_id)
+        rule_ids = tuple(parsed_rules)
+
     return Finding(
         id=finding_id,
         severity=severity,
@@ -551,6 +590,7 @@ def _parse_finding(raw: object, *, index: int) -> Finding:
         path=path,
         start_line=start_line,
         end_line=end_line,
+        rule_ids=rule_ids,
     )
 
 
