@@ -218,7 +218,7 @@ class FindingReferenceTests(unittest.TestCase):
         prompt = "\n".join(msg.content for msg in client.requests[0].messages)
         self.assertIn("citable_rule_ids", prompt)
         self.assertIn("syn-bounds", prompt)
-        self.assertIn("#55", prompt)
+        self.assertNotIn("not enabled on this review path", prompt)
         self.assertIn("finding_rules: syn-bounds", report.render_result())
 
     def test_unknown_and_catalog_only_rule_ids_rejected(self) -> None:
@@ -562,3 +562,175 @@ class FindingReferenceTests(unittest.TestCase):
             result_json([finding]), make_input()
         )
         self.assertEqual(result.findings[0].rule_ids, ("syn-bounds",))
+
+
+class DynamicCitationTests(unittest.TestCase):
+    def _write_optional(self, root, body="# optional notes\n"):
+        skill = Path(root) / "notes"
+        skill.mkdir(parents=True)
+        (skill / "SKILL.md").write_text(body, encoding="utf-8")
+        ref_dir = skill / "references"
+        ref_dir.mkdir()
+        (ref_dir / "extra.md").write_text("optional extra body\n", encoding="utf-8")
+        (skill / "skill.json").write_text(
+            json.dumps(
+                {
+                    "id": "notes",
+                    "description": "optional notes",
+                    "references": [
+                        {
+                            "id": "extra",
+                            "path": "references/extra.md",
+                            "required": False,
+                        }
+                    ],
+                    "rule_ids": ["syn-notes"],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    def _finding_json(self, rule_id):
+        finding = dict(FINDING)
+        finding["rule_ids"] = [rule_id]
+        return result_json([finding])
+
+    def _tool_response(self, protocol, name, arguments):
+        from oar.llm import ChatResponse, ToolCall, Usage
+        from oar.tools import PROTOCOL_JSON
+
+        if protocol == PROTOCOL_JSON:
+            return ChatResponse(
+                content=json.dumps({"name": name, "arguments": arguments}),
+                requested_model="qwen",
+                actual_model="mock:qwen",
+                finish_reason="stop",
+                usage=Usage(8, 4, 12),
+                request_id="req-tool",
+                latency_ms=1,
+                mode="mock",
+            )
+        return ChatResponse(
+            content="",
+            requested_model="qwen",
+            actual_model="mock:qwen",
+            finish_reason="tool_calls",
+            usage=Usage(8, 4, 12),
+            request_id="req-tool",
+            latency_ms=1,
+            mode="mock",
+            tool_calls=(
+                ToolCall(
+                    id="call_1",
+                    name=name,
+                    arguments=json.dumps(arguments),
+                ),
+            ),
+        )
+
+    def _final_response(self, content):
+        from oar.llm import ChatResponse, Usage
+
+        return ChatResponse(
+            content=content,
+            requested_model="qwen",
+            actual_model="mock:qwen",
+            finish_reason="stop",
+            usage=Usage(8, 4, 12),
+            request_id="req-final",
+            latency_ms=1,
+            mode="mock",
+        )
+
+    def test_dynamic_citation_json_and_native(self) -> None:
+        from oar.llm import ChatResponse
+        from oar.tools import PROTOCOL_JSON, PROTOCOL_NATIVE
+
+        del ChatResponse
+        for protocol in (PROTOCOL_JSON, PROTOCOL_NATIVE):
+            with self.subTest(protocol=protocol):
+                with tempfile.TemporaryDirectory() as tmp:
+                    self._write_optional(tmp)
+                    provider = SkillKnowledgeProvider(SkillSpec(roots=(tmp,)))
+                    client = _Scripted(
+                        [
+                            self._tool_response(
+                                protocol, "get_skill", {"skill_id": "notes"}
+                            ),
+                            self._final_response(self._finding_json("syn-notes")),
+                        ]
+                    )
+                    report = ReviewEngine(
+                        client,
+                        knowledge=provider,
+                        tool_protocol=protocol,
+                        max_output_tokens=16000,
+                    ).run(make_input(), model="qwen")
+                    self.assertEqual(report.status, ExecutionStatus.COMPLETED)
+                    self.assertEqual(report.findings[0].rule_ids, ("syn-notes",))
+                    self.assertIn("syn-notes", report.supplied_rule_ids)
+                    self.assertIn("skill/notes/SKILL.md", report.knowledge_names)
+                    self.assertTrue(report.rule_digest)
+
+    def test_undelivered_and_denied_citations_rejected(self) -> None:
+        from oar.tools import PROTOCOL_JSON, PROTOCOL_NATIVE
+
+        for protocol in (PROTOCOL_JSON, PROTOCOL_NATIVE):
+            with self.subTest(protocol=protocol, case="undelivered"):
+                with tempfile.TemporaryDirectory() as tmp:
+                    self._write_optional(tmp)
+                    provider = SkillKnowledgeProvider(SkillSpec(roots=(tmp,)))
+                    client = _Scripted(
+                        [self._final_response(self._finding_json("syn-notes"))]
+                    )
+                    report = ReviewEngine(
+                        client,
+                        knowledge=provider,
+                        tool_protocol=protocol,
+                        max_output_tokens=16000,
+                    ).run(make_input(), model="qwen")
+                    self.assertEqual(report.status, ExecutionStatus.FAILED)
+                    self.assertNotIn("syn-notes", report.supplied_rule_ids)
+
+            with self.subTest(protocol=protocol, case="denied"):
+                with tempfile.TemporaryDirectory() as tmp:
+                    self._write_optional(tmp, body="# " + ("too large\n" * 80))
+                    provider = SkillKnowledgeProvider(
+                        SkillSpec(
+                            roots=(tmp,),
+                            max_file_bytes=400,
+                            max_total_bytes=400,
+                        )
+                    )
+                    client = _Scripted(
+                        [
+                            self._tool_response(
+                                protocol, "get_skill", {"skill_id": "notes"}
+                            ),
+                            self._final_response(self._finding_json("syn-notes")),
+                        ]
+                    )
+                    report = ReviewEngine(
+                        client,
+                        knowledge=provider,
+                        tool_protocol=protocol,
+                        max_output_tokens=16000,
+                    ).run(make_input(), model="qwen")
+                    self.assertNotEqual(report.status, ExecutionStatus.COMPLETED)
+                    self.assertNotIn("syn-notes", report.supplied_rule_ids)
+                    self.assertNotIn("skill/notes/SKILL.md", report.knowledge_names)
+
+
+class _Scripted(object):
+    mode = "mock"
+
+    def __init__(self, responses):
+        self._responses = list(responses)
+        self.requests = []
+        self._config = type("Cfg", (), {"max_output_tokens": 16000})()
+
+    def complete(self, request):
+        self.requests.append(request)
+        if not self._responses:
+            raise AssertionError("unexpected extra LLM call")
+        return self._responses.pop(0)

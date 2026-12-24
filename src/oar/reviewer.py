@@ -1280,6 +1280,14 @@ class ReviewEngine:
             knowledge, trimmed_skips = self._attach_supplied_rules(
                 review, knowledge, limit, bound_skips + trimmed_skips
             )
+            reconcile_fitted_knowledge(
+                self._knowledge,
+                tuple(
+                    item.name
+                    for item in knowledge
+                    if item.name != "rules/supplied.json"
+                ),
+            )
             self._pruned_optional = bool(trimmed_skips)
             skipped, estimates = self._knowledge_skip_attribution(
                 trimmed_skips
@@ -1371,6 +1379,11 @@ class ReviewEngine:
                 "llm", ExecutionStatus.COMPLETED, message="response received",
                 request_id=attribution.get("request_id", ""),
                 actual_model=attribution.get("actual_model", ""),
+            )
+            self._refresh_citable_rules(knowledge)
+            attribution.update(
+                rule_digest=self._rule_digest,
+                supplied_rule_ids=self._supplied_rule_ids,
             )
             result = self._validate(response, review)
             run_telemetry = getattr(self, "_run_telemetry", None)
@@ -2777,6 +2790,21 @@ class ReviewEngine:
             manifest.skipped = tuple(skipped_combined)
             manifest.content_digest = digest_knowledge(remaining)
 
+    def _refresh_citable_rules(self, knowledge):
+        # type: (Tuple[KnowledgeItem, ...]) -> None
+        """Recompute citable rule IDs from content supplied before validation."""
+        try:
+            from oar.skills import collect_supplied_rules, skill_manifest_of
+        except Exception:
+            return
+        manifest = getattr(self._knowledge, "last_manifest", None)
+        if skill_manifest_of(manifest) is None:
+            return
+        _records, citable, digest = collect_supplied_rules(knowledge, manifest)
+        self._citable_rule_ids = citable
+        self._rule_digest = digest
+        self._supplied_rule_ids = tuple(sorted(citable))
+
     def _attach_supplied_rules(
         self,
         review,  # type: ReviewInput
@@ -2787,8 +2815,8 @@ class ReviewEngine:
         # type: (...) -> Tuple[Tuple[KnowledgeItem, ...], Tuple[str, ...]]
         """Attach the supplied-rule manifest after optional fitting.
 
-        Citations are validated against content actually supplied now.
-        Dynamic #55 retrieval is not on this review path.
+        Citations are validated against content actually supplied now,
+        including skill and reference bodies delivered during retrieval.
         """
         from oar.skills import (
             SUPPLIED_RULES_ITEM_NAME,

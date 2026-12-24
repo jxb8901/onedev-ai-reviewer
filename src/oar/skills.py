@@ -2648,10 +2648,10 @@ def collect_supplied_rules(knowledge, manifest):
     # type: (Sequence[KnowledgeItem], object) -> Tuple[Tuple[Dict[str, str], ...], FrozenSet[str], str]
     """Digest exact supplied skill/reference bodies that carry rule IDs.
 
-    Catalog metadata is not supply. A rule is citable only when that
-    skill's ``SKILL.md`` body is among the supplied knowledge items.
-    Dynamic #55 retrieval is recorded only when a later caller appends
-    the retrieved body to the same manifest and item list.
+    Catalog metadata is not supply. A rule is citable when a skill or
+    reference body that carries that rule ID is among the supplied
+    knowledge items, including content committed after a delivered
+    retrieval.
     """
     skill_manifest = skill_manifest_of(manifest)
     empty_digest = hashlib.sha256(b"[]").hexdigest()
@@ -2676,7 +2676,6 @@ def collect_supplied_rules(knowledge, manifest):
                 stage="skills",
                 path=sel.path,
             )
-        skill_md_supplied = _skill_md_item_name(sel.skill_id) in items
         for rule_id in sel.rule_ids:
             validate_rule_id(rule_id)
             records.append(
@@ -2688,8 +2687,7 @@ def collect_supplied_rules(knowledge, manifest):
                     "sha256": digest,
                 }
             )
-            if skill_md_supplied:
-                citable.add(rule_id)
+            citable.add(rule_id)
     records.sort(
         key=lambda row: (
             row["rule_id"],
@@ -2721,10 +2719,10 @@ def supplied_rules_item(knowledge, manifest):
             "when it is listed in citable_rule_ids. Catalog metadata is "
             "not supply. Omit rule_ids for generic findings."
         ),
-        "limitation": (
-            "Dynamic skill retrieval (#55) is not enabled on this review "
-            "path; only initially loaded skill and reference content is "
-            "supplied."
+        "supply_note": (
+            "Only initially loaded or delivered skill and reference "
+            "content is supply. Denied or undelivered retrieval is not "
+            "citable."
         ),
     }
     content = json.dumps(payload, ensure_ascii=False, sort_keys=True)
