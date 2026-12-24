@@ -167,12 +167,14 @@ class PartialPublishError(PublishError):
         marker: str = "",
         summary_receipt_id: str = "",
         inline_receipts: Sequence[Any] = (),
+        inline_counts: Any = None,
         stale: bool = False,
         ambiguous: bool = False,
     ) -> None:
         super().__init__(message, marker=marker)
         self.summary_receipt_id = summary_receipt_id
         self.inline_receipts = tuple(inline_receipts)
+        self.inline_counts = inline_counts
         self.stale = stale
         self.ambiguous = ambiguous
 
@@ -1207,6 +1209,9 @@ class CommentPublisher:
         request_id: Optional[int] = None,
         project_id: Optional[int] = None,
         freshness_check: Optional[Callable[[ReviewReport], None]] = None,
+        identity_check: Optional[Callable[[], Any]] = None,
+        verified_contract: Any = None,
+        inline_server: str = "",
     ) -> None:
         if not dry_run and transport is None:
             raise ValueError(
@@ -1236,9 +1241,15 @@ class CommentPublisher:
         self._request_id = request_id
         self._project_id = project_id
         self._freshness_check = freshness_check
+        self._identity_check = identity_check
+        self._verified_contract = verified_contract
+        self._inline_server = (
+            inline_server if isinstance(inline_server, str) else ""
+        )
         self.last_preview: str = ""
         self.last_inline_diagnostic: str = ""
         self.last_inline_receipts: Tuple[Any, ...] = ()
+        self.last_inline_counts: Any = None
 
     @property
     def dry_run(self) -> bool:
@@ -1305,8 +1316,17 @@ class CommentPublisher:
         if self._inline_enabled:
             from oar.inline_comments import assess_inline_api, build_inline_plan
 
+            if self._freshness_check is None or self._identity_check is None:
+                raise PublishRefusedError(
+                    "inline publication requires identity and freshness "
+                    "rechecks immediately before every write",
+                    marker=marker,
+                )
             inline_assessment = assess_inline_api(
-                self._onedev_client, self._request_id or 0
+                self._onedev_client,
+                self._request_id or 0,
+                verified_contract=self._verified_contract,
+                actual_server=self._inline_server,
             )
             self.last_inline_diagnostic = inline_assessment.reason
             if inline_assessment.status == "supported":
@@ -1315,6 +1335,7 @@ class CommentPublisher:
                     max_comments=self._inline_max_comments,
                     known_secrets=self._known_secrets,
                 )
+        self._recheck_before_write(report, user_id, marker=marker)
         try:
             receipt = self._transport.post_comment(
                 project=report.project,
@@ -1362,6 +1383,7 @@ class CommentPublisher:
             return PublishReceipt(
                 receipt_id=receipt_id,
                 publication_outcome="summary_only",
+                publication_marker=marker,
             )
         return self._publish_inline_after_summary(
             report,
@@ -1369,7 +1391,47 @@ class CommentPublisher:
             summary_receipt_id=receipt_id,
             assessment=inline_assessment,
             plan=inline_plan,
+            user_id=user_id,
         )
+
+    def _recheck_before_write(self, report, user_id, *, marker):
+        # type: (ReviewReport, Optional[int], str) -> None
+        """Recheck identity and SHAs immediately before a write."""
+        if self._identity_check is not None:
+            try:
+                current_id = self._identity_check()
+            except Exception as exc:
+                raise PublishRefusedError(
+                    "could not recheck authenticated publisher identity "
+                    "immediately before publication",
+                    marker=marker,
+                ) from exc
+            if (
+                isinstance(current_id, bool)
+                or not isinstance(current_id, int)
+                or current_id <= 0
+            ):
+                raise PublishRefusedError(
+                    "authenticated publisher identity is malformed",
+                    marker=marker,
+                )
+            if user_id is not None and current_id != user_id:
+                raise PublishRefusedError(
+                    "authenticated publisher identity changed before "
+                    "publication",
+                    marker=marker,
+                )
+        if self._freshness_check is not None:
+            try:
+                self._freshness_check(report)
+            except Exception as exc:
+                err = PublishRefusedError(
+                    "source or target SHA moved or could not be rechecked "
+                    "immediately before publication",
+                    marker=marker,
+                )
+                err.stale = True  # type: ignore[attr-defined]
+                raise err from exc
 
     def _publish_inline_after_summary(
         self,
@@ -1379,13 +1441,57 @@ class CommentPublisher:
         summary_receipt_id: str,
         assessment: Any,
         plan: Any,
+        user_id: Optional[int] = None,
     ) -> PublishReceipt:
         from oar.inline_comments import (
             API_SUPPORTED,
             OUTCOME_COMPLETE,
             OUTCOME_SUMMARY_ONLY,
             InlineItemReceipt,
+            count_inline_receipts,
         )
+
+        def _item_receipt(item, outcome, receipt_id="", reason=""):
+            return InlineItemReceipt(
+                finding_index=item.finding_index,
+                finding_id=getattr(item, "finding_id", "") or "",
+                outcome=outcome,
+                receipt_id=receipt_id,
+                reason=reason,
+            )
+
+        def _finish_partial(message, receipts, *, stale=False, ambiguous=False):
+            counts = count_inline_receipts(plan, receipts)
+            self.last_inline_receipts = tuple(receipts)
+            self.last_inline_counts = counts
+            raise PartialPublishError(
+                message,
+                marker=marker,
+                summary_receipt_id=summary_receipt_id,
+                inline_receipts=receipts,
+                inline_counts=counts,
+                stale=stale,
+                ambiguous=ambiguous,
+            )
+
+        def _receipt(outcome, detail):
+            counts = count_inline_receipts(plan, self.last_inline_receipts)
+            self.last_inline_counts = counts
+            return PublishReceipt(
+                receipt_id=summary_receipt_id,
+                published=True,
+                publication_outcome=outcome,
+                publication_detail=detail,
+                publication_marker=marker,
+                inline_receipts=tuple(self.last_inline_receipts),
+                inline_planned=counts.planned,
+                inline_created=counts.created,
+                inline_skipped=counts.skipped,
+                inline_capped=counts.capped,
+                inline_failed=counts.failed,
+                inline_unknown=counts.unknown,
+                inline_not_attempted=counts.not_attempted,
+            )
 
         if assessment is None or assessment.status != API_SUPPORTED or plan is None:
             detail = (
@@ -1394,12 +1500,7 @@ class CommentPublisher:
                 else "inline_comments_unverified: API was not assessed"
             )
             self.last_inline_diagnostic = detail
-            return PublishReceipt(
-                receipt_id=summary_receipt_id,
-                published=True,
-                publication_outcome=OUTCOME_SUMMARY_ONLY,
-                publication_detail=detail,
-            )
+            return _receipt(OUTCOME_SUMMARY_ONLY, detail)
         if (
             isinstance(self._project_id, bool)
             or not isinstance(self._project_id, int)
@@ -1411,37 +1512,36 @@ class CommentPublisher:
             self.last_inline_diagnostic = (
                 "inline_comments_unverified: missing project or request id"
             )
-            return PublishReceipt(
-                receipt_id=summary_receipt_id,
-                published=True,
-                publication_outcome=OUTCOME_SUMMARY_ONLY,
-                publication_detail=self.last_inline_diagnostic,
-            )
+            return _receipt(OUTCOME_SUMMARY_ONLY, self.last_inline_diagnostic)
         receipts = []  # type: List[Any]
         merge_base = getattr(report, "merge_base_sha", "") or ""
         source_sha = getattr(report, "source_sha", "") or ""
-        for item in plan.items:
-            if self._freshness_check is not None:
-                try:
-                    self._freshness_check(report)
-                except Exception as exc:
+        for index, item in enumerate(plan.items):
+            try:
+                self._recheck_before_write(report, user_id, marker=marker)
+            except Exception as exc:
+                receipts.append(
+                    _item_receipt(
+                        item,
+                        "not_attempted",
+                        reason="stale_or_freshness_check_failed",
+                    )
+                )
+                for remaining in plan.items[index + 1 :]:
                     receipts.append(
-                        InlineItemReceipt(
-                            finding_index=item.finding_index,
-                            outcome="not_attempted",
-                            reason="stale_or_freshness_check_failed",
+                        _item_receipt(
+                            remaining,
+                            "not_attempted",
+                            reason="stopped_after_stale_check",
                         )
                     )
-                    self.last_inline_receipts = tuple(receipts)
-                    raise PartialPublishError(
-                        "inline publication stopped: source or target SHA "
-                        "moved or could not be rechecked; already-created "
-                        "comments were not deleted",
-                        marker=marker,
-                        summary_receipt_id=summary_receipt_id,
-                        inline_receipts=receipts,
-                        stale=True,
-                    ) from exc
+                _finish_partial(
+                    "inline publication stopped: identity or source/target "
+                    "SHA moved or could not be rechecked; already-created "
+                    "comments were not deleted",
+                    receipts,
+                    stale=True,
+                )
             try:
                 created = self._onedev_client.create_code_comment(
                     project_id=self._project_id,
@@ -1457,62 +1557,47 @@ class CommentPublisher:
             except Exception as exc:
                 outcome = "unknown" if _classify(exc) else "failed"
                 receipts.append(
-                    InlineItemReceipt(
-                        finding_index=item.finding_index,
-                        outcome=outcome,
-                        reason=type(exc).__name__,
-                    )
+                    _item_receipt(item, outcome, reason=type(exc).__name__)
                 )
-                for remaining in plan.items[len(receipts) :]:
+                for remaining in plan.items[index + 1 :]:
                     receipts.append(
-                        InlineItemReceipt(
-                            finding_index=remaining.finding_index,
-                            outcome="not_attempted",
+                        _item_receipt(
+                            remaining,
+                            "not_attempted",
                             reason="stopped_after_failure",
                         )
                     )
-                self.last_inline_receipts = tuple(receipts)
-                raise PartialPublishError(
+                _finish_partial(
                     "inline publication stopped after a {0} write; "
                     "already-created comments were not deleted and "
                     "must be reconciled manually using the marker".format(
                         outcome
                     ),
-                    marker=marker,
-                    summary_receipt_id=summary_receipt_id,
-                    inline_receipts=receipts,
+                    receipts,
                     ambiguous=_classify(exc),
-                ) from exc
+                )
             if isinstance(created, bool) or not isinstance(created, int) or created <= 0:
                 receipts.append(
-                    InlineItemReceipt(
-                        finding_index=item.finding_index,
-                        outcome="unknown",
-                        reason="malformed_receipt",
-                    )
+                    _item_receipt(item, "unknown", reason="malformed_receipt")
                 )
-                self.last_inline_receipts = tuple(receipts)
-                raise PartialPublishError(
+                for remaining in plan.items[index + 1 :]:
+                    receipts.append(
+                        _item_receipt(
+                            remaining,
+                            "not_attempted",
+                            reason="stopped_after_malformed_receipt",
+                        )
+                    )
+                _finish_partial(
                     "inline publication returned a malformed receipt; "
                     "outcome unknown -- search for the marker before "
                     "any manual re-publish",
-                    marker=marker,
-                    summary_receipt_id=summary_receipt_id,
-                    inline_receipts=receipts,
+                    receipts,
                     ambiguous=True,
                 )
             receipts.append(
-                InlineItemReceipt(
-                    finding_index=item.finding_index,
-                    outcome="created",
-                    receipt_id=str(created),
-                )
+                _item_receipt(item, "created", receipt_id=str(created))
             )
         self.last_inline_receipts = tuple(receipts)
-        return PublishReceipt(
-            receipt_id=summary_receipt_id,
-            published=True,
-            publication_outcome=OUTCOME_COMPLETE,
-            publication_detail=assessment.reason,
-        )
+        return _receipt(OUTCOME_COMPLETE, assessment.reason)
 

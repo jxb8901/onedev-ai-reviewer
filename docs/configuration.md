@@ -213,11 +213,12 @@ See [llm-gateway.md](llm-gateway.md).
 Optional trusted `publication.inline_comments`:
 
 ```json
-{"publication":{"inline_comments":{"enabled":false,"max_comments":20}}}
+{"publication":{"inline_comments":{"enabled":false,"max_comments":20,"verified_contract":null}}}
 ```
 
 - `enabled` defaults to `false`. `max_comments` defaults to `20` and must be an integer in `1..100`.
+- `verified_contract` defaults to `null`. When present it must record the operator-verified `server` origin and exact `version`. `enabled` alone is not evidence.
 - No CLI flag or profile override. Enabling inline comments alone never authorizes writes. Dry-run remains the default; `--publish` remains the write authorization.
 - Disabled or omitted: existing summary-only publication.
-- Enabled: OAR preflights the tagged OneDev 16.8.0 Code Comment list path. If the live API is unsupported or unverified, publication stays summary-only with an explicit diagnostic and does not POST `/code-comments`.
-- Unanchorable or capped findings stay in the summary. The live 16.8 contract is unverified until a human probe.
+- Enabled without a matching operator-verified contract, or when the live server/version does not match that contract: summary-only with an explicit diagnostic. Version `>=16.8` plus a GET list is not verification, and later versions are not assumed supported.
+- Unanchorable or capped findings stay in the summary. The live 16.8 contract is unverified until a human probe records the contract.

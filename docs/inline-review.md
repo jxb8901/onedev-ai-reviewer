@@ -20,11 +20,11 @@ Tagged OneDev `v16.5.8` source has no Code Comment create API. Tagged `v16.8.0` 
 
 Implemented in `0.2.0.dev11` behind trusted config, not a CLI flag:
 
-- `publication.inline_comments.enabled` defaults to false; `max_comments` defaults to 20.
-- Enabling inline comments alone never authorizes writes. Dry-run and `--publish` stay authoritative.
-- When enabled, OAR reuses #42 verified anchors, posts the Chinese summary first, then eligible inline comments using the 16.8.0 payload (`projectId`, `content`, `mark`, `compareContext`).
-- If the live version is below 16.8.0, the list path is missing, or the API cannot be verified, publication stays summary-only with an explicit diagnostic and does not attempt undocumented writes.
-- SHA recheck before every inline write. Stop on stale, definite or ambiguous failure. No blind retry, deletion or atomicity claim. Unanchorable or capped findings remain in the summary.
+- `publication.inline_comments.enabled` defaults to false; `max_comments` defaults to 20. `verified_contract` defaults to null.
+- Enabling inline comments alone never authorizes writes. Dry-run and `--publish` stay authoritative. Inline writes also require an operator-verified deployment contract scoped to the actual server origin and exact live version.
+- When enabled and that contract matches, OAR reuses #42 verified anchors, posts the Chinese summary first, then eligible inline comments using the 16.8.0 payload (`projectId`, `content`, `mark`, `compareContext`).
+- Version `>=16.8` plus a GET list is not verification. Later versions are not assumed supported. If the contract is missing or does not match, or the list path is missing, publication stays summary-only with an explicit diagnostic and does not attempt undocumented writes.
+- Identity and SHA are rechecked immediately before the summary write and each inline write. A missing freshness callback fails closed for inline publication. Stop on stale, definite or ambiguous failure. Receipts, the correlation marker and planned/created/skipped/capped/failed/unknown/not_attempted counts are reported. No blind retry, deletion or atomicity claim. Unanchorable or capped findings remain in the summary.
 
 The live 16.8 host contract remains unverified until a human-approved test PR.
 

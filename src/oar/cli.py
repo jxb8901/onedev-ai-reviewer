@@ -690,8 +690,9 @@ def build_parser() -> argparse.ArgumentParser:
             "on dry-run). Dry-run means no OneDev writes. Explicit "
             "--publish creates the advisory summary comment after a "
             "SHA recheck. Optional native inline comments require trusted "
-            "publication.inline_comments.enabled and a present 16.8 Code "
-            "Comment API; otherwise publication stays summary-only. "
+            "publication.inline_comments.enabled plus an operator-verified "
+            "deployment contract for the actual server and version; "
+            "otherwise publication stays summary-only. "
             "Mock/synthetic mode requires --mode mock plus "
             "explicit SHAs/diff and never publishes to OneDev."
         ),
@@ -1835,6 +1836,46 @@ def _emit_review_side_channel(
                 display_identifier(publication_detail, limit=240)
             )
         )
+    publication_marker = getattr(report, "publication_marker", "") or ""
+    if publication_marker:
+        sys.stderr.write(
+            "publication_marker: {0}\n".format(
+                display_identifier(publication_marker, limit=240)
+            )
+        )
+    if getattr(report, "inline_receipts", ()) or publication_outcome in (
+        "complete",
+        "partial",
+        "summary_only",
+    ):
+        sys.stderr.write(
+            "inline_planned: {0}\ninline_created: {1}\n"
+            "inline_skipped: {2}\ninline_capped: {3}\n"
+            "inline_failed: {4}\ninline_unknown: {5}\n"
+            "inline_not_attempted: {6}\n".format(
+                int(getattr(report, "inline_planned", 0) or 0),
+                int(getattr(report, "inline_created", 0) or 0),
+                int(getattr(report, "inline_skipped", 0) or 0),
+                int(getattr(report, "inline_capped", 0) or 0),
+                int(getattr(report, "inline_failed", 0) or 0),
+                int(getattr(report, "inline_unknown", 0) or 0),
+                int(getattr(report, "inline_not_attempted", 0) or 0),
+            )
+        )
+        for item in tuple(getattr(report, "inline_receipts", ()) or ())[:100]:
+            sys.stderr.write(
+                "inline_receipt: {0} {1} {2}\n".format(
+                    display_identifier(
+                        getattr(item, "finding_id", "") or "", limit=64
+                    ),
+                    display_identifier(
+                        getattr(item, "outcome", "") or "", limit=32
+                    ),
+                    display_identifier(
+                        getattr(item, "receipt_id", "") or "", limit=64
+                    ),
+                )
+            )
     # Diff evidence labels are operator-facing provenance strings from
     # trusted CLI/engine code (not free-form PR text). Keep spaces/punct
     # readable; still bound length for log safety.

@@ -86,9 +86,16 @@ _TOP_KEYS = frozenset(
     }
 )
 _PUBLICATION_KEYS = frozenset({"inline_comments"})
-_INLINE_COMMENT_KEYS = frozenset({"enabled", "max_comments"})
+_INLINE_COMMENT_KEYS = frozenset(
+    {"enabled", "max_comments", "verified_contract"}
+)
+_VERIFIED_CONTRACT_KEYS = frozenset({"server", "version"})
 DEFAULT_INLINE_MAX_COMMENTS = 20
 MAX_INLINE_MAX_COMMENTS = 100
+_INLINE_SERVER_MAX_CHARS = 512
+_INLINE_VERSION_RE = re.compile(
+    r"^[0-9]+(\.[0-9]+){1,3}([.-][A-Za-z0-9._+-]+)?$"
+)
 _REVIEW_KEYS = frozenset({"instructions_file", "default_profile"})
 _PROFILES_KEYS = frozenset({"root", "default", "projects"})
 _PROFILE_ID_RE = re.compile(r"^[a-z][a-z0-9_-]{0,63}$")
@@ -385,17 +392,57 @@ class ProfilesConfig:
         }
 
 
+def normalize_inline_server(value: object) -> str:
+    """Return a comparable origin for a trusted OneDev base URL."""
+    if not isinstance(value, str):
+        return ""
+    text = value.strip()
+    if not text or len(text) > _INLINE_SERVER_MAX_CHARS:
+        return ""
+    parsed = urlsplit(text)
+    if parsed.scheme not in ("https", "http") or not parsed.netloc:
+        return ""
+    if parsed.username or parsed.password:
+        return ""
+    host = parsed.hostname or ""
+    if not host:
+        return ""
+    port = parsed.port
+    default_port = 443 if parsed.scheme == "https" else 80
+    if port is None or port == default_port:
+        netloc = host.lower()
+    else:
+        netloc = "{0}:{1}".format(host.lower(), port)
+    return "{0}://{1}".format(parsed.scheme.lower(), netloc)
+
+
+@dataclass(frozen=True)
+class VerifiedInlineContract:
+    """Operator-recorded live Code Comment contract for one server/version."""
+
+    server: str
+    version: str
+
+    def redacted_summary(self) -> Dict[str, object]:
+        return {"server": self.server, "version": self.version}
+
+
 @dataclass(frozen=True)
 class InlineCommentsConfig:
     """Trusted native inline-comment publication settings (#43)."""
 
     enabled: bool = False
     max_comments: int = DEFAULT_INLINE_MAX_COMMENTS
+    verified_contract: Optional[VerifiedInlineContract] = None
 
     def redacted_summary(self) -> Dict[str, object]:
+        contract = None
+        if self.verified_contract is not None:
+            contract = self.verified_contract.redacted_summary()
         return {
             "enabled": self.enabled,
             "max_comments": self.max_comments,
+            "verified_contract": contract,
         }
 
 
@@ -1000,11 +1047,43 @@ def _parse_publication(raw: object) -> PublicationConfig:
                 inline_where, MAX_INLINE_MAX_COMMENTS
             )
         )
+    contract = _parse_verified_inline_contract(
+        inline_raw.get("verified_contract"),
+        "{0}.verified_contract".format(inline_where),
+    )
     return PublicationConfig(
         inline_comments=InlineCommentsConfig(
-            enabled=enabled, max_comments=max_comments
+            enabled=enabled,
+            max_comments=max_comments,
+            verified_contract=contract,
         )
     )
+
+
+def _parse_verified_inline_contract(
+    raw: object, where: str
+) -> Optional[VerifiedInlineContract]:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ConfigError("{0}: must be an object or null".format(where))
+    _check_unknown(set(raw), _VERIFIED_CONTRACT_KEYS, where)
+    server = raw.get("server")
+    version = raw.get("version")
+    origin = normalize_inline_server(server)
+    if not origin:
+        raise ConfigError(
+            "{0}.server: must be an http(s) origin without credentials".format(
+                where
+            )
+        )
+    if not isinstance(version, str) or not _INLINE_VERSION_RE.fullmatch(
+        version.strip()
+    ):
+        raise ConfigError(
+            "{0}.version: must be a parseable server version".format(where)
+        )
+    return VerifiedInlineContract(server=origin, version=version.strip())
 
 
 def _parse_review(raw: object) -> ReviewConfig:

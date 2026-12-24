@@ -27,8 +27,9 @@ from oar.clients.onedev import (
     OneDevAuthError,
     OneDevError,
     OneDevNotFoundError,
-    version_has_code_comment_crud_source,
+    parse_onedev_version_tuple,
 )
+from oar.config import normalize_inline_server
 from oar.publisher import (
     escape_markdown,
     escape_review_prose,
@@ -58,6 +59,7 @@ class InlineApiAssessment:
 @dataclass(frozen=True)
 class InlineCommentItem:
     finding_index: int
+    finding_id: str
     path: str
     commit_hash: str
     from_row: int
@@ -76,9 +78,68 @@ class InlinePublicationPlan:
 @dataclass(frozen=True)
 class InlineItemReceipt:
     finding_index: int
+    finding_id: str
     outcome: str
     receipt_id: str = ""
     reason: str = ""
+
+
+@dataclass(frozen=True)
+class InlinePublicationCounts:
+    planned: int = 0
+    created: int = 0
+    skipped: int = 0
+    capped: int = 0
+    failed: int = 0
+    unknown: int = 0
+    not_attempted: int = 0
+
+    def as_dict(self):
+        # type: () -> Dict[str, int]
+        return {
+            "planned": self.planned,
+            "created": self.created,
+            "skipped": self.skipped,
+            "capped": self.capped,
+            "failed": self.failed,
+            "unknown": self.unknown,
+            "not_attempted": self.not_attempted,
+        }
+
+
+def finding_correlation_id(finding, finding_index):
+    # type: (object, int) -> str
+    raw = getattr(finding, "id", "") or ""
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()[:64]
+    return "F{0}".format(finding_index)
+
+
+def count_inline_receipts(plan, receipts):
+    # type: (Any, Sequence[Any]) -> InlinePublicationCounts
+    planned = len(getattr(plan, "items", ()) or ()) if plan is not None else 0
+    skipped = len(getattr(plan, "skipped", ()) or ()) if plan is not None else 0
+    capped = len(getattr(plan, "capped", ()) or ()) if plan is not None else 0
+    created = failed = unknown = not_attempted = 0
+    for item in receipts or ():
+        outcome = getattr(item, "outcome", "")
+        if outcome == "created":
+            created += 1
+        elif outcome == "failed":
+            failed += 1
+        elif outcome == "unknown":
+            unknown += 1
+        elif outcome == "not_attempted":
+            not_attempted += 1
+    return InlinePublicationCounts(
+        planned=planned,
+        created=created,
+        skipped=skipped,
+        capped=capped,
+        failed=failed,
+        unknown=unknown,
+        not_attempted=not_attempted,
+    )
 
 
 def _finding_fields(finding):
@@ -133,21 +194,33 @@ def render_inline_comment(
         max_chars=MAX_INLINE_CONTENT_CHARS,
     )
     marker = idempotency_marker(report)
-    text = (
-        "**嚴重程度：** {severity}\n\n"
-        "**位置：** {location}\n\n"
-        "{body}\n\n"
-        "此為諮詢評審發現項，不是正式核准。\n\n"
-        "{marker} finding={index}"
+    finding_id = finding_correlation_id(finding, finding_index)
+    prefix = (
+        "**嚴重程度：** {0}\n\n"
+        "**位置：** {1}\n\n"
     ).format(
-        severity=escape_markdown(str(severity), known_secrets=secrets, max_chars=32),
-        location=location,
-        body=body or "（無說明）",
-        marker=marker,
-        index=finding_index,
+        escape_markdown(str(severity), known_secrets=secrets, max_chars=32),
+        location,
     )
+    suffix = (
+        "\n\n此為諮詢評審發現項，不是正式核准。\n\n"
+        "{0} finding={1}"
+    ).format(marker, finding_id)
+    reserved = len(prefix) + len(suffix)
+    body_budget = MAX_INLINE_CONTENT_CHARS - reserved
+    if body_budget < 1:
+        body_budget = 1
+    body_text = body or "（無說明）"
+    if len(body_text) > body_budget:
+        body_text = body_text[: max(0, body_budget - 1)] + "…"
+    text = prefix + body_text + suffix
     if len(text) > MAX_INLINE_CONTENT_CHARS:
-        text = text[: MAX_INLINE_CONTENT_CHARS - 1] + "…"
+        keep = MAX_INLINE_CONTENT_CHARS - len(suffix)
+        if keep < 1:
+            return suffix[-MAX_INLINE_CONTENT_CHARS:]
+        text = text[:keep] + suffix
+        if len(text) > MAX_INLINE_CONTENT_CHARS:
+            text = text[: MAX_INLINE_CONTENT_CHARS - len(suffix)] + suffix
     return text
 
 
@@ -194,6 +267,7 @@ def build_inline_plan(
         eligible.append(
             InlineCommentItem(
                 finding_index=index,
+                finding_id=finding_correlation_id(finding, index),
                 path=anchor.path,
                 commit_hash=anchor.commit_sha,
                 from_row=start_line - 1,
@@ -217,14 +291,61 @@ def build_inline_plan(
     )
 
 
-def assess_inline_api(client, request_id):
-    # type: (Any, int) -> InlineApiAssessment
+def _versions_match(live, recorded):
+    # type: (object, object) -> bool
+    if not isinstance(live, str) or not isinstance(recorded, str):
+        return False
+    live_text = live.strip()
+    recorded_text = recorded.strip()
+    if live_text == recorded_text:
+        return True
+    live_tuple = parse_onedev_version_tuple(live_text)
+    recorded_tuple = parse_onedev_version_tuple(recorded_text)
+    return (
+        live_tuple is not None
+        and recorded_tuple is not None
+        and live_tuple == recorded_tuple
+    )
+
+
+def assess_inline_api(
+    client,
+    request_id,
+    *,
+    verified_contract=None,
+    actual_server="",
+):
+    # type: (Any, int, Any, str) -> InlineApiAssessment
     """Read-only live capability check. Never POSTs a code comment.
 
-    A successful check means the inspected 16.8.0 paths responded on this
-    run. It does **not** verify UI placement, permissions beyond the read,
-    or a production contract.
+    Inline writes require a trusted operator-verified contract scoped to
+    the actual server origin and exact live version. Version family and a
+    successful GET list are not that verification. Later versions are not
+    assumed supported.
     """
+    if verified_contract is None:
+        return InlineApiAssessment(
+            API_UNVERIFIED,
+            "inline_comments_unverified: no operator-verified deployment "
+            "contract; enabled alone is not evidence",
+        )
+    recorded_server = normalize_inline_server(
+        getattr(verified_contract, "server", "")
+    )
+    recorded_version = getattr(verified_contract, "version", "")
+    actual_origin = normalize_inline_server(actual_server)
+    if not recorded_server or not actual_origin:
+        return InlineApiAssessment(
+            API_UNVERIFIED,
+            "inline_comments_unverified: verified contract server is missing "
+            "or does not match the actual OneDev origin",
+        )
+    if recorded_server != actual_origin:
+        return InlineApiAssessment(
+            API_UNVERIFIED,
+            "inline_comments_unverified: verified contract server does not "
+            "match the actual OneDev origin",
+        )
     if client is None:
         return InlineApiAssessment(
             API_UNVERIFIED,
@@ -246,11 +367,18 @@ def assess_inline_api(client, request_id):
                 type(exc).__name__
             ),
         )
-    if not version_has_code_comment_crud_source(version):
+    if not _versions_match(version, recorded_version):
+        live_tuple = parse_onedev_version_tuple(version)
+        if live_tuple is not None and live_tuple < (16, 8, 0):
+            return InlineApiAssessment(
+                API_UNSUPPORTED,
+                "inline_comments_unsupported: live server version is outside "
+                "the operator-verified contract",
+            )
         return InlineApiAssessment(
-            API_UNSUPPORTED,
-            "inline_comments_unsupported: server version is outside the "
-            "tagged 16.8.0 Code Comment CRUD family",
+            API_UNVERIFIED,
+            "inline_comments_unverified: live server version does not match "
+            "the operator-verified contract",
         )
     try:
         rows = client.get_pull_request_code_comments(request_id)
@@ -299,8 +427,9 @@ def assess_inline_api(client, request_id):
         )
     return InlineApiAssessment(
         API_SUPPORTED,
-        "inline_comments_api_present: tagged 16.8.0 list path responded; "
-        "live contract remains unverified until a human probe",
+        "inline_comments_contract_matched: operator-verified server and "
+        "version matched and the list path responded; UI placement still "
+        "requires human inspection",
         version_family_ok=True,
     )
 

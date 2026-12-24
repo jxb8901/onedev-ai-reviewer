@@ -421,6 +421,22 @@ class PublicationConfigTests(unittest.TestCase):
         )
         self.assertTrue(enabled.publication.inline_comments.enabled)
         self.assertEqual(enabled.publication.inline_comments.max_comments, 5)
+        self.assertIsNone(enabled.publication.inline_comments.verified_contract)
+        verified = parsed(
+            publication={
+                "inline_comments": {
+                    "enabled": True,
+                    "verified_contract": {
+                        "server": "https://onedev.example.invalid",
+                        "version": "16.8.0",
+                    },
+                }
+            }
+        )
+        contract = verified.publication.inline_comments.verified_contract
+        self.assertIsNotNone(contract)
+        self.assertEqual(contract.server, "https://onedev.example.invalid")
+        self.assertEqual(contract.version, "16.8.0")
 
     def test_invalid_inline_comment_settings(self):
         cases = [
@@ -429,6 +445,13 @@ class PublicationConfigTests(unittest.TestCase):
             {"publication": {"inline_comments": {"max_comments": True}}},
             {"publication": {"inline_comments": {"max_comments": 101}}},
             {"publication": {"inline_comments": {"unknown": 1}}},
+            {
+                "publication": {
+                    "inline_comments": {
+                        "verified_contract": {"server": "not-a-url"}
+                    }
+                }
+            },
             {"publication": {"template_file": None}},
         ]
         for extra in cases:

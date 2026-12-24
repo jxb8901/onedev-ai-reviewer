@@ -744,6 +744,15 @@ class PublishReceipt:
     published: bool = True
     publication_outcome: str = "summary_only"
     publication_detail: str = ""
+    publication_marker: str = ""
+    inline_receipts: Tuple[Any, ...] = ()
+    inline_planned: int = 0
+    inline_created: int = 0
+    inline_skipped: int = 0
+    inline_capped: int = 0
+    inline_failed: int = 0
+    inline_unknown: int = 0
+    inline_not_attempted: int = 0
 
 
 class Publisher(Protocol):
@@ -810,6 +819,15 @@ class ReviewReport:
     publish_receipt_id: str = ""
     publication_outcome: str = ""
     publication_detail: str = ""
+    publication_marker: str = ""
+    inline_receipts: Tuple[Any, ...] = ()
+    inline_planned: int = 0
+    inline_created: int = 0
+    inline_skipped: int = 0
+    inline_capped: int = 0
+    inline_failed: int = 0
+    inline_unknown: int = 0
+    inline_not_attempted: int = 0
     duration_ms: Optional[int] = None
     error_stage: str = ""
     error_message: str = ""
@@ -856,6 +874,48 @@ class ReviewReport:
                     _escape_line(self.publication_detail)
                 )
             )
+        if self.publication_marker:
+            lines.append(
+                "publication_marker: {0}".format(
+                    _escape_line(self.publication_marker)
+                )
+            )
+        if self.publication_outcome in (
+            "complete",
+            "partial",
+            "summary_only",
+        ) or self.inline_receipts:
+            lines.append(
+                "inline_planned: {0}".format(int(self.inline_planned or 0))
+            )
+            lines.append(
+                "inline_created: {0}".format(int(self.inline_created or 0))
+            )
+            lines.append(
+                "inline_skipped: {0}".format(int(self.inline_skipped or 0))
+            )
+            lines.append(
+                "inline_capped: {0}".format(int(self.inline_capped or 0))
+            )
+            lines.append(
+                "inline_failed: {0}".format(int(self.inline_failed or 0))
+            )
+            lines.append(
+                "inline_unknown: {0}".format(int(self.inline_unknown or 0))
+            )
+            lines.append(
+                "inline_not_attempted: {0}".format(
+                    int(self.inline_not_attempted or 0)
+                )
+            )
+            for item in tuple(self.inline_receipts or ())[:100]:
+                lines.append(
+                    "inline_receipt: {0} {1} {2}".format(
+                        _escape_line(getattr(item, "finding_id", "") or ""),
+                        _escape_line(getattr(item, "outcome", "") or ""),
+                        _escape_line(getattr(item, "receipt_id", "") or ""),
+                    )
+                )
         if self.summary:
             lines.append(f"summary: {_escape_line(self.summary)}")
         for finding in self.findings:
@@ -2373,20 +2433,34 @@ class ReviewEngine:
             record.stage = (
                 "stale_check" if stage == "publish.stale_check" else "publish"
             )
-            updated = finish(
-                status, Verdict.UNDETERMINED, error=err,
-                summary=report.summary, findings=report.findings,
-                coverage=report.coverage,
-                knowledge_suggestions=tuple(
+            publication_outcome = ""
+            if stage == "publish":
+                publication_outcome = "failed"
+                if cause is not None and getattr(cause, "ambiguous", False):
+                    publication_outcome = "ambiguous"
+            extra = {
+                "summary": report.summary,
+                "findings": report.findings,
+                "coverage": report.coverage,
+                "knowledge_suggestions": tuple(
                     getattr(report, "knowledge_suggestions", ()) or ()
                 ),
-                suggestion_rejections=tuple(
+                "suggestion_rejections": tuple(
                     getattr(report, "suggestion_rejections", ()) or ()
                 ),
-                trusted_failure_diagnostic=self._trusted_failure_text(
+                "trusted_failure_diagnostic": self._trusted_failure_text(
                     err, session
                 ),
+            }
+            if publication_outcome:
+                extra["publication_outcome"] = publication_outcome
+                extra["publication_detail"] = message
+                extra["preserve_verdict"] = True
+                extra["publication_marker"] = getattr(cause, "marker", "") or ""
+            verdict = (
+                report.verdict if stage == "publish" else Verdict.UNDETERMINED
             )
+            updated = finish(status, verdict, error=err, **extra)
             return updated
 
         # Ordering: authenticated identity (if required) -> final
@@ -2435,6 +2509,30 @@ class ReviewEngine:
         session.record_stage("stale_check", ExecutionStatus.COMPLETED,
                              message="SHAs unchanged")
         try:
+            if self._identity_resolver is not None:
+                rechecked = (
+                    self._identity_resolver.resolve_authenticated_user_id()
+                )
+                if rechecked != user_id:
+                    return fail_with(
+                        "publish",
+                        "authenticated publisher identity changed "
+                        "immediately before publication",
+                        ExecutionStatus.FAILED,
+                        None,
+                    )
+            shas = self._sha_provider.current_shas(review)
+            source, target = shas
+            if not isinstance(source, str) or not isinstance(target, str):
+                raise TypeError("SHA provider returned malformed SHAs")
+            if source != review.source_sha or target != review.target_sha:
+                return fail_with(
+                    "publish.stale_check",
+                    "source or target SHA moved immediately before "
+                    "publication; result is stale and was not published",
+                    ExecutionStatus.STALE,
+                    None,
+                )
             receipt = self._publisher.publish(report, user_id=user_id)
             # Receipt validation inside the try.
             if not isinstance(receipt, PublishReceipt):
@@ -2463,6 +2561,7 @@ class ReviewEngine:
                     status=status,
                     message=str(exc),
                 )
+                counts = getattr(exc, "inline_counts", None)
                 return finish(
                     status,
                     report.verdict,
@@ -2480,14 +2579,40 @@ class ReviewEngine:
                     publish_receipt_id=summary_id,
                     publication_outcome="partial",
                     publication_detail=str(exc),
+                    publication_marker=getattr(exc, "marker", "") or "",
+                    inline_receipts=tuple(
+                        getattr(exc, "inline_receipts", ()) or ()
+                    ),
+                    inline_planned=int(getattr(counts, "planned", 0) or 0),
+                    inline_created=int(getattr(counts, "created", 0) or 0),
+                    inline_skipped=int(getattr(counts, "skipped", 0) or 0),
+                    inline_capped=int(getattr(counts, "capped", 0) or 0),
+                    inline_failed=int(getattr(counts, "failed", 0) or 0),
+                    inline_unknown=int(getattr(counts, "unknown", 0) or 0),
+                    inline_not_attempted=int(
+                        getattr(counts, "not_attempted", 0) or 0
+                    ),
                     preserve_verdict=True,
                     trusted_failure_diagnostic=self._trusted_failure_text(
                         exc, session
                     ),
                 )
+            if getattr(exc, "stale", False):
+                return fail_with(
+                    "publish.stale_check",
+                    "source or target SHA moved immediately before "
+                    "publication; result is stale and was not published",
+                    ExecutionStatus.STALE,
+                    exc,
+                )
+            outcome_message = "publisher failed; publication state is unknown"
+            if getattr(exc, "ambiguous", False):
+                outcome_message = (
+                    "publisher failed; publication outcome is ambiguous"
+                )
             return fail_with(
                 "publish",
-                "publisher failed; publication state is unknown",
+                outcome_message,
                 ExecutionStatus.FAILED, exc,
             )
         if not receipt.published:
@@ -2509,6 +2634,8 @@ class ReviewEngine:
                     receipt, "publication_outcome", "dry_run"
                 )
                 or "dry_run",
+                publication_marker=getattr(receipt, "publication_marker", "")
+                or "",
             )
         outcome = getattr(receipt, "publication_outcome", "") or "summary_only"
         detail = getattr(receipt, "publication_detail", "") or ""
@@ -2530,6 +2657,19 @@ class ReviewEngine:
             published=True, publish_receipt_id=receipt_id,
             publication_outcome=outcome,
             publication_detail=detail,
+            publication_marker=getattr(receipt, "publication_marker", "") or "",
+            inline_receipts=tuple(
+                getattr(receipt, "inline_receipts", ()) or ()
+            ),
+            inline_planned=int(getattr(receipt, "inline_planned", 0) or 0),
+            inline_created=int(getattr(receipt, "inline_created", 0) or 0),
+            inline_skipped=int(getattr(receipt, "inline_skipped", 0) or 0),
+            inline_capped=int(getattr(receipt, "inline_capped", 0) or 0),
+            inline_failed=int(getattr(receipt, "inline_failed", 0) or 0),
+            inline_unknown=int(getattr(receipt, "inline_unknown", 0) or 0),
+            inline_not_attempted=int(
+                getattr(receipt, "inline_not_attempted", 0) or 0
+            ),
         )
 
     @staticmethod

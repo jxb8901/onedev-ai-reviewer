@@ -216,6 +216,7 @@ def _write_config(
     repository_root=None,
     inline_enabled=False,
     inline_max_comments=20,
+    verified_contract=None,
 ):
     raw = {
         "version": 1,
@@ -254,6 +255,7 @@ def _write_config(
             "inline_comments": {
                 "enabled": bool(inline_enabled),
                 "max_comments": inline_max_comments,
+                "verified_contract": verified_contract,
             }
         },
     }
@@ -505,7 +507,7 @@ class LiveReviewCliE2ETests(unittest.TestCase):
             "review_text: zh-TW Chinese only",
             err,
         )
-        self.assertEqual(len(me_calls), 1)
+        self.assertGreaterEqual(len(me_calls), 2)
         self.assertEqual(len(comment_bodies), 1)
         self.assertEqual(len(llm_calls), 1)
         self.assertEqual(comment_bodies[0]["requestId"], 77)
@@ -530,12 +532,17 @@ class LiveReviewCliE2ETests(unittest.TestCase):
                     (req.get_method().upper(), full[idx + len(marker) :])
                 )
         me_idx = paths.index(("GET", "/users/me"))
+        last_me_idx = max(
+            i for i, item in enumerate(paths) if item == ("GET", "/users/me")
+        )
         final_pr_idx = max(
             i for i, item in enumerate(paths) if item == ("GET", "/pulls/77")
         )
         post_idx = paths.index(("POST", "/pull-request-comments"))
         self.assertLess(me_idx, final_pr_idx)
         self.assertLess(final_pr_idx, post_idx)
+        self.assertLess(last_me_idx, post_idx)
+        self.assertEqual(paths[post_idx - 1][0], "GET")
         content = comment_bodies[0]["content"]
         # Markdown escaping may backslash punctuation in attribution cells.
         self.assertIn("synthetic", content)
@@ -917,6 +924,8 @@ class LiveReviewCliE2ETests(unittest.TestCase):
         self.assertEqual(code, 2, err)
         self.assertIn("status: FAILED", out)
         self.assertIn("published: false", out)
+        self.assertIn("verdict: NO_FINDINGS", out)
+        self.assertIn("publication_outcome: ambiguous", out)
         self.assertEqual(len(attempts), 1)
 
     def test_redaction_keeps_secrets_out(self):
@@ -1276,6 +1285,10 @@ class LiveReviewCliE2ETests(unittest.TestCase):
         _write_config(
             self.config_path,
             inline_enabled=True,
+            verified_contract={
+                "server": "https://onedev.example.invalid",
+                "version": "16.8.0",
+            },
         )
         router = _onedev_router(self.fixture)
         router.add("GET", "/version/server", json_response("16.5.8"))
@@ -1344,10 +1357,54 @@ class LiveReviewCliE2ETests(unittest.TestCase):
         )
         self.assertEqual(len(llm_calls), 1)
 
+    def test_inline_enabled_without_contract_stays_summary_only(self):
+        _write_config(
+            self.config_path,
+            inline_enabled=True,
+        )
+        router = _onedev_router(self.fixture)
+        router.add("GET", "/version/server", json_response("16.8.0"))
+        router.add("GET", "/pulls/77/code-comments", json_response([]))
+        code_posts = []
+
+        def code_handler(request, timeout=None):
+            code_posts.append(request)
+            return FakeResponse(json.dumps(704).encode("utf-8"))
+
+        router.add("POST", "/code-comments", code_handler)
+        adapters, llm_calls, _ = self._adapters(
+            router,
+            lambda request: _llm_payload(
+                _review_json(
+                    findings=[
+                        {
+                            "severity": "major",
+                            "path": "app.py",
+                            "line": 1,
+                            "message": "問題：合成缺陷。",
+                            "evidence": "print('feature')",
+                        }
+                    ]
+                )
+            ),
+        )
+        code, out, err = self._run_cli(
+            self._base_args() + ["--publish"], adapters
+        )
+        self.assertEqual(code, 0, err)
+        self.assertIn("publication_outcome: summary_only", out)
+        self.assertIn("operator-verified", out)
+        self.assertEqual(code_posts, [])
+        self.assertEqual(len(llm_calls), 1)
+
     def test_inline_enabled_16_8_posts_code_comment(self):
         _write_config(
             self.config_path,
             inline_enabled=True,
+            verified_contract={
+                "server": "https://onedev.example.invalid",
+                "version": "16.8.0",
+            },
         )
         router = _onedev_router(self.fixture)
         router.add("GET", "/version/server", json_response("16.8.0"))
@@ -1384,6 +1441,8 @@ class LiveReviewCliE2ETests(unittest.TestCase):
         )
         self.assertEqual(code, 0, err + out)
         self.assertIn("publication_outcome: complete", out)
+        self.assertIn("inline_created: 1", out)
+        self.assertIn("inline_receipt:", out)
         self.assertEqual(len(code_bodies), 1)
         self.assertEqual(code_bodies[0]["mark"]["path"], "app.py")
         self.assertEqual(

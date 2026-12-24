@@ -12,7 +12,8 @@ capability evidence (#67), the 0.2.0.dev9 verified finding anchors
 settings. Default review stays single-shot with protocol none.
 Suggestions target skill IDs and approved reference IDs and never
 write knowledge. Inline writes stay disabled unless the operator
-enables them and the tagged 16.8 Code Comment paths respond. Live
+enables them and records an operator-verified contract for the
+actual server and version. Live
 json/native still requires verified per-alias #30 evidence. Live
 gateway, navigation, suggestion and Code Comment contracts remain
 unverified until human probes.

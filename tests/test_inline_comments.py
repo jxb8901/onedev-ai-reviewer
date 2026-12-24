@@ -14,8 +14,9 @@ from oar.clients.onedev import (
     OneDevClient,
     OneDevClientConfig,
     OneDevCredentials,
-    version_has_code_comment_crud_source,
 )
+from oar.config import VerifiedInlineContract
+from oar.publisher import PublishRefusedError
 from oar.diagnostics import ExecutionStatus
 from oar.inline_comments import (
     API_SUPPORTED,
@@ -47,12 +48,15 @@ DIFF = (
     "-old\n"
     "+new\n"
 )
+SERVER = "https://onedev.example.invalid"
+CONTRACT = VerifiedInlineContract(server=SERVER, version="16.8.0")
 FINDING = Finding(
     severity="major",
     path="app.py",
     line=2,
     message="問題：合成缺陷。\n\n建議：修正。",
     evidence="new",
+    id="F1",
 )
 UNANCHORED = Finding(
     severity="minor",
@@ -173,29 +177,93 @@ class PlanTests(unittest.TestCase):
         self.assertIn("不是正式核准", text)
         self.assertNotIn("<script>", text)
         self.assertNotIn(secret, text)
-        self.assertIn("finding=1", text)
+        self.assertIn("finding=F1", text)
+
+    def test_inline_body_keeps_marker_when_truncated(self):
+        finding = Finding(
+            severity="major",
+            path="app.py",
+            line=2,
+            message="問題：" + ("長" * 5000),
+            evidence="new",
+            id="F9",
+        )
+        text = render_inline_comment(
+            finding, make_report(findings=(finding,)), finding_index=1
+        )
+        self.assertLessEqual(len(text), 4000)
+        self.assertIn("finding=F9", text)
+        self.assertTrue(text.rstrip().endswith("finding=F9"))
 
 
 class AssessmentTests(unittest.TestCase):
+    def test_enabled_without_contract_is_unverified(self):
+        client = FakeInlineClient(version="16.8.0")
+        assessment = assess_inline_api(client, 77, actual_server=SERVER)
+        self.assertEqual(assessment.status, API_UNVERIFIED)
+        self.assertIn("operator-verified", assessment.reason)
+        self.assertEqual(client.list_calls, 0)
+
     def test_16_5_version_is_unsupported(self):
         client = FakeInlineClient(version="16.5.8")
-        assessment = assess_inline_api(client, 77)
+        assessment = assess_inline_api(
+            client,
+            77,
+            verified_contract=CONTRACT,
+            actual_server=SERVER,
+        )
         self.assertEqual(assessment.status, API_UNSUPPORTED)
         self.assertEqual(client.list_calls, 0)
-        self.assertFalse(version_has_code_comment_crud_source("16.5.8"))
+
+    def test_later_version_is_not_assumed_supported(self):
+        client = FakeInlineClient(version="16.9.0")
+        assessment = assess_inline_api(
+            client,
+            77,
+            verified_contract=CONTRACT,
+            actual_server=SERVER,
+        )
+        self.assertEqual(assessment.status, API_UNVERIFIED)
+        self.assertEqual(client.list_calls, 0)
 
     def test_unreadable_version_is_unverified(self):
         client = FakeInlineClient(version_error=RuntimeError("no version"))
-        assessment = assess_inline_api(client, 77)
+        assessment = assess_inline_api(
+            client,
+            77,
+            verified_contract=CONTRACT,
+            actual_server=SERVER,
+        )
         self.assertEqual(assessment.status, API_UNVERIFIED)
 
-    def test_16_8_list_success_is_present_not_verified_contract(self):
+    def test_matching_contract_and_list_allows_supported(self):
         client = FakeInlineClient(version="16.8.0")
-        assessment = assess_inline_api(client, 77)
+        assessment = assess_inline_api(
+            client,
+            77,
+            verified_contract=CONTRACT,
+            actual_server=SERVER,
+        )
         self.assertEqual(assessment.status, API_SUPPORTED)
-        self.assertIn("unverified", assessment.reason)
+        self.assertIn("operator-verified", assessment.reason)
         self.assertEqual(client.list_calls, 1)
         self.assertEqual(client.creates, [])
+
+
+def _inline_publisher(transport, client, **kwargs):
+    values = dict(
+        dry_run=False,
+        inline_enabled=True,
+        onedev_client=client,
+        request_id=77,
+        project_id=42,
+        freshness_check=lambda report: None,
+        identity_check=lambda: 9,
+        verified_contract=CONTRACT,
+        inline_server=SERVER,
+    )
+    values.update(kwargs)
+    return CommentPublisher(transport, **values)
 
 
 class PublisherInlineTests(unittest.TestCase):
@@ -236,14 +304,7 @@ class PublisherInlineTests(unittest.TestCase):
     def test_enabled_unsupported_api_stays_summary_only(self):
         transport = MockTransport()
         client = FakeInlineClient(version="16.5.8")
-        publisher = CommentPublisher(
-            transport,
-            dry_run=False,
-            inline_enabled=True,
-            onedev_client=client,
-            request_id=77,
-            project_id=42,
-        )
+        publisher = _inline_publisher(transport, client)
         receipt = publisher.publish(make_report(), user_id=9)
         self.assertTrue(receipt.published)
         self.assertEqual(receipt.publication_outcome, "summary_only")
@@ -261,20 +322,22 @@ class PublisherInlineTests(unittest.TestCase):
         def check(report):
             freshness.append(report.source_sha)
 
-        publisher = CommentPublisher(
+        publisher = _inline_publisher(
             transport,
-            dry_run=False,
-            inline_enabled=True,
+            client,
             inline_max_comments=20,
-            onedev_client=client,
-            request_id=77,
-            project_id=42,
             freshness_check=check,
         )
         receipt = publisher.publish(make_report(), user_id=9)
         self.assertEqual(receipt.publication_outcome, "complete")
         self.assertEqual(len(transport.calls), 1)
         self.assertEqual(len(client.creates), 1)
+        self.assertEqual(receipt.inline_planned, 1)
+        self.assertEqual(receipt.inline_created, 1)
+        self.assertEqual(receipt.inline_skipped, 1)
+        self.assertTrue(receipt.publication_marker)
+        self.assertEqual(receipt.inline_receipts[0].finding_id, "F1")
+        self.assertEqual(receipt.inline_receipts[0].outcome, "created")
         created = client.creates[0]
         self.assertEqual(created["project_id"], 42)
         self.assertEqual(created["path"], "app.py")
@@ -284,7 +347,7 @@ class PublisherInlineTests(unittest.TestCase):
         self.assertEqual(created["new_commit_hash"], SRC)
         self.assertEqual(created["pull_request_id"], 77)
         self.assertIn("嚴重程度", created["content"])
-        self.assertEqual(freshness, [SRC])
+        self.assertEqual(freshness, [SRC, SRC])
         summary = transport.calls[0]["body"]
         self.assertIn("missing", summary)
         self.assertIn("合成摘要", summary)
@@ -301,14 +364,7 @@ class PublisherInlineTests(unittest.TestCase):
         )
         transport = MockTransport()
         client = FakeInlineClient(version="16.8.0")
-        publisher = CommentPublisher(
-            transport,
-            dry_run=False,
-            inline_enabled=True,
-            onedev_client=client,
-            request_id=77,
-            project_id=42,
-        )
+        publisher = _inline_publisher(transport, client)
         receipt = publisher.publish(
             make_report(knowledge_suggestions=(suggestion,)), user_id=9
         )
@@ -334,14 +390,7 @@ class PublisherInlineTests(unittest.TestCase):
             version="16.8.0",
             create_error=TimeoutError("synthetic timeout"),
         )
-        publisher = CommentPublisher(
-            transport,
-            dry_run=False,
-            inline_enabled=True,
-            onedev_client=client,
-            request_id=77,
-            project_id=42,
-        )
+        publisher = _inline_publisher(transport, client)
         with self.assertRaises(PartialPublishError) as raised:
             publisher.publish(
                 make_report(findings=(FINDING, extra)), user_id=9
@@ -354,14 +403,59 @@ class PublisherInlineTests(unittest.TestCase):
         self.assertEqual(outcomes[0], "unknown")
         self.assertIn("not_attempted", outcomes)
         self.assertTrue(err.ambiguous)
+        self.assertEqual(err.inline_counts.unknown, 1)
+        self.assertEqual(err.inline_counts.not_attempted, 1)
+
+    def test_malformed_receipt_includes_remaining_items(self):
+        transport = MockTransport()
+        extra = Finding(
+            severity="info",
+            path="app.py",
+            line=1,
+            message="問題：第二處。",
+            evidence="keep",
+            id="F2",
+        )
+        client = FakeInlineClient(version="16.8.0")
+
+        def bad_create(**kwargs):
+            client.creates.append(kwargs)
+            return 0
+
+        client.create_code_comment = bad_create
+        publisher = _inline_publisher(transport, client)
+        with self.assertRaises(PartialPublishError) as raised:
+            publisher.publish(
+                make_report(findings=(FINDING, extra)), user_id=9
+            )
+        outcomes = [item.outcome for item in raised.exception.inline_receipts]
+        self.assertEqual(outcomes, ["unknown", "not_attempted"])
 
     def test_stale_before_inline_write_stops(self):
         transport = MockTransport()
         client = FakeInlineClient(version="16.8.0")
 
-        def stale(report):
-            raise RuntimeError("sha moved")
+        calls = []
 
+        def stale(report):
+            calls.append(report.source_sha)
+            if len(calls) > 1:
+                raise RuntimeError("sha moved")
+
+        publisher = _inline_publisher(
+            transport, client, freshness_check=stale
+        )
+        with self.assertRaises(PartialPublishError) as raised:
+            publisher.publish(make_report(), user_id=9)
+        self.assertTrue(raised.exception.stale)
+        self.assertEqual(client.creates, [])
+        self.assertEqual(len(transport.calls), 1)
+        outcomes = [item.outcome for item in raised.exception.inline_receipts]
+        self.assertEqual(outcomes, ["not_attempted"])
+
+    def test_missing_freshness_fails_closed_for_inline(self):
+        transport = MockTransport()
+        client = FakeInlineClient(version="16.8.0")
         publisher = CommentPublisher(
             transport,
             dry_run=False,
@@ -369,11 +463,24 @@ class PublisherInlineTests(unittest.TestCase):
             onedev_client=client,
             request_id=77,
             project_id=42,
-            freshness_check=stale,
+            identity_check=lambda: 9,
+            verified_contract=CONTRACT,
+            inline_server=SERVER,
         )
-        with self.assertRaises(PartialPublishError) as raised:
+        with self.assertRaises(PublishRefusedError):
             publisher.publish(make_report(), user_id=9)
-        self.assertTrue(raised.exception.stale)
+        self.assertEqual(transport.calls, [])
+        self.assertEqual(client.creates, [])
+
+    def test_enabled_without_contract_stays_summary_only(self):
+        transport = MockTransport()
+        client = FakeInlineClient(version="16.8.0")
+        publisher = _inline_publisher(
+            transport, client, verified_contract=None
+        )
+        receipt = publisher.publish(make_report(), user_id=9)
+        self.assertEqual(receipt.publication_outcome, "summary_only")
+        self.assertIn("operator-verified", receipt.publication_detail)
         self.assertEqual(client.creates, [])
         self.assertEqual(len(transport.calls), 1)
 
@@ -387,14 +494,7 @@ class PublisherInlineTests(unittest.TestCase):
                 "denied", stage="onedev_pr_code_comments", http_status=403
             ),
         )
-        publisher = CommentPublisher(
-            transport,
-            dry_run=False,
-            inline_enabled=True,
-            onedev_client=client,
-            request_id=77,
-            project_id=42,
-        )
+        publisher = _inline_publisher(transport, client)
         receipt = publisher.publish(make_report(), user_id=9)
         self.assertEqual(receipt.publication_outcome, "summary_only")
         self.assertIn("permission", receipt.publication_detail)

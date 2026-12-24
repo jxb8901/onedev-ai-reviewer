@@ -11,16 +11,20 @@ Issue #43 Phase B (parent #47): trusted
 `max_comments` (default 20, integer 1..100). Enabling inline comments
 alone never authorizes writes. Dry-run and existing `--publish`
 authorization stay authoritative. Disabled or omitted config keeps
-summary-only publication. When enabled, OAR uses the tagged OneDev
-`v16.8.0` Code Comment REST contract (`GET /pulls/{id}/code-comments`,
-`POST /code-comments`) only after a read-only version and list
-preflight. Unsupported or unverified live behavior stays summary-only
-with an explicit diagnostic and never attempts undocumented writes.
+summary-only publication. Inline writes also require
+`publication.inline_comments.verified_contract` recording the
+operator-verified server origin and exact version. Version `>=16.8`
+plus a GET list is not verification, and later versions are not
+assumed supported. Unsupported or unverified live behavior stays
+summary-only with an explicit diagnostic and never attempts
+undocumented writes.
 Eligible findings reuse #42 verified anchors; unanchorable or capped
 findings remain in the Chinese summary. Knowledge suggestions from
-#49 stay in that summary. No extra LLM call. Preflight, SHA recheck
-before every inline write, stop on partial/ambiguous failure,
-receipts, no blind retry or deletion. The live 16.8 host contract is
+#49 stay in that summary. No extra LLM call. Identity and SHA are
+rechecked immediately before the summary and each inline write.
+Publication receipts, the correlation marker and inline counts are
+reported. Publication failures keep the review verdict. No blind
+retry or deletion. The live 16.8 host contract is
 **not** verified. This build does not reuse `0.2.0.dev2` through
 `0.2.0.dev10`. Matching
 [acceptance guide](docs/acceptance/0.2.0.dev11.md). This package
