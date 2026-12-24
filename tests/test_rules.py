@@ -417,6 +417,150 @@ class FindingReferenceTests(unittest.TestCase):
             )
         )
 
+    def test_near_limit_json_and_native_measure_tool_prompt(self) -> None:
+        from oar.budget import BudgetConfigError, plan_adaptive_budget
+        from oar.reviewer import _system_prompt_for_review
+        from oar.skills import build_skill_tool_registry, supplied_rules_item
+        from oar.tools import (
+            PROTOCOL_JSON,
+            PROTOCOL_NATIVE,
+            Message,
+            estimate_request_tokens,
+        )
+
+        review = make_input()
+        # Tool-enabled review plans with this ratio. The limit must let the
+        # none-protocol prompt plus the rule manifest fit, while the real
+        # json/native prompt plus that manifest does not.
+        ratio = 0.15
+        reserve = 1024
+
+        def fits(estimated, limit):
+            try:
+                return plan_adaptive_budget(
+                    estimated,
+                    limit,
+                    safety_margin_ratio=ratio,
+                    output_reserve_tokens=reserve,
+                ).fits
+            except BudgetConfigError:
+                return False
+
+        def request_estimate(knowledge, protocol, tools):
+            payload = {
+                "identity": {
+                    "project": review.project,
+                    "pr_number": review.pr_number,
+                    "source_sha": review.source_sha,
+                    "target_sha": review.target_sha,
+                    "merge_base_sha": review.merge_base_sha,
+                    "changed_paths": list(review.changed_paths),
+                    "diff_evidence_source": review.diff_evidence_source,
+                },
+                "requirements": review.requirements,
+                "knowledge": [
+                    {
+                        "name": item.name,
+                        "mandatory": item.mandatory,
+                        "content": item.content,
+                    }
+                    for item in knowledge
+                ],
+                "untrusted_pr_data": {
+                    "title": review.title,
+                    "description": review.description,
+                    "diff": review.diff,
+                },
+            }
+            user = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+            system = _system_prompt_for_review(None, tool_protocol=protocol)
+            offered = tools if protocol == PROTOCOL_NATIVE else ()
+            return estimate_request_tokens(
+                (Message("system", system), Message("user", user)),
+                offered,
+            )
+
+        for protocol in (PROTOCOL_JSON, PROTOCOL_NATIVE):
+            with self.subTest(protocol=protocol):
+                provider = SkillKnowledgeProvider(
+                    SkillSpec(
+                        roots=(str(SAMPLE_ROOT),),
+                        mandatory=("always-on",),
+                        optional=("python-style",),
+                    )
+                )
+                items, manifest = provider.load_with_manifest(review)
+                mandatory_only = tuple(
+                    item for item in items if "python-style" not in item.name
+                )
+                kept = mandatory_only + (
+                    supplied_rules_item(mandatory_only, manifest),
+                )
+                full = items + (supplied_rules_item(items, manifest),)
+                none_full = measure_prompt_bytes(review, full, tool_protocol="none")
+                tool_full = measure_prompt_bytes(
+                    review, full, tool_protocol=protocol
+                )
+                tool_kept = measure_prompt_bytes(
+                    review, kept, tool_protocol=protocol
+                )
+                tool_group = measure_prompt_bytes(
+                    review, items, tool_protocol=protocol
+                )
+                registry = build_skill_tool_registry(
+                    provider,
+                    max_result_bytes=max(
+                        32 * 1024, provider.spec.max_file_bytes + 2048
+                    ),
+                )
+                kept_request = request_estimate(
+                    kept, protocol, registry.native_tools()
+                )
+                limit = None
+                for candidate in range(reserve + 1, tool_full + reserve + 4096):
+                    if (
+                        fits(none_full, candidate)
+                        and not fits(tool_full, candidate)
+                        and fits(tool_kept, candidate)
+                        and fits(tool_group, candidate)
+                        and fits(kept_request, candidate)
+                    ):
+                        limit = candidate
+                        break
+                self.assertIsNotNone(limit)
+                report = ReviewEngine(
+                    _Scripted([_final_stop(result_json([FINDING]))]),
+                    knowledge=SkillKnowledgeProvider(
+                        SkillSpec(
+                            roots=(str(SAMPLE_ROOT),),
+                            mandatory=("always-on",),
+                            optional=("python-style",),
+                        )
+                    ),
+                    tool_protocol=protocol,
+                    max_output_tokens=16000,
+                    context_limit_tokens=limit,
+                    output_reserve_tokens=reserve,
+                    safety_margin_ratio=ratio,
+                ).run(review, model="qwen")
+                self.assertEqual(report.status, ExecutionStatus.COMPLETED)
+                self.assertIn("skill/always-on/SKILL.md", report.knowledge_names)
+                self.assertNotIn(
+                    "skill/python-style/SKILL.md", report.knowledge_names
+                )
+                self.assertNotIn(
+                    "skill/python-style/references/naming.md",
+                    report.knowledge_names,
+                )
+                self.assertIn("syn-bounds", report.supplied_rule_ids)
+                self.assertNotIn("syn-style", report.supplied_rule_ids)
+                self.assertTrue(
+                    any(
+                        "python-style" in skipped and "budget" in skipped
+                        for skipped in report.knowledge_skipped
+                    )
+                )
+
     def test_fixed_bounds_prune_optional_skill_group(self) -> None:
         import oar.reviewer as reviewer_mod
 
@@ -719,6 +863,21 @@ class DynamicCitationTests(unittest.TestCase):
                     self.assertNotEqual(report.status, ExecutionStatus.COMPLETED)
                     self.assertNotIn("syn-notes", report.supplied_rule_ids)
                     self.assertNotIn("skill/notes/SKILL.md", report.knowledge_names)
+
+
+def _final_stop(content):
+    from oar.llm import ChatResponse, Usage
+
+    return ChatResponse(
+        content=content,
+        requested_model="qwen",
+        actual_model="mock:qwen",
+        finish_reason="stop",
+        usage=Usage(8, 4, 12),
+        request_id="req-final",
+        latency_ms=1,
+        mode="mock",
+    )
 
 
 class _Scripted(object):

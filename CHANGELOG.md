@@ -16,7 +16,9 @@ denied, undelivered, and budget-omitted rule IDs fail closed. Generic
 findings are not force-mapped. If the supplied-rule manifest exceeds
 the prompt budget or a fixed item/byte bound, the engine prunes the
 whole optional skill group, including required references, and
-reconciles the manifest. Supplied coverage is not treated as proof of
+reconciles the manifest. That attach measurement uses the review tool
+protocol, so a near-limit `json` or `native` prompt prunes the same
+optional group instead of failing the later prompt check. Supplied coverage is not treated as proof of
 reasoning or compliance. Legacy findings without `rule_ids` remain
 valid. Traditional Chinese rendering, stale publication guards and
 redaction are unchanged. This build includes #55 retrieval from

@@ -2865,7 +2865,10 @@ class ReviewEngine:
             if not over_fixed:
                 try:
                     size = measure_prompt_bytes(
-                        review, candidate, self._extra_system
+                        review,
+                        candidate,
+                        self._extra_system,
+                        tool_protocol=self._tool_protocol,
                     )
                 except (UnicodeEncodeError, ValueError, TypeError) as exc:
                     err = ReviewError(
