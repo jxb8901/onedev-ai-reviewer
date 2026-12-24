@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 
 from oar.diagnostics import ExecutionStatus
-from oar.llm import ChatResponse, Message, ToolCall, Usage
+from oar.llm import ChatResponse, LLMTimeoutError, Message, ToolCall, Usage
 from oar.reviewer import ReviewEngine, ReviewInput
 from oar.skills import (
     SkillKnowledgeProvider,
@@ -583,6 +583,59 @@ class SkillSupplyDeliveryTests(unittest.TestCase):
                 "skill/notes/SKILL.md",
                 [item.path for item in provider.last_manifest.selected],
             )
+
+    def test_later_turn_failure_keeps_earlier_delivered_skill(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for skill_id, rule_id in (("alpha", "syn-alpha"), ("beta", "syn-beta")):
+                skill = Path(tmp) / skill_id
+                skill.mkdir()
+                (skill / "SKILL.md").write_text(
+                    "# {0} skill\n".format(skill_id), encoding="utf-8"
+                )
+                (skill / "skill.json").write_text(
+                    json.dumps({"id": skill_id, "rule_ids": [rule_id]}),
+                    encoding="utf-8",
+                )
+            provider = SkillKnowledgeProvider(SkillSpec(roots=(tmp,)))
+            client = ScriptedClient(
+                [
+                    _response(
+                        json.dumps(
+                            {
+                                "name": "get_skill",
+                                "arguments": {"skill_id": "alpha"},
+                            }
+                        )
+                    ),
+                    _response(
+                        json.dumps(
+                            {
+                                "name": "get_skill",
+                                "arguments": {"skill_id": "beta"},
+                            }
+                        )
+                    ),
+                    LLMTimeoutError("synthetic timeout"),
+                ]
+            )
+            engine = ReviewEngine(
+                client,
+                knowledge=provider,
+                tool_protocol=PROTOCOL_JSON,
+                max_output_tokens=16000,
+            )
+            report = engine.run(make_input(), model="qwen")
+            self.assertNotEqual(report.status.value, "COMPLETED")
+            selected = [item.path for item in provider.last_manifest.selected]
+            self.assertIn("skill/alpha/SKILL.md", selected)
+            self.assertNotIn("skill/beta/SKILL.md", selected)
+            statuses = {
+                (item.skill_id, item.status)
+                for item in provider.last_manifest.tool_results
+                if item.name == "get_skill" and not item.reference_id
+            }
+            self.assertIn(("alpha", "supplied"), statuses)
+            self.assertIn(("beta", "undelivered"), statuses)
 
     def test_adapter_output_cap_is_used_without_engine_override(self):
         with tempfile.TemporaryDirectory() as tmp:

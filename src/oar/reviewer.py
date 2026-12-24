@@ -889,6 +889,29 @@ def digest_knowledge(knowledge: Tuple[KnowledgeItem, ...]) -> str:
     return h.hexdigest()
 
 
+class _SkillDeliveryClient(object):
+    """Commit staged skill supplies after each successful completion."""
+
+    def __init__(self, inner, knowledge):
+        # type: (Any, Any) -> None
+        self._inner = inner
+        self._knowledge = knowledge
+
+    def complete(self, request):
+        # type: (Any) -> Any
+        from oar.skills import finalize_skill_supplies
+
+        response = self._inner.complete(request)
+        # A successful completion means the previous tool-result turn, if
+        # any, was delivered. Commit that batch before later handlers run.
+        finalize_skill_supplies(self._knowledge, True)
+        return response
+
+    def __getattr__(self, name):
+        # type: (str) -> Any
+        return getattr(self._inner, name)
+
+
 def _verdict(findings: Tuple[Finding, ...]) -> Verdict:
     if any(f.severity in ("critical", "major") for f in findings):
         return Verdict.CHANGES_REQUIRED
@@ -1593,8 +1616,11 @@ class ReviewEngine:
                         ),
                         output_reserve_tokens=max(1, self._output_reserve_tokens),
                     )
+            llm = self._llm
+            if protocol != PROTOCOL_NONE:
+                llm = _SkillDeliveryClient(self._llm, self._knowledge)
             controller = ToolController(
-                self._llm,
+                llm,
                 protocol=protocol,
                 registry=registry,
                 limits=limits,
@@ -1613,6 +1639,8 @@ class ReviewEngine:
                     run_id=run_id,
                 )
             except Exception:
+                # Abort only the still-pending batch. Earlier turns that
+                # completed successfully already committed their supplies.
                 finalize_skill_supplies(self._knowledge, False)
                 raise
             finalize_skill_supplies(self._knowledge, True)

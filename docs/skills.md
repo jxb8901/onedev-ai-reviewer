@@ -81,9 +81,9 @@ Each load records:
 
 `SkillKnowledgeProvider.record_supplied` appends dynamically supplied
 content to the same manifest. Retrieval stages content as `retrieved`
-and commits `supplied` only after the controller delivers the tool
-result. A size, budget, timeout or cancellation failure leaves the
-content unsupplied. Retrieval uses the run snapshot digest; changed
+and commits `supplied` after the following LLM completion succeeds.
+A later size, budget, timeout or cancellation failure aborts only the
+still-pending batch; earlier delivered skills stay supplied. Retrieval uses the run snapshot digest; changed
 content is incomplete. Optional items pruned from the fitted prompt
 are not reported as supplied unless a later delivered retrieval
 returns them. Tool results record IDs, status, reason, SHA256 and
