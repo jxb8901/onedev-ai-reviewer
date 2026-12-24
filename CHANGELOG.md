@@ -13,8 +13,11 @@ IDs and approved reference IDs. Path targets, executable assets and
 unknown IDs are isolated so otherwise valid findings stay
 available and publishable.
 Optional `rule_ids` preserve traceability against supplied rule
-content. Suggestion labels are bilingual; finding presentation stays
-Traditional Chinese. Humans edit knowledge; OAR never writes skills.
+content. Suggestion headings, labels and action display labels are
+Traditional Chinese, matching finding presentation. Schema keys,
+action enums and IDs stay unchanged. Humans edit knowledge; OAR never
+writes skills. Rejection diagnostics keep the original suggestion
+index across isolation passes.
 Suggestions use the same review completion and do not add an LLM
 call by default. Paths, schema and bounds are validated and output
 is escaped. Findings and publication guards are unchanged. This

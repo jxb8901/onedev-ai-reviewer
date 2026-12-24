@@ -10,11 +10,11 @@ Synthetic example: `oar review --project group/example --pr-number 7 --publish`.
 
 ## V0.2.0 (#49)
 
-Finding presentation stays fixed Traditional Chinese (#57). Knowledge
-suggestion labels are bilingual (Traditional Chinese and English) so a
-human can review proposed skill edits. There is still no language
-configuration, CLI selector or extra LLM call. See
-[suggestions.md](suggestions.md).
+Finding presentation and knowledge suggestion headings, labels and
+action display labels are fixed Traditional Chinese. Schema keys,
+action enums, IDs, paths, code and literal excerpts stay unchanged.
+There is no language configuration, CLI selector or extra LLM call.
+See [suggestions.md](suggestions.md).
 
 ## V0.2.0 (#37)
 

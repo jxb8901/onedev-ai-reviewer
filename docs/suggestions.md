@@ -44,10 +44,12 @@ are omitted rather than failing the review.
 
 ## Presentation
 
-Finding text stays Traditional Chinese (#57). The suggestion section is
-bilingual: Traditional Chinese and English labels, plus a human-edit
-notice. Model-authored suggestion title, proposed content and rationale
-are requested in Traditional Chinese in the same review request.
+Finding text and knowledge suggestion headings, labels and action
+display labels are Traditional Chinese (#57 / #49). Schema keys,
+action enums, skill/rule/finding IDs, paths, code and literal excerpts
+stay unchanged. Model-authored suggestion title, proposed content and
+rationale are requested in Traditional Chinese in the same review
+request. There is no language configuration and no extra LLM call.
 Markdown/HTML is escaped. Findings, coverage, stale checks and
 publication guards stay in place. Incomplete, failed or stale results
 are not published as current.

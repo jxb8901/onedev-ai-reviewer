@@ -340,19 +340,23 @@ class SuggestionEngineTests(unittest.TestCase):
             report.knowledge_suggestions[0].target, "python-style/naming"
         )
 
-    def test_bilingual_publication_escapes_and_preserves_findings(self):
+    def test_chinese_publication_escapes_and_preserves_findings(self):
         evil = dict(SUGGESTION)
-        evil["title"] = "Title <script>alert(1)</script> **bold**"
+        evil["title"] = "標題 <script>alert(1)</script> **粗體**"
         client = MockLLMClient(content=result_json([FINDING], [evil]))
         report = ReviewEngine(client, knowledge=skill_provider()).run(
             make_input(), model="mock"
         )
         self.assertEqual(report.status, ExecutionStatus.COMPLETED)
         body = render_markdown(report)
-        self.assertIn("知識建議 / Knowledge suggestions", body)
-        self.assertIn("Advisory only", body)
+        self.assertIn("### 知識建議（1）", body)
         self.assertIn("不會寫入技能或知識", body)
+        self.assertIn("**動作：** 更新", body)
+        self.assertIn("**目標：**", body)
         self.assertIn("問題及建議", body)
+        self.assertNotIn("Knowledge suggestions", body)
+        self.assertNotIn("Advisory only", body)
+        self.assertNotIn("/ Action", body)
         self.assertNotIn("<script>", body)
         self.assertIn("always\\-on", body)
         self.assertEqual(len(report.findings), 1)
