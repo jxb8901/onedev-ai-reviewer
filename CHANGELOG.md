@@ -11,8 +11,11 @@ immutable commit anchors from merge-base-to-source diff hunks,
 including renames, additions, deletions, binary files and special-
 character paths. Live wire findings (`path`/`line`) and canonical
 result findings (`path`/`start_line`/`end_line`) are inspected
-without a parallel schema. Model-supplied URLs and unverified lines
-never become links. Live findings use a source-side contract;
+without a parallel schema. The default, sample and json/native
+system prompts instruct the model to report source-commit path/line,
+use merge-base only for a whole-file deletion, and set `line` to
+null when no reliable source line exists. Model-supplied URLs and
+unverified lines never become links. Live findings use a source-side contract;
 old-side anchors are used only for verified deletions. The
 Traditional Chinese summary keeps every finding; clickable blob
 locations are added only when the hunk anchor and a trusted OneDev

@@ -33,7 +33,13 @@ from oar.publisher import (
     MockTransport,
     render_markdown,
 )
-from oar.reviewer import Finding, ReviewReport, Verdict
+from oar.reviewer import (
+    Finding,
+    ReviewReport,
+    Verdict,
+    _SYSTEM_PROMPT,
+    _system_prompt_for_review,
+)
 from oar.result import Finding as ResultFinding, Severity
 
 
@@ -598,3 +604,34 @@ class WireAndCanonicalSchemaTests(unittest.TestCase):
         }
         with self.assertRaises(ValidationError):
             parse_review_result(payload)
+
+
+class SourceLinePromptTests(unittest.TestCase):
+    CONTRACT = (
+        "Report each finding path and line on the source commit. "
+        "Use a merge-base path and line only for a whole-file deletion. "
+        "If there is no reliable source line, set line to null. "
+        "Do not invent a line or report a URL."
+    )
+
+    def test_default_prompt_includes_source_line_contract(self):
+        self.assertIn(self.CONTRACT, _SYSTEM_PROMPT)
+        prompt = _system_prompt_for_review()
+        self.assertIn(self.CONTRACT, prompt)
+        self.assertIn("You have no tools", prompt)
+
+    def test_sample_prompt_includes_source_line_contract(self):
+        sample = (
+            Path(__file__).resolve().parents[1]
+            / "samples"
+            / "prompts"
+            / "system_review.v1.txt"
+        )
+        text = sample.read_text(encoding="utf-8")
+        self.assertIn(self.CONTRACT, text)
+
+    def test_tool_mode_prompts_keep_source_line_contract(self):
+        for protocol in ("json", "native"):
+            prompt = _system_prompt_for_review(tool_protocol=protocol)
+            self.assertIn(self.CONTRACT, prompt)
+            self.assertNotIn("You have no tools", prompt)

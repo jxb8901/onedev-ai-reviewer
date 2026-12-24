@@ -82,7 +82,10 @@ until #13. Public examples stay synthetic.
    Finding path checks are unconditional: empty changed paths
    disable nothing. After validation, #42 maps each finding onto
    verified diff hunks for summary navigation; unverified lines stay
-   in the finding list and do not change the verdict. Ordinary LLM/knowledge/publisher exceptions and
+   in the finding list and do not change the verdict. The system
+   prompt asks the model for source-commit path/line, merge-base
+   location only for a whole-file deletion, and `line: null` when no
+   reliable source line exists. Ordinary LLM/knowledge/publisher exceptions and
    malformed publisher receipts are normalized into structured
    reports with the original cause preserved.
 6. Derive the verdict from findings only after successful
