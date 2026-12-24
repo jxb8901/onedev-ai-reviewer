@@ -1,9 +1,10 @@
 """Fixed Traditional Chinese review text (#57).
 
 Every review uses one trusted Chinese system instruction and one
-built-in Traditional Chinese Markdown catalog. There is no language
-configuration, CLI flag, locale selection, bilingual mode, or other
-language. Canonical JSON schema keys/enums, paths, SHAs, evidence
+built-in Traditional Chinese Markdown catalog for findings. There is
+no language configuration, CLI flag, locale selection, or other
+language. Knowledge suggestion headings and labels (#49) are also
+Traditional Chinese. Canonical JSON schema keys/enums, paths, SHAs, evidence
 structure and the publication marker stay English/unchanged. Summary
 and finding string fields are Traditional Chinese in one LLM request
 (one finding per issue; no translation call). Reviewer-authored
@@ -73,6 +74,7 @@ _MARKDOWN = {
     "summary_heading": "### 摘要",
     "findings_heading": "### 發現項（{count}）",
     "finding_heading": "#### {index}.",
+    "finding_id_label": "**發現項識別碼：** {id}",
     "severity_label": "**嚴重程度：** {label}",
     "location_label": "**位置：** {location}",
     "location_unlinked": "{location}（無法建立已驗證連結：{reason}）",
@@ -117,6 +119,26 @@ _MARKDOWN = {
         "suggestion": "建議",
         "warning": "警告",
         "required": "必須",
+    },
+    "suggestions_heading": "### 知識建議（{count}）",
+    "suggestions_notice": (
+        "僅供參考：以下建議須由人工審閱後自行修改知識庫；"
+        "OAR 不會寫入技能或知識。"
+    ),
+    "suggestion_heading": "**{index}. {id}**",
+    "suggestion_action_label": "**動作：** {label}",
+    "suggestion_target_label": "**目標：** {target}",
+    "suggestion_related_label": "**相關發現：** {findings}",
+    "suggestion_rules_label": "**規則引用：** {rules}",
+    "suggestion_title_label": "**標題：** {title}",
+    "suggestion_content_label": "**建議內容：**",
+    "suggestion_rationale_label": "**理由：**",
+    "suggestion_none": "（未提出知識建議）",
+    "section_suggestions": "知識建議",
+    "suggestion_actions": {
+        "add": "新增",
+        "update": "更新",
+        "remove": "移除",
     },
 }  # type: Dict[str, object]
 

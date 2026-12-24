@@ -1,7 +1,8 @@
 # Review result schema samples (OAR-08)
 
 Canonical public example: `review_result.v1.example.json`
-(`schema_id=oar.review_result.v1`).
+(`schema_id=oar.review_result.v1`). Knowledge suggestion example:
+`knowledge_suggestions.example.json` (#49).
 
 The V0.1 dry-run review engine still accepts a transitional model-output
 shape (`version` / `coverage` / `findings`) validated structurally in

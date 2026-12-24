@@ -157,3 +157,7 @@ tool call, the run stays single-shot.
   source.
 - Token estimates are unverified against real gateway tokenizers.
 - Public CI uses synthetic samples only.
+- After selection, optional advisory suggestions (#49) may target
+  catalog skill IDs or approved `skill_id/reference_id` pairs. Humans
+  edit skills; the engine never writes them. See
+  [suggestions.md](suggestions.md).

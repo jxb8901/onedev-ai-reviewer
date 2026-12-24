@@ -27,6 +27,14 @@ from oar.diagnostics import (
     parse_execution_status,
     trusted_text,
 )
+from oar.suggestions import (
+    MAX_PROPOSED_CONTENT_CHARS,
+    KnowledgeSuggestion,
+    SuggestionError,
+    assign_finding_ids,
+    parse_knowledge_suggestions,
+    validate_related_findings,
+)
 
 # ---------------------------------------------------------------------------
 # Schema identity
@@ -39,10 +47,8 @@ MAX_RESULT_BYTES = 1_000_000
 # Finding / suggestion text bounds (reject, never silently truncate).
 MAX_SUMMARY_CHARS = 2_000
 MAX_EVIDENCE_CHARS = 8_000
-MAX_PROPOSED_TEXT_CHARS = 8_000
-MAX_RATIONALE_CHARS = 2_000
+MAX_PROPOSED_TEXT_CHARS = MAX_PROPOSED_CONTENT_CHARS
 MAX_FINDINGS = 500
-MAX_KNOWLEDGE_SUGGESTIONS = 100
 MAX_PATH_CHARS = 512
 MAX_FINDING_ID_CHARS = 128
 MAX_FINDING_RULE_IDS = 32
@@ -70,8 +76,6 @@ class Severity(str, Enum):
 # Severities that require human action before merge (advisory, not blocking).
 REQUIRED_SEVERITIES = frozenset({Severity.WARNING, Severity.REQUIRED})
 SUGGESTION_SEVERITIES = frozenset({Severity.INFO, Severity.SUGGESTION})
-
-KNOWLEDGE_ACTIONS = frozenset({"add", "update", "remove"})
 
 # Allowed top-level keys for schema v1 (unknown keys rejected).
 _TOP_KEYS = frozenset(
@@ -101,17 +105,6 @@ _FINDING_KEYS = frozenset(
         "rule_ids",
     }
 )
-_KNOWLEDGE_KEYS = frozenset(
-    {
-        "action",
-        "target",
-        "proposed_text",
-        "rationale",
-        "related_finding",
-    }
-)
-
-
 class ValidationError(ValueError):
     """Invalid review result.
 
@@ -213,30 +206,6 @@ class Finding:
             out["end_line"] = self.end_line
         if self.rule_ids:
             out["rule_ids"] = list(self.rule_ids)
-        return out
-
-
-@dataclass(frozen=True)
-class KnowledgeSuggestion:
-    """Structured knowledge change proposal (human maintenance only)."""
-
-    action: str
-    target: str
-    proposed_text: str = ""
-    rationale: str = ""
-    related_finding: str = ""
-
-    def to_dict(self) -> Dict[str, Any]:
-        out: Dict[str, Any] = {
-            "action": self.action,
-            "target": self.target,
-        }
-        if self.proposed_text:
-            out["proposed_text"] = self.proposed_text
-        if self.rationale:
-            out["rationale"] = self.rationale
-        if self.related_finding:
-            out["related_finding"] = self.related_finding
         return out
 
 
@@ -594,65 +563,11 @@ def _parse_finding(raw: object, *, index: int) -> Finding:
     )
 
 
-def _parse_knowledge(raw: object, *, index: int) -> KnowledgeSuggestion:
-    path_prefix = f"knowledge_suggestions[{index}]"
-    obj = _require_mapping(raw, field_path=path_prefix)
-    _unknown_keys(obj, _KNOWLEDGE_KEYS, field_path=path_prefix)
-    for required in ("action", "target"):
-        if required not in obj:
-            raise ValidationError(
-                f"missing required field {required}",
-                path=path_prefix,
-            )
-    action = _require_str(
-        obj["action"], field_path=f"{path_prefix}.action", max_chars=32
-    )
-    if action not in KNOWLEDGE_ACTIONS:
-        raise ValidationError(
-            "invalid knowledge action",
-            path=f"{path_prefix}.action",
-        )
-    target = _require_str(
-        obj["target"],
-        field_path=f"{path_prefix}.target",
-        max_chars=MAX_PATH_CHARS,
-    )
-    # Knowledge targets are repository- or knowledge-root relative paths.
-    validate_repo_relative_path(target, field_path=f"{path_prefix}.target")
-    proposed = _optional_str(
-        obj,
-        "proposed_text",
-        field_path=f"{path_prefix}.proposed_text",
-        max_chars=MAX_PROPOSED_TEXT_CHARS,
-    )
-    if action in {"add", "update"} and not proposed.strip():
-        raise ValidationError(
-            "proposed_text required for add/update",
-            path=f"{path_prefix}.proposed_text",
-        )
-    if action == "remove" and proposed.strip():
-        raise ValidationError(
-            "proposed_text must be empty for remove",
-            path=f"{path_prefix}.proposed_text",
-        )
-    rationale = _optional_str(
-        obj,
-        "rationale",
-        field_path=f"{path_prefix}.rationale",
-        max_chars=MAX_RATIONALE_CHARS,
-    )
-    related = _optional_str(
-        obj,
-        "related_finding",
-        field_path=f"{path_prefix}.related_finding",
-        max_chars=MAX_FINDING_ID_CHARS,
-    )
-    return KnowledgeSuggestion(
-        action=action,
-        target=target,
-        proposed_text=proposed,
-        rationale=rationale,
-        related_finding=related.strip() if related else "",
+def _suggestion_error(exc: SuggestionError) -> ValidationError:
+    return ValidationError(
+        exc.message,
+        path=exc.path,
+        trusted_detail=exc.trusted_detail,
     )
 
 
@@ -742,40 +657,22 @@ def parse_review_result(payload: object) -> ReviewResult:
         _parse_finding(item, index=i) for i, item in enumerate(findings_raw)
     )
 
-    # Duplicate finding ids are rejected so memory can key on them later.
-    seen_ids: Set[str] = set()
-    for i, finding in enumerate(findings):
-        if not finding.id:
-            continue
-        if finding.id in seen_ids:
-            raise ValidationError(
-                "duplicate finding id",
-                path=f"findings[{i}].id",
-            )
-        seen_ids.add(finding.id)
+    try:
+        findings = assign_finding_ids(findings)
+    except SuggestionError as exc:
+        raise ValidationError(
+            "duplicate finding id",
+            path=exc.path or "findings",
+        )
 
     suggestions_raw = obj.get("knowledge_suggestions", [])
-    if not isinstance(suggestions_raw, list):
-        raise ValidationError("must be an array", path="knowledge_suggestions")
-    if len(suggestions_raw) > MAX_KNOWLEDGE_SUGGESTIONS:
-        raise ValidationError(
-            f"exceeds {MAX_KNOWLEDGE_SUGGESTIONS} suggestions",
-            path="knowledge_suggestions",
+    try:
+        suggestions = parse_knowledge_suggestions(suggestions_raw)
+        validate_related_findings(
+            suggestions, [finding.id for finding in findings]
         )
-    suggestions = tuple(
-        _parse_knowledge(item, index=i)
-        for i, item in enumerate(suggestions_raw)
-    )
-    finding_ids = {f.id for f in findings if f.id}
-    for i, suggestion in enumerate(suggestions):
-        if (
-            suggestion.related_finding
-            and suggestion.related_finding not in finding_ids
-        ):
-            raise ValidationError(
-                "related_finding does not match any finding id",
-                path=f"knowledge_suggestions[{i}].related_finding",
-            )
+    except SuggestionError as exc:
+        raise _suggestion_error(exc)
 
     # COMPLETED requires verified mandatory coverage (architecture / ADR-012).
     if execution_status is ExecutionStatus.COMPLETED:
@@ -946,11 +843,14 @@ def build_fixture_payload(name: str) -> Union[Dict[str, Any], str]:
             ],
             "knowledge_suggestions": [
                 {
+                    "id": "KS1",
                     "action": "update",
-                    "target": "knowledge/style.md",
-                    "proposed_text": "Prefer descriptive helper names.",
-                    "rationale": "Aligns with finding F1.",
-                    "related_finding": "F1",
+                    "target": "python-style",
+                    "related_findings": ["F1"],
+                    "title": "釐清輔助函式命名規則",
+                    "proposed_content": "Prefer descriptive helper names.",
+                    "rationale": "對應發現項 F1。",
+                    "rule_ids": ["syn-style"],
                 }
             ],
         }

@@ -78,7 +78,12 @@ until #13. Public examples stay synthetic.
    or publish. Optional finding `rule_ids` must match rule content
    actually supplied in that run (#52). Catalog-only or budget-omitted
    rules cannot be cited. Generic findings are not force-mapped.
-   Dynamic #55 retrieval is not on this path.
+   Optional `knowledge_suggestions` (#49) may accompany findings on the
+   same completion. Targets must be approved skill or reference IDs.
+   Invalid optional suggestions are isolated with sanitized rejection
+   paths; otherwise valid findings, coverage gates and verdict stay
+   available for publication. Dynamic #55 retrieval, when enabled, still
+   uses the shared controller; suggestions do not add an LLM call.
    Finding path checks are unconditional: empty changed paths
    disable nothing. After validation, #42 maps each finding onto
    verified diff hunks for summary navigation; unverified lines stay

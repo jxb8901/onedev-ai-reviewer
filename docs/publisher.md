@@ -24,6 +24,12 @@ CLI subcommand yet (see Limitations), and no built-in live transport.
   digest and other machine identity stay in diagnostics and the
   idempotency marker. Severities/coverage use canonical OAR-08
   (`oar.result`) values; legacy engine severity names map onto them.
+- Optional Traditional Chinese knowledge suggestions (#49) after
+  findings. Headings, labels and action display labels are Traditional
+  Chinese. A human-edit notice states that OAR never writes skills.
+  Suggestion Markdown is escaped.
+  Findings remain the review content; suggestions never change the
+  verdict or publication guards.
 - Summary and numbered findings. Each finding is an independent
   Markdown block with blank lines before/after, separating severity,
   file/line, evidence and a neutral **問題及建議** section that

@@ -109,8 +109,9 @@ selected/skipped counts on stderr.
   supported. Profile selection of skill roots and IDs is #37. In-review
   retrieval by catalog ID is #55.
 - No AI-assisted selection.
-- No knowledge suggestions publication (structured suggestions are
-  OAR-08 schema / later publisher work).
+- Human-only knowledge suggestions (#49) target skill IDs and approved
+  reference IDs after selection. See [suggestions.md](suggestions.md).
+  OAR never writes knowledge.
 - Context limit and token estimates are unverified against real
   gateway tokenizers.
 - Real acceptance requires an internal knowledge root; public CI uses
