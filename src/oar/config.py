@@ -392,22 +392,33 @@ class ProfilesConfig:
         }
 
 
-def normalize_inline_server(value: object) -> str:
-    """Return a comparable origin for a trusted OneDev base URL."""
+def normalize_inline_server(value: object, *, recorded: bool = False) -> str:
+    """Return a comparable origin for a trusted OneDev base URL.
+
+    ``recorded=True`` rejects path, query and fragment instead of stripping
+    them. Malformed URLs, including invalid ports and IPv6, return empty.
+    """
     if not isinstance(value, str):
         return ""
     text = value.strip()
     if not text or len(text) > _INLINE_SERVER_MAX_CHARS:
         return ""
-    parsed = urlsplit(text)
+    try:
+        parsed = urlsplit(text)
+        port = parsed.port
+    except ValueError:
+        return ""
     if parsed.scheme not in ("https", "http") or not parsed.netloc:
         return ""
     if parsed.username or parsed.password:
         return ""
+    if recorded and (
+        parsed.path not in ("", "/") or parsed.query or parsed.fragment
+    ):
+        return ""
     host = parsed.hostname or ""
     if not host:
         return ""
-    port = parsed.port
     default_port = 443 if parsed.scheme == "https" else 80
     if port is None or port == default_port:
         netloc = host.lower()
@@ -1070,12 +1081,11 @@ def _parse_verified_inline_contract(
     _check_unknown(set(raw), _VERIFIED_CONTRACT_KEYS, where)
     server = raw.get("server")
     version = raw.get("version")
-    origin = normalize_inline_server(server)
+    origin = normalize_inline_server(server, recorded=True)
     if not origin:
         raise ConfigError(
-            "{0}.server: must be an http(s) origin without credentials".format(
-                where
-            )
+            "{0}.server: must be an http(s) origin without credentials, "
+            "path, query or fragment".format(where)
         )
     if not isinstance(version, str) or not _INLINE_VERSION_RE.fullmatch(
         version.strip()

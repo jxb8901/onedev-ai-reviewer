@@ -297,15 +297,13 @@ def _versions_match(live, recorded):
         return False
     live_text = live.strip()
     recorded_text = recorded.strip()
-    if live_text == recorded_text:
-        return True
-    live_tuple = parse_onedev_version_tuple(live_text)
-    recorded_tuple = parse_onedev_version_tuple(recorded_text)
-    return (
-        live_tuple is not None
-        and recorded_tuple is not None
-        and live_tuple == recorded_tuple
-    )
+    return bool(live_text) and live_text == recorded_text
+
+
+def _meets_inline_minimum(version):
+    # type: (object) -> bool
+    parsed = parse_onedev_version_tuple(version)
+    return parsed is not None and parsed >= (16, 8, 0)
 
 
 def assess_inline_api(
@@ -330,7 +328,7 @@ def assess_inline_api(
             "contract; enabled alone is not evidence",
         )
     recorded_server = normalize_inline_server(
-        getattr(verified_contract, "server", "")
+        getattr(verified_contract, "server", ""), recorded=True
     )
     recorded_version = getattr(verified_contract, "version", "")
     actual_origin = normalize_inline_server(actual_server)
@@ -379,6 +377,12 @@ def assess_inline_api(
             API_UNVERIFIED,
             "inline_comments_unverified: live server version does not match "
             "the operator-verified contract",
+        )
+    if not _meets_inline_minimum(version):
+        return InlineApiAssessment(
+            API_UNSUPPORTED,
+            "inline_comments_unsupported: live server version is below the "
+            "tagged 16.8.0 Code Comment family",
         )
     try:
         rows = client.get_pull_request_code_comments(request_id)

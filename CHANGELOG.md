@@ -13,9 +13,11 @@ alone never authorizes writes. Dry-run and existing `--publish`
 authorization stay authoritative. Disabled or omitted config keeps
 summary-only publication. Inline writes also require
 `publication.inline_comments.verified_contract` recording the
-operator-verified server origin and exact version. Version `>=16.8`
-plus a GET list is not verification, and later versions are not
-assumed supported. Unsupported or unverified live behavior stays
+operator-verified server origin and exact version. Version strings
+must match exactly after trimming; a suffix or extra component is
+not a match. A recorded and live version below 16.8.0 stays
+summary-only. Version `>=16.8` plus a GET list is not verification,
+and later versions are not assumed supported. Unsupported or unverified live behavior stays
 summary-only with an explicit diagnostic and never attempts
 undocumented writes.
 Eligible findings reuse #42 verified anchors; unanchorable or capped

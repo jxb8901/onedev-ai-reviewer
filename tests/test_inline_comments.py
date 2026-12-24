@@ -236,6 +236,31 @@ class AssessmentTests(unittest.TestCase):
         )
         self.assertEqual(assessment.status, API_UNVERIFIED)
 
+    def test_suffix_or_fourth_component_does_not_match(self):
+        for live in ("16.8.0-rc1", "16.8.0.1"):
+            client = FakeInlineClient(version=live)
+            assessment = assess_inline_api(
+                client,
+                77,
+                verified_contract=CONTRACT,
+                actual_server=SERVER,
+            )
+            self.assertEqual(assessment.status, API_UNVERIFIED, live)
+            self.assertEqual(client.list_calls, 0, live)
+
+    def test_matching_16_5_is_unsupported_without_list(self):
+        client = FakeInlineClient(version="16.5.8")
+        assessment = assess_inline_api(
+            client,
+            77,
+            verified_contract=VerifiedInlineContract(
+                server=SERVER, version="16.5.8"
+            ),
+            actual_server=SERVER,
+        )
+        self.assertEqual(assessment.status, API_UNSUPPORTED)
+        self.assertEqual(client.list_calls, 0)
+
     def test_matching_contract_and_list_allows_supported(self):
         client = FakeInlineClient(version="16.8.0")
         assessment = assess_inline_api(
@@ -471,6 +496,34 @@ class PublisherInlineTests(unittest.TestCase):
             publisher.publish(make_report(), user_id=9)
         self.assertEqual(transport.calls, [])
         self.assertEqual(client.creates, [])
+
+    def test_suffix_or_fourth_component_writes_nothing_inline(self):
+        for live in ("16.8.0-rc1", "16.8.0.1"):
+            transport = MockTransport()
+            client = FakeInlineClient(version=live)
+            publisher = _inline_publisher(transport, client)
+            receipt = publisher.publish(make_report(), user_id=9)
+            self.assertEqual(receipt.publication_outcome, "summary_only", live)
+            self.assertEqual(client.creates, [], live)
+            self.assertEqual(client.list_calls, 0, live)
+            self.assertEqual(len(transport.calls), 1, live)
+
+    def test_matching_16_5_writes_nothing_inline(self):
+        transport = MockTransport()
+        client = FakeInlineClient(version="16.5.8")
+        publisher = _inline_publisher(
+            transport,
+            client,
+            verified_contract=VerifiedInlineContract(
+                server=SERVER, version="16.5.8"
+            ),
+        )
+        receipt = publisher.publish(make_report(), user_id=9)
+        self.assertEqual(receipt.publication_outcome, "summary_only")
+        self.assertIn("unsupported", receipt.publication_detail)
+        self.assertEqual(client.creates, [])
+        self.assertEqual(client.list_calls, 0)
+        self.assertEqual(len(transport.calls), 1)
 
     def test_enabled_without_contract_stays_summary_only(self):
         transport = MockTransport()

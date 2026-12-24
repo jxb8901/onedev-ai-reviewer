@@ -452,6 +452,56 @@ class PublicationConfigTests(unittest.TestCase):
                     }
                 }
             },
+            {
+                "publication": {
+                    "inline_comments": {
+                        "verified_contract": {
+                            "server": "https://onedev.example.invalid/onedev",
+                            "version": "16.8.0",
+                        }
+                    }
+                }
+            },
+            {
+                "publication": {
+                    "inline_comments": {
+                        "verified_contract": {
+                            "server": "https://onedev.example.invalid?x=1",
+                            "version": "16.8.0",
+                        }
+                    }
+                }
+            },
+            {
+                "publication": {
+                    "inline_comments": {
+                        "verified_contract": {
+                            "server": "https://onedev.example.invalid#frag",
+                            "version": "16.8.0",
+                        }
+                    }
+                }
+            },
+            {
+                "publication": {
+                    "inline_comments": {
+                        "verified_contract": {
+                            "server": "https://[::1",
+                            "version": "16.8.0",
+                        }
+                    }
+                }
+            },
+            {
+                "publication": {
+                    "inline_comments": {
+                        "verified_contract": {
+                            "server": "https://onedev.example.invalid:99999",
+                            "version": "16.8.0",
+                        }
+                    }
+                }
+            },
             {"publication": {"template_file": None}},
         ]
         for extra in cases:
