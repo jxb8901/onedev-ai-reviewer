@@ -439,18 +439,26 @@ class CapabilityEvidenceConfigTests(unittest.TestCase):
 
     def test_mock_json_protocol_does_not_require_evidence(self):
         config_path = self._write_config(tool_protocol="json")
+        skill_root = Path(__file__).resolve().parents[1] / "samples" / "skills"
         code, out, err = self._run(
             mock_cli_args(
                 self.diff,
-                extra=["--debug", "--config", str(config_path)],
+                extra=[
+                    "--debug",
+                    "--config",
+                    str(config_path),
+                    "--skill-root",
+                    str(skill_root),
+                    "--skill-optional",
+                    "python-style",
+                ],
             )
         )
-        # Mock json keeps the existing registry/controller path. Missing
-        # evidence must not become a live-protocol gate failure.
-        self.assertNotIn("requires verified #30 capability evidence", err)
+        self.assertEqual(code, 0, err)
+        self.assertIn("status: COMPLETED", out)
+        self.assertIn("protocol=json", err)
         self.assertIn("source=absent", err)
-        if code == 0:
-            self.assertIn("protocol=json", err)
+        self.assertNotIn("requires verified #30 capability evidence", err)
 
     def test_live_json_and_native_fail_closed_without_verified_evidence(self):
         config_path = self._write_config(tool_protocol="json")

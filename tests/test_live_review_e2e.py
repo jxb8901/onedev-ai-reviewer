@@ -1087,6 +1087,140 @@ class LiveReviewCliE2ETests(unittest.TestCase):
                 self.assertIn("source=probe", err)
                 self.assertEqual(len(llm_calls), 1)
 
+    def _write_json_profile_config(self, *, with_evidence):
+        profiles = Path(self._tmpdir.name) / "profiles"
+        profiles.mkdir(exist_ok=True)
+        (profiles / "java-service.json").write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "id": "java-service",
+                    "tool_protocol": "json",
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        skill_root = REPO_ROOT / "samples" / "skills"
+        raw = json.loads(self.config_path.read_text(encoding="utf-8"))
+        raw["skills"] = {
+            "roots": [str(skill_root)],
+            "mandatory": ["always-on"],
+            "optional": ["python-style"],
+            "match_optional": True,
+        }
+        raw["profiles"] = {
+            "root": str(profiles),
+            "default": "java-service",
+        }
+        if with_evidence:
+            for alias in ("qwen", "deepseek"):
+                evidence = Path(self._tmpdir.name) / (alias + "-json-capability.json")
+                evidence.write_text(
+                    json.dumps(
+                        {
+                            "kind": "capability_probe",
+                            "alias": alias,
+                            "selected_protocol": "json_fallback",
+                            "matrix": {
+                                "short_completion": "verified_supported",
+                                "native_tools": "unknown",
+                                "json_fallback": "verified_supported",
+                                "reasoning_field": "present",
+                                "reasoning_continuation": "unknown",
+                                "reasoning_continuation_native": "unknown",
+                                "reasoning_continuation_json": "unknown",
+                                "usage": "verified_supported",
+                            },
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                raw["models"][alias]["capability_evidence"] = evidence.name
+        else:
+            for alias in ("qwen", "deepseek"):
+                raw["models"][alias].pop("capability_evidence", None)
+        self.config_path.write_text(json.dumps(raw), encoding="utf-8")
+
+    def test_configured_evidence_enables_live_json_retrieval_for_both_aliases(self):
+        self._write_json_profile_config(with_evidence=True)
+        tool_request = json.dumps(
+            {"name": "get_skill", "arguments": {"skill_id": "python-style"}}
+        )
+        for alias in ("qwen", "deepseek"):
+            with self.subTest(alias=alias):
+                comment_calls = []
+
+                def comment_handler(request, timeout=None):
+                    comment_calls.append(request)
+                    return FakeResponse(json.dumps(901).encode("utf-8"))
+
+                router = _onedev_router(self.fixture)
+                router.add("POST", "/pull-request-comments", comment_handler)
+                llm_calls_holder = []
+
+                def payload_factory(request):
+                    if len(llm_calls_holder) == 1:
+                        return _llm_payload(tool_request)
+                    body = json.loads(request.data.decode("utf-8"))
+                    serialized = json.dumps(body)
+                    if "python-style" not in serialized:
+                        raise AssertionError(
+                            "second live JSON call missing tool result"
+                        )
+                    if '"tools"' in serialized:
+                        raise AssertionError(
+                            "JSON protocol must not send native tools"
+                        )
+                    return _llm_payload()
+
+                adapters, llm_calls, _ = self._adapters(router, payload_factory)
+                llm_calls_holder = llm_calls
+                args = self._base_args(alias) + ["--debug"]
+                self.assertNotIn("--capability-evidence", args)
+                code, out, err = self._run_cli(args, adapters)
+                self.assertEqual(code, 0, err)
+                self.assertIn("status: COMPLETED", out)
+                self.assertIn("published: false", out)
+                self.assertIn("dry_run: true", err)
+                self.assertIn("review_capability:", err)
+                self.assertIn("alias={0}".format(alias), err)
+                self.assertIn("source=probe", err)
+                self.assertIn("protocol=json", err)
+                self.assertEqual(len(llm_calls), 2)
+                self.assertEqual(comment_calls, [])
+
+    def test_live_json_without_verified_evidence_makes_no_adapter_calls(self):
+        self._write_json_profile_config(with_evidence=False)
+        comment_calls = []
+        onedev_calls = []
+
+        def comment_handler(request, timeout=None):
+            comment_calls.append(request)
+            return FakeResponse(json.dumps(901).encode("utf-8"))
+
+        router = _onedev_router(self.fixture)
+        router.add("POST", "/pull-request-comments", comment_handler)
+        original_open = router.open
+
+        def counting_open(request, timeout=None):
+            onedev_calls.append(request)
+            return original_open(request, timeout=timeout)
+
+        router.open = counting_open
+        adapters, llm_calls, _ = self._adapters(
+            router, lambda request: _llm_payload()
+        )
+        code, out, err = self._run_cli(
+            self._base_args("qwen") + ["--debug"], adapters
+        )
+        self.assertEqual(code, 2, err)
+        self.assertIn("requires verified #30 capability evidence", err)
+        self.assertEqual(llm_calls, [])
+        self.assertEqual(onedev_calls, [])
+        self.assertEqual(comment_calls, [])
+        self.assertNotIn("status: COMPLETED", out)
+
 
 class MockPublishRefusalTests(unittest.TestCase):
     def test_onedev_transport_refuses_mock_mode(self):
