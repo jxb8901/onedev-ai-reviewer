@@ -60,7 +60,8 @@
       "server_context_limit": 262144,
       "max_output_tokens": 16000,
       "safety_margin_ratio": 0.15,
-      "timeout_seconds": 60
+      "timeout_seconds": 60,
+      "capability_evidence": null
     },
     "deepseek": {
       "enabled": false,
@@ -72,7 +73,8 @@
       "server_context_limit": 1048576,
       "max_output_tokens": 16000,
       "safety_margin_ratio": 0.15,
-      "timeout_seconds": 60
+      "timeout_seconds": 60,
+      "capability_evidence": null
     }
   }
 }

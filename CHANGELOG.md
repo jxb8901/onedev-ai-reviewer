@@ -4,6 +4,29 @@ All notable changes to OneDev AI Reviewer (OAR) are documented here.
 Public entries describe synthetic/mock capabilities only; live OneDev and
 gateway contracts remain unverified until internal probes succeed.
 
+## [0.2.0.dev8] — V0.2.0 configured per-alias capability evidence
+
+Issue #67: each existing model alias may set an optional trusted
+`capability_evidence` path. After CLI/`OAR_MODEL`/profile/config alias
+resolution, review uses explicit `--capability-evidence`, then the
+configured path for that alias, then absent. Relative configured paths
+resolve against the `config.json` directory; absolute paths work.
+There is no directory scan or cross-alias fallback. The existing
+bounded regular-file reader, strict schema, alias validation,
+redaction and live protocol gate are reused. An invalid CLI override
+does not fall back. Missing, invalid or mismatched evidence, or an
+unverified requested capability, fails closed for live `json`/`native`
+before LLM calls or publication. Protocol `none` without evidence
+stays single-shot. Explicit evidence keeps existing validation.
+Evidence does not select or enable a protocol. Mock behavior and
+reasoning continuation policy are unchanged. Doctor validates
+configured evidence offline with sanitized diagnostics and does not
+mutate config. No automatic probe, model switch, extra LLM call or
+new persistent state. Matching
+[acceptance guide](docs/acceptance/0.2.0.dev8.md). Does not reuse
+`0.2.0.dev2` through `0.2.0.dev7`. Live gateway and OneDev contracts
+are not claimed.
+
 ## [0.2.0.dev7] — V0.2.0 rule IDs and finding traceability
 
 Issue #52 (parent #47): stable operator-defined skill `rule_ids`,

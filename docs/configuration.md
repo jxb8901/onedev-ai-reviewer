@@ -47,6 +47,12 @@ Each model entry may set:
 - `safety_margin_ratio` (finite number in `[0, 1)`, default `0.15`; used by
   the adaptive per-request budget)
 - `timeout_seconds` (finite, in `(0, 600]`, default 60)
+- `capability_evidence` (path string or `null`, default `null`; #67).
+  Optional trusted sanitized #30 probe report for that alias. Relative
+  paths resolve against the `config.json` directory, not the process
+  cwd. Absolute paths are used as given. There is no directory scan
+  and no fallback to another alias. Evidence does not select or enable
+  a protocol; the trusted profile `tool_protocol` stays authoritative.
 
 Adaptive budgeting (ADR-012 / OAR-29): before each planned LLM call the
 engine chooses the smallest integer context `C >= context_length` such that
@@ -168,6 +174,35 @@ selection source; invalid config or selection exits 2. `--llm live`
 still fails closed as unverified: configuring an endpoint does not
 verify the protocol. See [install.md](install.md) and
 [troubleshooting.md](troubleshooting.md).
+
+## Capability evidence (#67)
+
+After the final model alias is resolved with the precedence above,
+review selects evidence in this order:
+
+1. explicit CLI `--capability-evidence PATH`
+2. `models.<resolved-alias>.capability_evidence` from trusted config
+3. absent
+
+An invalid explicit CLI override fails closed and does **not** fall
+back to the configured path. Missing, malformed, oversized,
+non-regular, or alias-mismatched evidence fails closed. Live `json` /
+`native` still require `verified_supported` for the requested
+protocol before any LLM call or publication. Protocol `none` without
+evidence remains single-shot. Explicit evidence keeps the existing
+strict schema and alias checks. Mock review does not use the live
+protocol gate. Reasoning continuation stays enabled only when the
+loaded evidence says `required` for that protocol.
+
+Operator workflow: run the opt-in #30 probe per alias, save the
+sanitized JSON next to trusted config (or at an absolute path), set
+`capability_evidence` on that alias, then refresh the file after
+gateway or model changes. Do not copy matrix fields into `config.json`.
+`oar doctor --check config` validates configured evidence offline and
+prints sanitized matrix fields only. Doctor does not probe, switch
+models, mutate config, or make network calls.
+
+See [llm-gateway.md](llm-gateway.md).
 
 ## Review presentation and profiles
 #57 (V0.1.0) requires fixed Traditional Chinese review output and supersedes the bilingual presentation from #36. No language setting or CLI language option is needed or supported. #37 implements optional `review.instructions_file` (null default) and project profiles. Custom `publication.template_file` stays deferred. See [profiles.md](profiles.md) and [review presentation design](review-presentation.md).

@@ -119,9 +119,11 @@ Review diagnostics stay on stderr. The stdout review report is unchanged.
   published. Secrets and terminal controls are redacted/sanitized.
 - `--capability-evidence PATH` consumes a sanitized #30 probe report
   for the profile-resolved model alias (CLI / `OAR_MODEL` / profile
-  default / config default). A report for a different alias fails
-  closed. Unknown capability stays unknown. No extra LLM calls.
-  No streaming.
+  default / config default). When the flag is omitted, review loads
+  `models.<alias>.capability_evidence` if configured. A report for a
+  different alias fails closed. An invalid CLI override does not fall
+  back to the configured path. Unknown capability stays unknown. No
+  extra LLM calls. No streaming.
 - Debug `est_instructions` includes trusted profile and instruction
   text. Debug `est_skills` counts supplied #48 skill content, including
   skills selected by the active profile. Those bytes also count toward

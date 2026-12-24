@@ -9,7 +9,7 @@ prompt bodies into public issues.
 |---|---|---|
 | `check prereq: fail` Python version | Host &lt; 3.6.8 | Install/use Python 3.6.8+ (approved baseline) |
 | `check prereq: fail` git not found | Git missing or wrong `--git` | Install Git or pass `--git /path/to/git` |
-| `check config: fail` | Invalid JSON, empty `OAR_CONFIG`/`OAR_MODEL`, unknown alias, missing profile/instruction file | Fix trusted config and profile files; no silent fallback |
+| `check config: fail` | Invalid JSON, empty `OAR_CONFIG`/`OAR_MODEL`, unknown alias, missing profile/instruction file, or invalid configured `capability_evidence` | Fix trusted config, profile files and per-alias evidence; no silent fallback |
 | `check llm: fail` with `mode=unverified` | `--llm live` | Expected; use mock until gateway verified |
 | `check onedev: skip` | Credentials unset or no `--connect` | Set `OAR_ONEDEV_URL`/`USER`/`TOKEN` and pass `--connect`, or run `oar onedev-probe` |
 | `check onedev: fail` with version parse | Bare/HTML/empty version body | Doctor shows path/status/content-type/TLS/cause; `#32` accepts bare `16.5.8` / JSON string only |
@@ -40,7 +40,9 @@ Capability/limits probes never run during `oar review`.
 |---|---|---|
 | Default live/mock review still one LLM call | Expected | Protocol stays `none` unless a profile explicitly selects json/native |
 | Synthetic native/JSON tests pass | Controller fixtures only | Not live alias evidence; run #30 probes separately |
-| Live json/native exits 2 | Missing or unverified #30 evidence | Record per-alias probes; do not switch protocol |
+| Live json/native exits 2 | Missing or unverified #30 evidence | Record per-alias probes and set `capability_evidence` or `--capability-evidence`; do not switch protocol |
+| Capability evidence alias mismatch | Probe report alias differs from the resolved model | Use the sanitized report for the alias actually selected; no silent fallback |
+| Invalid `--capability-evidence` | Explicit override is missing or malformed | Fix that path; the configured alias path is not used as a fallback |
 
 ## Review engine
 
@@ -67,7 +69,8 @@ Capability/limits probes never run during `oar review`.
 | Need endpoint/TLS/cause on real review failure | Public stderr is `console_summary` only | Pass `review --debug` for per-call telemetry and redacted traceback chains; trusted failure lines (endpoint/method/TLS/cause) emit on engine failures without dumping prompts/responses. Doctor uses `--debug` the same way |
 | Need gateway-returned reasoning locally | Default and CI/non-TTY runs hide it | Use `review --debug --show-reasoning` only on a trusted interactive terminal; never paste reasoning into issues or comments |
 | Review usage shows `unknown` | Gateway omitted usage or a call failed | Treat unknown as unknown, not zero; conservative accounted totals are separate from reported usage |
-| Capability evidence alias mismatch | Probe report alias differs from the profile-resolved model | Supply a sanitized #30 report for the alias actually selected; no silent fallback |
+| Capability evidence alias mismatch | Probe report alias differs from the resolved model | Supply a sanitized #30 report for the alias actually selected; no silent fallback |
+| Configured capability evidence rejected by doctor | Missing, oversized, non-regular, malformed or mismatched file | Fix `models.<alias>.capability_evidence`; relative paths are resolved from the config directory |
 | `Authorization: Basic …` in cause text | Encoded credential must be redacted | Known secrets include `base64(user:token)`; heuristics redact full Basic/Bearer values |
 
 ## Installation
