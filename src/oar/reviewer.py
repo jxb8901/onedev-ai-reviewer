@@ -734,6 +734,9 @@ class ReviewReport:
     rule_digest: str = ""
     supplied_rule_ids: Tuple[str, ...] = ()
     diff_evidence_source: str = ""
+    # Unified merge-base-to-source diff used only for local anchor
+    # verification (#42). Never rendered raw and never taken from the model.
+    diff: str = field(default="", repr=False)
     published: bool = False
     publish_receipt_id: str = ""
     duration_ms: Optional[int] = None
@@ -836,7 +839,11 @@ _SYSTEM_PROMPT = (
     "[{\"severity\": \"critical|major|minor|info\", \"path\": changed "
     "path, \"line\": positive integer or null, \"message\": string, "
     "\"evidence\": string, \"rule_ids\": optional array of supplied "
-    "operator rule IDs}]}. Optional rule_ids may cite only rule IDs "
+    "operator rule IDs}]}. Report each finding path and line on the "
+    "source commit. Use a merge-base path and line only for a "
+    "whole-file deletion. If there is no reliable source line, set "
+    "line to null. Do not invent a line or report a URL. Optional "
+    "rule_ids may cite only rule IDs "
     "whose exact skill or reference content was supplied; catalog "
     "metadata alone is not supply. Omit rule_ids for generic findings "
     "and do not invent citations or force a mapping. Supplied rules "
@@ -1176,6 +1183,7 @@ class ReviewEngine:
             merge_base_sha=review.merge_base_sha,
             requested_model=model,
             diff_evidence_source=review.diff_evidence_source,
+            diff=review.diff,
         )
         attribution: Dict[str, Any] = {}
         # Wall time from review start to result ready, excluding publication.

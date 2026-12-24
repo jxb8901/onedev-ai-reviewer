@@ -75,6 +75,8 @@ _MARKDOWN = {
     "finding_heading": "#### {index}.",
     "severity_label": "**嚴重程度：** {label}",
     "location_label": "**位置：** {location}",
+    "location_unlinked": "{location}（無法建立已驗證連結：{reason}）",
+    "location_unverified_link": "{link}（來源推導連結，尚未實機驗證）",
     "rule_refs_label": "**規則引用：** {rules}",
     "recommendation_label": "**問題及建議：**",
     "no_summary": "（未記錄摘要）",

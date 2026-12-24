@@ -544,6 +544,49 @@ class LiveReviewCliE2ETests(unittest.TestCase):
         self.assertIn("諮詢結論", content)
         self.assertNotIn("| Field | Value |", content)
 
+    def test_publish_includes_verified_blob_navigation(self):
+        router = _onedev_router(self.fixture)
+        comment_bodies = []
+
+        def comment_handler(request, timeout=None):
+            raw = request.data
+            if isinstance(raw, bytes):
+                body = json.loads(raw.decode("utf-8"))
+            else:
+                body = json.loads(raw)
+            comment_bodies.append(body)
+            return FakeResponse(json.dumps(556).encode("utf-8"))
+
+        router.add("POST", "/pull-request-comments", comment_handler)
+        finding = {
+            "severity": "major",
+            "path": "app.py",
+            "line": 1,
+            "message": "Synthetic defect.",
+            "evidence": "print('feature')",
+        }
+        adapters, llm_calls, _ = self._adapters(
+            router,
+            lambda request: _llm_payload(
+                content=_review_json(findings=[finding])
+            ),
+        )
+        code, out, err = self._run_cli(
+            self._base_args() + ["--publish"], adapters
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len(llm_calls), 1)
+        self.assertEqual(len(comment_bodies), 1)
+        content = comment_bodies[0]["content"]
+        self.assertIn(
+            "/group/name/~files/" + self.fixture.source + "/app.py",
+            content,
+        )
+        self.assertIn("https://onedev.example.invalid/", content)
+        self.assertIn("position=source-1.", content)
+        self.assertIn("來源推導連結，尚未實機驗證", content)
+        self.assertNotIn("javascript:", content)
+
     def test_users_me_before_stale_check_advances_source_zero_post(self):
         # Identity lookup must precede final freshness; advancing the
         # authoritative tip during /users/me must refuse publish with

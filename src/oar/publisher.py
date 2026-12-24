@@ -27,7 +27,9 @@ Safety contract:
   neutralised, and Markdown/HTML constructs (headings, tables, links,
   images, code fences, mentions, autolinks) are escaped. Evidence is
   placed in a renderer-owned code fence so original code stays intact
-  while fence breakout is prevented.
+  while fence breakout is prevented. Finding locations may include a
+  renderer-owned same-origin navigation link only after the path/line
+  is verified against the review diff; model-supplied URLs are ignored.
 - The comment is size-bounded with an explicit truncation marker;
   omitted optional rows/sections and findings counts are listed;
   truncation is never silent.
@@ -70,6 +72,7 @@ __all__ = [
     "render_evidence_markdown",
     "idempotency_marker",
     "render_markdown",
+    "render_finding_location",
 ]
 
 # OneDev's real comment size limit is unverified; stay well below
@@ -538,6 +541,115 @@ def _elapsed_display(report: ReviewReport, catalog: Mapping[str, object]) -> str
     return str(catalog["elapsed_seconds"]).format(seconds=seconds)
 
 
+def render_finding_location(
+    finding: object,
+    report: ReviewReport,
+    *,
+    known_secrets: Sequence[str] = (),
+    navigation_base_url: str = "",
+    allow_http: bool = False,
+) -> str:
+    """Render one finding location from verified diff evidence.
+
+    Model-supplied URLs are ignored. A clickable link is emitted only
+    when the finding maps onto actual hunk lines and a trusted OneDev
+    base URL can form a same-origin blob URL from encoded values.
+    Otherwise the finding is kept with a plain path/line and a reason.
+    """
+    from oar.anchors import (
+        build_blob_url,
+        locate_finding,
+        navigation_reason_label,
+        parse_unified_diff,
+    )
+    from oar.locale import markdown_catalog
+
+    catalog = markdown_catalog()
+    secrets = tuple(s for s in known_secrets if isinstance(s, str) and s)
+    raw_path = getattr(finding, "path", "")
+    path_text = raw_path if isinstance(raw_path, str) else ""
+    line_no = getattr(finding, "line", None)
+    start_line = getattr(finding, "start_line", None)
+    end_line = getattr(finding, "end_line", None)
+    if start_line is None:
+        start_line = line_no
+    diff_text = getattr(report, "diff", "")
+    diff_text = diff_text if isinstance(diff_text, str) else ""
+    files = parse_unified_diff(diff_text)
+    anchor = locate_finding(
+        path=path_text,
+        line=line_no if isinstance(line_no, int) and not isinstance(line_no, bool) else None,
+        start_line=(
+            start_line
+            if isinstance(start_line, int) and not isinstance(start_line, bool)
+            else None
+        ),
+        end_line=(
+            end_line
+            if isinstance(end_line, int) and not isinstance(end_line, bool)
+            else None
+        ),
+        diff_text=diff_text,
+        source_sha=getattr(report, "source_sha", "") or "",
+        merge_base_sha=getattr(report, "merge_base_sha", "") or "",
+        diff_files=files,
+    )
+    display_path = anchor.display_path or path_text
+    plain_path = escape_markdown(
+        display_path, known_secrets=secrets, max_chars=MAX_PATH_CHARS
+    ) or str(catalog["unknown_path"])
+    # Keep the historical ``path:line`` presentation: escape the path,
+    # then append the verified line/range without treating ':' as prose.
+    if (
+        isinstance(anchor.start_line, int)
+        and not isinstance(anchor.start_line, bool)
+        and anchor.start_line > 0
+    ):
+        if (
+            isinstance(anchor.end_line, int)
+            and not isinstance(anchor.end_line, bool)
+            and anchor.end_line > anchor.start_line
+        ):
+            plain = "{0}:{1}-{2}".format(
+                plain_path, anchor.start_line, anchor.end_line
+            )
+        else:
+            plain = "{0}:{1}".format(plain_path, anchor.start_line)
+    else:
+        # Unverified model line still shown as plain path/line.
+        line_no = start_line if start_line is not None else line_no
+        if (
+            isinstance(line_no, int)
+            and not isinstance(line_no, bool)
+            and line_no > 0
+        ):
+            plain = "{0}:{1}".format(plain_path, line_no)
+        else:
+            plain = plain_path
+    url, reason = build_blob_url(
+        base_url=navigation_base_url,
+        project=getattr(report, "project", "") or "",
+        anchor=anchor,
+        diff_files=files,
+        allow_http=allow_http,
+    )
+    if url:
+        # Renderer-owned destination: never interpolate model text into
+        # the URL. Link text is the escaped verified path/line. The
+        # live OneDev host contract is unverified, so the summary
+        # labels the source-derived link rather than presenting it as
+        # a confirmed navigation contract.
+        link = "[{0}]({1})".format(plain, url)
+        return str(catalog["location_unverified_link"]).format(link=link)
+    label = navigation_reason_label(reason or anchor.reason)
+    if not label:
+        return plain
+    return str(catalog["location_unlinked"]).format(
+        location=plain,
+        reason=escape_markdown(label, known_secrets=(), max_chars=64),
+    )
+
+
 def render_markdown(
     report: ReviewReport,
     *,
@@ -545,6 +657,8 @@ def render_markdown(
     max_chars: int = DEFAULT_MAX_CHARS,
     max_findings: int = DEFAULT_MAX_FINDINGS,
     allow_noncurrent: bool = False,
+    navigation_base_url: str = "",
+    allow_http: bool = False,
 ) -> str:
     """Render the advisory comment body for ``report``.
 
@@ -692,19 +806,12 @@ def render_markdown(
             if sev is not None
             else str(catalog["unknown_severity"])
         )
-        path = (
-            esc(getattr(finding, "path", ""), MAX_PATH_CHARS)
-            or str(catalog["unknown_path"])
-        )
-        line_no = getattr(finding, "line", None)
-        if line_no is None:
-            line_no = getattr(finding, "start_line", None)
-        location = path + (
-            f":{line_no}"
-            if isinstance(line_no, int)
-            and not isinstance(line_no, bool)
-            and line_no > 0
-            else ""
+        location = render_finding_location(
+            finding,
+            report,
+            known_secrets=secrets,
+            navigation_base_url=navigation_base_url,
+            allow_http=allow_http,
         )
         message = esc_prose(
             getattr(finding, "message", "") or getattr(finding, "summary", ""),
@@ -914,6 +1021,8 @@ class CommentPublisher:
         known_secrets: Sequence[str] = (),
         max_chars: int = DEFAULT_MAX_CHARS,
         max_findings: int = DEFAULT_MAX_FINDINGS,
+        navigation_base_url: str = "",
+        allow_http: bool = False,
     ) -> None:
         if not dry_run and transport is None:
             raise ValueError(
@@ -927,6 +1036,10 @@ class CommentPublisher:
         )
         self._max_chars = max_chars
         self._max_findings = max_findings
+        self._navigation_base_url = (
+            navigation_base_url if isinstance(navigation_base_url, str) else ""
+        )
+        self._allow_http = bool(allow_http)
         self.last_preview: str = ""
 
     @property
@@ -940,6 +1053,8 @@ class CommentPublisher:
             known_secrets=self._known_secrets,
             max_chars=self._max_chars,
             max_findings=self._max_findings,
+            navigation_base_url=self._navigation_base_url,
+            allow_http=self._allow_http,
         )
         self.last_preview = body
         return body
