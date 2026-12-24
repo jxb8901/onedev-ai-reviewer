@@ -4,6 +4,24 @@ All notable changes to OneDev AI Reviewer (OAR) are documented here.
 Public entries describe synthetic/mock capabilities only; live OneDev and
 gateway contracts remain unverified until internal probes succeed.
 
+## [0.2.0-rc1] — V0.2.0 release candidate 1
+
+Release-candidate preparation for human acceptance #51 (parent #47),
+based on the integrated regression delivery `0.2.0.dev12` (#50). No
+runtime behavior change from `0.2.0.dev12`; this version aligns VERSION,
+runtime, README, changelog, acceptance index and the matching
+[acceptance guide](docs/acceptance/0.2.0-rc1.md) for the #51 cumulative gate:
+both aliases, at least five representative real PRs, V0.1.0 regression,
+verified links, native inline only on an operator-verified supported
+contract, profiles/templates, knowledge selection/suggestions, #52
+traceability, #30 capability matrix, #56 observability and a bounded
+opt-in synthetic probe. #53 remains optional and non-gating; #43 needs a
+recorded maintainer decision only if unsupported/deferred. This is not a
+formal 0.2.0 release: explicit human approval under #51 is still
+required, and any fix after acceptance starts uses a fresh rc2/rcN
+version. Live gateway and OneDev contracts are not claimed from
+synthetic tests.
+
 ## [0.2.0.dev12] — V0.2.0 integrated regression and offline delivery
 
 Issue #50 (parent #47): integrated regression over the merged V0.2.0
