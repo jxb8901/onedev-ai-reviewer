@@ -1072,12 +1072,41 @@ def _run_live_review_body(
         onedev,
         resolve_request_id=lambda _project, _number: request_id,
     )
+    inline_cfg = getattr(
+        getattr(config, "publication", None), "inline_comments", None
+    )
+    inline_enabled = bool(getattr(inline_cfg, "enabled", False))
+    inline_max = getattr(inline_cfg, "max_comments", 20)
+    verified_contract = getattr(inline_cfg, "verified_contract", None)
+
+    def _publish_freshness(report):
+        # type: (ReviewReport) -> None
+        source, target = sha_provider.current_shas(review)
+        if source != review.source_sha or target != review.target_sha:
+            raise LiveReviewError(
+                "source or target SHA moved during publication",
+                stage="publish.stale_check",
+            )
+
+    def _publish_identity():
+        # type: () -> int
+        return OneDevPublishIdentity(onedev).resolve_authenticated_user_id()
+
     publisher = CommentPublisher(
         transport,
         dry_run=not publish,
         known_secrets=tuple(known_secrets),
         navigation_base_url=base_url,
         allow_http=allow_http,
+        inline_enabled=inline_enabled,
+        inline_max_comments=inline_max if isinstance(inline_max, int) else 20,
+        onedev_client=onedev if inline_enabled else None,
+        request_id=request_id if inline_enabled else None,
+        project_id=target_project_id if inline_enabled else None,
+        freshness_check=_publish_freshness if publish else None,
+        identity_check=_publish_identity if publish else None,
+        verified_contract=verified_contract if inline_enabled else None,
+        inline_server=base_url if inline_enabled else "",
     )
     engine = ReviewEngine(
         llm,

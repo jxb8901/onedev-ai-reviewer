@@ -26,7 +26,8 @@ Top level: `version` (must be `1`), optional `default_model`, optional
 `knowledge` (OAR-10; see [knowledge.md](knowledge.md)), optional
 `skills` (#48; see [skills.md](skills.md)), optional
 `repository` (#33 live Git mapping), optional `review` / `profiles`
-(#37; see [profiles.md](profiles.md)), and a non-empty `models` object.
+(#37; see [profiles.md](profiles.md)), optional `publication`
+(#43 native inline comments), and a non-empty `models` object.
 Each model entry may set:
 
 - `enabled` (boolean, default `true`)
@@ -206,3 +207,18 @@ See [llm-gateway.md](llm-gateway.md).
 
 ## Review presentation and profiles
 #57 (V0.1.0) requires fixed Traditional Chinese review output and supersedes the bilingual presentation from #36. No language setting or CLI language option is needed or supported. #37 implements optional `review.instructions_file` (null default) and project profiles. Custom `publication.template_file` stays deferred. See [profiles.md](profiles.md) and [review presentation design](review-presentation.md).
+
+### Native inline comments (#43)
+
+Optional trusted `publication.inline_comments`:
+
+```json
+{"publication":{"inline_comments":{"enabled":false,"max_comments":20,"verified_contract":null}}}
+```
+
+- `enabled` defaults to `false`. `max_comments` defaults to `20` and must be an integer in `1..100`.
+- `verified_contract` defaults to `null`. When present it must record the operator-verified `server` origin (no path, query or fragment) and exact `version`. `enabled` alone is not evidence. A matching live version below 16.8.0 still stays summary-only.
+- No CLI flag or profile override. Enabling inline comments alone never authorizes writes. Dry-run remains the default; `--publish` remains the write authorization.
+- Disabled or omitted: existing summary-only publication.
+- Enabled without a matching operator-verified contract, or when the live server/version does not match that contract: summary-only with an explicit diagnostic. Version `>=16.8` plus a GET list is not verification, and later versions are not assumed supported.
+- Unanchorable or capped findings stay in the summary. The live 16.8 contract is unverified until a human probe records the contract.

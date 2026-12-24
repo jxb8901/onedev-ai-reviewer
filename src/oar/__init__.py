@@ -5,15 +5,20 @@ V0.2.0 development package. Builds on the 0.2.0.dev2 tool controller
 project profiles (#37), the 0.2.0.dev5 LLM observability/debug CLI
 (#56), the 0.2.0.dev6 read-only skill retrieval tools (#55), the
 0.2.0.dev7 rule IDs (#52), the 0.2.0.dev8 configured per-alias
-capability evidence (#67), and the 0.2.0.dev9 verified finding
-anchors (#42 Phase A), and adds human-only knowledge suggestions
-(#49). Default review stays single-shot with protocol none.
+capability evidence (#67), the 0.2.0.dev9 verified finding anchors
+(#42 Phase A), and the 0.2.0.dev10 human-only knowledge suggestions
+(#49), and adds optional native inline code-comment publication
+(#43 Phase B) behind trusted ``publication.inline_comments``
+settings. Default review stays single-shot with protocol none.
 Suggestions target skill IDs and approved reference IDs and never
-write knowledge. Live json/native still requires verified per-alias
-#30 evidence. Live gateway and OneDev navigation contracts remain
+write knowledge. Inline writes stay disabled unless the operator
+enables them and records an operator-verified contract for the
+actual server and version. Live
+json/native still requires verified per-alias #30 evidence. Live
+gateway, navigation, suggestion and Code Comment contracts remain
 unverified until human probes.
 """
 
-__version__ = "0.2.0.dev10"
+__version__ = "0.2.0.dev11"
 
 __all__ = ["__version__"]

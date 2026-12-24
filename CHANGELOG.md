@@ -4,6 +4,35 @@ All notable changes to OneDev AI Reviewer (OAR) are documented here.
 Public entries describe synthetic/mock capabilities only; live OneDev and
 gateway contracts remain unverified until internal probes succeed.
 
+## [0.2.0.dev11] — V0.2.0 optional native inline publication
+
+Issue #43 Phase B (parent #47): trusted
+`publication.inline_comments.enabled` (default false) and
+`max_comments` (default 20, integer 1..100). Enabling inline comments
+alone never authorizes writes. Dry-run and existing `--publish`
+authorization stay authoritative. Disabled or omitted config keeps
+summary-only publication. Inline writes also require
+`publication.inline_comments.verified_contract` recording the
+operator-verified server origin and exact version. Version strings
+must match exactly after trimming; a suffix or extra component is
+not a match. A recorded and live version below 16.8.0 stays
+summary-only. Version `>=16.8` plus a GET list is not verification,
+and later versions are not assumed supported. Unsupported or unverified live behavior stays
+summary-only with an explicit diagnostic and never attempts
+undocumented writes.
+Eligible findings reuse #42 verified anchors; unanchorable or capped
+findings remain in the Chinese summary. Knowledge suggestions from
+#49 stay in that summary. No extra LLM call. Identity and SHA are
+rechecked immediately before the summary and each inline write.
+Publication receipts, the correlation marker and inline counts are
+reported. Publication failures keep the review verdict. No blind
+retry or deletion. The live 16.8 host contract is
+**not** verified. This build does not reuse `0.2.0.dev2` through
+`0.2.0.dev10`. Matching
+[acceptance guide](docs/acceptance/0.2.0.dev11.md). This package
+includes the merged #49 knowledge-suggestion build `0.2.0.dev10`
+and the #42 Phase A build `0.2.0.dev9`.
+
 ## [0.2.0.dev10] — V0.2.0 knowledge suggestions
 
 Issue #49 (parent #47): after knowledge selection, a review may emit

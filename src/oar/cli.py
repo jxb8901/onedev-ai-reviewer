@@ -688,8 +688,12 @@ def build_parser() -> argparse.ArgumentParser:
             "defaults to live: --project/--pr-number, repository.root "
             "or --repo, OpenAI-compatible adapter (consumes tokens even "
             "on dry-run). Dry-run means no OneDev writes. Explicit "
-            "--publish creates at most one attributed comment after a "
-            "SHA recheck. Mock/synthetic mode requires --mode mock plus "
+            "--publish creates the advisory summary comment after a "
+            "SHA recheck. Optional native inline comments require trusted "
+            "publication.inline_comments.enabled plus an operator-verified "
+            "deployment contract for the actual server and version; "
+            "otherwise publication stays summary-only. "
+            "Mock/synthetic mode requires --mode mock plus "
             "explicit SHAs/diff and never publishes to OneDev."
         ),
     )
@@ -790,7 +794,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--publish",
         action="store_true",
         help=(
-            "explicitly publish one advisory PR comment (live mode only; "
+            "explicitly publish the advisory summary comment and, only "
+            "when trusted config enables inline comments and the 16.8 "
+            "API is present, eligible native code comments (live mode only; "
             "dry-run is the default and performs no writes)"
         ),
     )
@@ -1816,6 +1822,60 @@ def _emit_review_side_channel(
     sys.stderr.write(
         "dry_run: {0}\n".format("false" if publish else "true")
     )
+    publication_outcome = getattr(report, "publication_outcome", "") or ""
+    publication_detail = getattr(report, "publication_detail", "") or ""
+    if publication_outcome:
+        sys.stderr.write(
+            "publication_outcome: {0}\n".format(
+                display_identifier(publication_outcome, limit=64)
+            )
+        )
+    if publication_detail:
+        sys.stderr.write(
+            "publication_detail: {0}\n".format(
+                display_identifier(publication_detail, limit=240)
+            )
+        )
+    publication_marker = getattr(report, "publication_marker", "") or ""
+    if publication_marker:
+        sys.stderr.write(
+            "publication_marker: {0}\n".format(
+                display_identifier(publication_marker, limit=240)
+            )
+        )
+    if getattr(report, "inline_receipts", ()) or publication_outcome in (
+        "complete",
+        "partial",
+        "summary_only",
+    ):
+        sys.stderr.write(
+            "inline_planned: {0}\ninline_created: {1}\n"
+            "inline_skipped: {2}\ninline_capped: {3}\n"
+            "inline_failed: {4}\ninline_unknown: {5}\n"
+            "inline_not_attempted: {6}\n".format(
+                int(getattr(report, "inline_planned", 0) or 0),
+                int(getattr(report, "inline_created", 0) or 0),
+                int(getattr(report, "inline_skipped", 0) or 0),
+                int(getattr(report, "inline_capped", 0) or 0),
+                int(getattr(report, "inline_failed", 0) or 0),
+                int(getattr(report, "inline_unknown", 0) or 0),
+                int(getattr(report, "inline_not_attempted", 0) or 0),
+            )
+        )
+        for item in tuple(getattr(report, "inline_receipts", ()) or ())[:100]:
+            sys.stderr.write(
+                "inline_receipt: {0} {1} {2}\n".format(
+                    display_identifier(
+                        getattr(item, "finding_id", "") or "", limit=64
+                    ),
+                    display_identifier(
+                        getattr(item, "outcome", "") or "", limit=32
+                    ),
+                    display_identifier(
+                        getattr(item, "receipt_id", "") or "", limit=64
+                    ),
+                )
+            )
     # Diff evidence labels are operator-facing provenance strings from
     # trusted CLI/engine code (not free-form PR text). Keep spaces/punct
     # readable; still bound length for log safety.

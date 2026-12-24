@@ -10,6 +10,7 @@ from pathlib import Path
 
 from oar.cli import main
 from oar.llm import LLMTimeoutError, MockLLMClient
+from oar.publisher import AmbiguousPublishError, DefinitePublishError
 from oar.diagnostics import ExecutionStatus as DiagStatus
 from oar.diagnostics import exit_code_for
 from oar.reviewer import (
@@ -163,11 +164,42 @@ class ReviewEngineTests(unittest.TestCase):
         )
         report = engine.run(make_input(), model="qwen", publish=True)
         self.assertIs(report.status, ExecutionStatus.FAILED)
-        self.assertIs(report.verdict, Verdict.UNDETERMINED)
+        self.assertIs(report.verdict, Verdict.NO_FINDINGS)
+        self.assertEqual(report.publication_outcome, "failed")
         self.assertFalse(report.published)
         self.assertIsNotNone(report.error)
         assert report.error is not None
         self.assertIsInstance(report.error.__cause__, RuntimeError)
+
+    def test_ambiguous_summary_publish_preserves_verdict(self) -> None:
+        engine = ReviewEngine(
+            MockLLMClient(content=result_json([FINDING])),
+            publisher=RecordingPublisher(
+                error=AmbiguousPublishError("unknown", marker="oar-marker")
+            ),
+            sha_provider=StaticShas(),
+        )
+        report = engine.run(make_input(), model="qwen", publish=True)
+        self.assertIs(report.status, ExecutionStatus.FAILED)
+        self.assertIs(report.verdict, Verdict.CHANGES_REQUIRED)
+        self.assertEqual(report.publication_outcome, "ambiguous")
+        self.assertFalse(report.published)
+        rendered = report.render_result()
+        self.assertIn("verdict: CHANGES_REQUIRED", rendered)
+        self.assertIn("publication_outcome: ambiguous", rendered)
+
+    def test_definite_summary_publish_preserves_verdict(self) -> None:
+        engine = ReviewEngine(
+            MockLLMClient(content=result_json([FINDING])),
+            publisher=RecordingPublisher(
+                error=DefinitePublishError("rejected", marker="oar-marker")
+            ),
+            sha_provider=StaticShas(),
+        )
+        report = engine.run(make_input(), model="qwen", publish=True)
+        self.assertIs(report.status, ExecutionStatus.FAILED)
+        self.assertIs(report.verdict, Verdict.CHANGES_REQUIRED)
+        self.assertEqual(report.publication_outcome, "failed")
 
     def test_llm_timeout_diagnostics_expose_timeout_and_elapsed(self) -> None:
         err = LLMTimeoutError(
