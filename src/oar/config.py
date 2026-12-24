@@ -104,6 +104,7 @@ _MODEL_KEYS = frozenset(
         "max_output_tokens",
         "safety_margin_ratio",
         "timeout_seconds",
+        "capability_evidence",
     }
 )
 _KNOWLEDGE_KEYS = frozenset(
@@ -160,6 +161,7 @@ class ModelConfig:
     max_output_tokens: Optional[int] = _DEFAULT_MAX_OUTPUT_TOKENS
     safety_margin_ratio: float = _DEFAULT_SAFETY_MARGIN_RATIO
     timeout_seconds: float = 60.0
+    capability_evidence: Optional[str] = None
 
     @property
     def context_length(self):
@@ -199,6 +201,7 @@ class ModelConfig:
             "max_output_tokens": self.max_output_tokens,
             "safety_margin_ratio": self.safety_margin_ratio,
             "timeout_seconds": self.timeout_seconds,
+            "capability_evidence": self.capability_evidence,
         }
 
 
@@ -620,6 +623,11 @@ def _parse_model(alias: str, raw: object) -> ModelConfig:
             )
         )
 
+    capability_evidence = _parse_optional_path(
+        raw.get("capability_evidence"),
+        "{0}.capability_evidence".format(where),
+    )
+
     if context is not None and max_context is not None and max_context < context:
         raise ConfigError(
             "{0}.max_context_length: must be >= context_length".format(where)
@@ -650,6 +658,7 @@ def _parse_model(alias: str, raw: object) -> ModelConfig:
         max_output_tokens=max_output,
         safety_margin_ratio=float(ratio),
         timeout_seconds=float(timeout),
+        capability_evidence=capability_evidence,
     )
 
 
@@ -1167,6 +1176,41 @@ def _object_no_duplicates(pairs: List[Tuple[str, object]]) -> Dict[str, object]:
 
 def _reject_json_constant(name: str) -> object:
     raise ConfigError(f"nonstandard JSON constant {name} is not allowed")
+
+
+def config_directory(config):
+    # type: (Config) -> Optional[Path]
+    """Directory of the loaded config.json, or None for built-in defaults."""
+    source = config.source
+    if not source or source == "built-in defaults":
+        return None
+    return Path(source).parent
+
+
+def resolve_configured_capability_evidence_path(config, alias):
+    # type: (Config, str) -> Optional[Path]
+    """Resolve the configured evidence path for one alias.
+
+    Relative paths resolve against the config.json directory, not cwd.
+    Absolute paths are returned unchanged. There is no directory scan
+    and no fallback to another alias.
+    """
+    model = config.models.get(alias)
+    if model is None:
+        return None
+    raw = model.capability_evidence
+    if raw is None:
+        return None
+    path = Path(raw)
+    if path.is_absolute():
+        return path
+    base = config_directory(config)
+    if base is None:
+        raise ConfigError(
+            "models.{0}.capability_evidence: relative path requires a "
+            "config file directory".format(alias)
+        )
+    return base / path
 
 
 def resolve_model(

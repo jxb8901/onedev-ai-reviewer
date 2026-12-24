@@ -224,12 +224,19 @@ oar review --mode mock ... --diff-complete
 oar review --mode mock ... --diff-complete --debug
 oar review --mode mock ... --diff-complete --debug --show-reasoning
 oar review ... --capability-evidence /path/to/sanitized-capability.json
+oar review --config /etc/oar/config.json ...
 ```
 
 Default progress and usage go to stderr. `--show-reasoning` requires
 `--debug` and a trusted interactive terminal. Capability evidence is
-operator-supplied #30 output for the profile-resolved model alias;
-review never probes the gateway and never mutates configuration. A
+operator-supplied #30 output for the resolved model alias. After alias
+resolution, review uses CLI `--capability-evidence` if given, otherwise
+`models.<alias>.capability_evidence` from trusted config, otherwise
+absent. Relative configured paths resolve against the config file
+directory. An invalid CLI override does not fall back to config.
+Review never probes the gateway and never mutates configuration. A
 report whose alias does not match that resolved alias fails closed.
-Live alias usage, reasoning and continuation remain unverified until a
-human records probe results.
+Live `json` / `native` still require verified evidence for that
+protocol. Live alias usage, reasoning and continuation remain
+unverified until a human records probe results. See
+[configuration.md](configuration.md).

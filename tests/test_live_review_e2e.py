@@ -1045,6 +1045,48 @@ class LiveReviewCliE2ETests(unittest.TestCase):
         self.assertIn("stale_check", err)
         self.assertEqual(comment_calls, [])
 
+    def test_configured_capability_evidence_auto_selected_for_live_aliases(self):
+        raw = json.loads(self.config_path.read_text(encoding="utf-8"))
+        for alias in ("qwen", "deepseek"):
+            evidence = Path(self._tmpdir.name) / (alias + "-capability.json")
+            evidence.write_text(
+                json.dumps(
+                    {
+                        "kind": "capability_probe",
+                        "alias": alias,
+                        "selected_protocol": "none",
+                        "matrix": {
+                            "short_completion": "verified_supported",
+                            "native_tools": "unknown",
+                            "json_fallback": "verified_supported",
+                            "reasoning_field": "present",
+                            "reasoning_continuation": "unknown",
+                            "reasoning_continuation_native": "unknown",
+                            "reasoning_continuation_json": "unknown",
+                            "usage": "verified_supported",
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            raw["models"][alias]["capability_evidence"] = evidence.name
+        self.config_path.write_text(json.dumps(raw), encoding="utf-8")
+        for alias in ("qwen", "deepseek"):
+            with self.subTest(alias=alias):
+                router = _onedev_router(self.fixture)
+                adapters, llm_calls, _ = self._adapters(
+                    router, lambda request: _llm_payload()
+                )
+                code, out, err = self._run_cli(
+                    self._base_args(alias) + ["--debug"], adapters
+                )
+                self.assertEqual(code, 0, err)
+                self.assertIn("status: COMPLETED", out)
+                self.assertIn("review_capability:", err)
+                self.assertIn("alias={0}".format(alias), err)
+                self.assertIn("source=probe", err)
+                self.assertEqual(len(llm_calls), 1)
+
 
 class MockPublishRefusalTests(unittest.TestCase):
     def test_onedev_transport_refuses_mock_mode(self):

@@ -878,7 +878,9 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "trusted sanitized #30 capability probe JSON for the selected "
-            "alias (operator path only; never PR-controlled)"
+            "alias (operator path only; never PR-controlled). Overrides the "
+            "configured models.<alias>.capability_evidence path; an invalid "
+            "override does not fall back"
         ),
     )
     return parser
@@ -1705,14 +1707,20 @@ def _review_cli_guard(args):
     return None
 
 
-def _load_review_capability(args, alias):
-    # type: (argparse.Namespace, str) -> Any
-    from oar.telemetry import load_capability_evidence, unknown_capability
+def _load_review_capability(args, alias, config=None):
+    # type: (argparse.Namespace, str, Any) -> Any
+    from oar.config import resolve_configured_capability_evidence_path
+    from oar.telemetry import load_selected_capability_evidence
 
-    path = getattr(args, "capability_evidence", None)
-    if path is None:
-        return unknown_capability(alias)
-    return load_capability_evidence(path, expected_alias=alias)
+    cli_path = getattr(args, "capability_evidence", None)
+    configured_path = None
+    if config is not None:
+        configured_path = resolve_configured_capability_evidence_path(
+            config, alias
+        )
+    return load_selected_capability_evidence(
+        cli_path, configured_path, expected_alias=alias
+    )
 
 
 def _make_cli_telemetry(args, alias, capability, secrets, protocol="none"):
@@ -1993,7 +2001,7 @@ def _run_synthetic_review(args: argparse.Namespace) -> int:
         if value:
             known_secrets = (value,)
     try:
-        capability = _load_review_capability(args, selected.alias)
+        capability = _load_review_capability(args, selected.alias, config)
     except (OSError, ValueError) as exc:
         print("error: {0}".format(exc), file=sys.stderr)
         return 2
@@ -2096,7 +2104,7 @@ def _run_live_review(args: argparse.Namespace) -> int:
                 optional=args.skill_optional,
                 base=skills_cfg,
             )
-        capability = _load_review_capability(args, selected.alias)
+        capability = _load_review_capability(args, selected.alias, config)
         from oar.profiles import live_protocol_allowed
 
         if not live_protocol_allowed(settings.tool_protocol, capability):

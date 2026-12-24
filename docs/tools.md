@@ -35,6 +35,8 @@ protocol `none` unless a trusted profile explicitly selects `json` or
 `native`. When the model returns a final answer without requesting a
 tool, the controller stops after one completion. Live json/native
 requires recorded #30 `verified_supported` evidence for that alias.
+Evidence may come from CLI `--capability-evidence` or the configured
+per-alias path; it does not select the protocol.
 
 ## Registry and arguments
 

@@ -1,7 +1,7 @@
 # OneDev AI Reviewer (OAR)
 Lightweight, memory-aware and knowledge-aware AI code reviewer for self-hosted OneDev.
 
-**Status:** V0.2.0 development (`0.2.0.dev7`). Includes the #54 tool controller, #48 skill registry, #37 trusted profiles, #56 LLM observability, and #52 rule IDs with validated finding references. Live CLI review (`oar review --project … --pr-number … --repo …`) resolves identity via OneDev+Git, uses the OpenAI-compatible adapter and adaptive budget, and publishes one advisory comment only with explicit `--publish` (dry-run default). Synthetic mock review remains separate and never publishes to OneDev. Dynamic skill retrieval (#55) is not implemented. Enterprise OneDev/gateway contracts are unverified until human probes.
+**Status:** V0.2.0 development (`0.2.0.dev8`). Includes the #54 tool controller, #48 skill registry, #37 trusted profiles, #56 LLM observability, #55 skill retrieval, #52 rule IDs with validated finding references, and #67 optional per-alias configured capability evidence. Live CLI review (`oar review --project … --pr-number … --repo …`) resolves identity via OneDev+Git, uses the OpenAI-compatible adapter and adaptive budget, and publishes one advisory comment only with explicit `--publish` (dry-run default). Synthetic mock review remains separate and never publishes to OneDev. Enterprise OneDev/gateway contracts are unverified until human probes.
 
 Python CLI for native Linux, initially targeting OneDev 16.5.8 Community and configurable enterprise LLM gateways. No Docker, database or agent framework. Advisory review only; humans merge.
 

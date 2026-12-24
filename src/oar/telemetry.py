@@ -395,6 +395,46 @@ def load_capability_evidence(path, expected_alias=""):
     return parse_capability_evidence(payload, expected_alias=expected_alias)
 
 
+def select_capability_evidence_path(cli_path, configured_path):
+    # type: (Any, Any) -> Tuple[Any, str]
+    """Choose evidence path: explicit CLI override, then configured path.
+
+    An explicit CLI path is returned even when it is later invalid; the
+    caller must not fall back to the configured path.
+    """
+    if cli_path is not None:
+        return cli_path, "cli"
+    if configured_path is not None:
+        return configured_path, "config"
+    return None, "absent"
+
+
+def load_selected_capability_evidence(cli_path, configured_path, expected_alias=""):
+    # type: (Any, Any, str) -> CapabilityEvidence
+    """Load the selected evidence file, or unknown when both paths are absent."""
+    path, _source = select_capability_evidence_path(cli_path, configured_path)
+    if path is None:
+        return unknown_capability(expected_alias)
+    return load_capability_evidence(path, expected_alias=expected_alias)
+
+
+def sanitized_capability_status(evidence):
+    # type: (CapabilityEvidence) -> str
+    """Operator-safe status line. Never includes raw evidence or secrets."""
+    public = evidence.public_dict()
+    return (
+        "alias={0} usage={1} native_tools={2} json_fallback={3} "
+        "reasoning_continuation={4} source={5}".format(
+            public.get("alias") or "-",
+            public.get("usage") or KIND_UNKNOWN,
+            public.get("native_tools") or KIND_UNKNOWN,
+            public.get("json_fallback") or KIND_UNKNOWN,
+            public.get("reasoning_continuation") or KIND_UNKNOWN,
+            public.get("source") or "absent",
+        )
+    )
+
+
 def usage_from_response(usage):
     # type: (object) -> Dict[str, Optional[int]]
     """Extract reported usage without fabricating zeros."""

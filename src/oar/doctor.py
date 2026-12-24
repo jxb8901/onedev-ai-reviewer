@@ -168,9 +168,22 @@ def check_config(
             validate_configured_profiles(config)
         except ProfileError as exc:
             raise ConfigError(str(exc)) from exc
+        evidence_detail = _validate_configured_capability_evidence(
+            config, selected.alias
+        )
     except ConfigError as exc:
         return (
             CheckResult("config", False, f"invalid config: {exc}"),
+            None,
+            "",
+        )
+    except ValueError as exc:
+        return (
+            CheckResult(
+                "config",
+                False,
+                "invalid capability evidence: {0}".format(exc),
+            ),
             None,
             "",
         )
@@ -202,7 +215,61 @@ def check_config(
         detail = detail + " tls_warnings={0}".format(len(warnings))
         for message in warnings:
             detail = detail + " | WARN {0}".format(message)
+    if evidence_detail:
+        detail = detail + " " + evidence_detail
     return CheckResult("config", True, detail), config, selected.alias
+
+
+def _validate_configured_capability_evidence(config, selected_alias):
+    # type: (Config, str) -> str
+    """Offline validation of per-alias configured capability evidence.
+
+    Does not probe the gateway, switch models, or mutate configuration.
+    Diagnostics are sanitized matrix fields only.
+    """
+    from oar.config import resolve_configured_capability_evidence_path
+    from oar.telemetry import (
+        load_capability_evidence,
+        sanitized_capability_status,
+        unknown_capability,
+    )
+
+    bits = []  # type: List[str]
+    selected_reported = False
+    for alias in sorted(config.models):
+        path = resolve_configured_capability_evidence_path(config, alias)
+        if path is None:
+            if alias == selected_alias:
+                bits.append(
+                    "capability_evidence selected={0} source=absent {1}".format(
+                        alias,
+                        sanitized_capability_status(
+                            unknown_capability(alias)
+                        ),
+                    )
+                )
+                selected_reported = True
+            continue
+        try:
+            evidence = load_capability_evidence(path, expected_alias=alias)
+        except ValueError as exc:
+            raise ValueError(
+                "models.{0}.capability_evidence: {1}".format(alias, exc)
+            ) from exc
+        bits.append(
+            "capability_evidence alias={0} source=config {1}".format(
+                alias, sanitized_capability_status(evidence)
+            )
+        )
+        if alias == selected_alias:
+            selected_reported = True
+    if not selected_reported:
+        bits.append(
+            "capability_evidence selected={0} source=absent".format(
+                selected_alias
+            )
+        )
+    return " ".join(bits)
 
 
 def _llm_check_detail(report, secrets_list=None):
