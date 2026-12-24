@@ -80,11 +80,16 @@ Each load records:
 - overall content digest and estimated tokens (1 token ≈ 1 UTF-8 byte)
 
 `SkillKnowledgeProvider.record_supplied` appends dynamically supplied
-content to the same manifest. Retrieval uses the run snapshot digest;
-changed content is incomplete. Tool results record IDs, status,
-reason, SHA256 and byte length. Public summaries and JSON omit skill
-bodies. Supplied content is not treated as proof that the model
-understood the skill (`understood` stays false on tool payloads).
+content to the same manifest. Retrieval stages content as `retrieved`
+and commits `supplied` only after the controller delivers the tool
+result. A size, budget, timeout or cancellation failure leaves the
+content unsupplied. Retrieval uses the run snapshot digest; changed
+content is incomplete. Optional items pruned from the fitted prompt
+are not reported as supplied unless a later delivered retrieval
+returns them. Tool results record IDs, status, reason, SHA256 and
+byte length. Public summaries and JSON omit skill bodies. Supplied
+content is not treated as proof that the model understood the skill
+(`understood` stays false on tool payloads).
 
 ## Config (#37-compatible contract)
 

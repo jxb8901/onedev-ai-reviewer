@@ -12,9 +12,12 @@ still load deterministically. Optional skills and optional references
 may be retrieved on demand during review when a trusted profile
 explicitly selects `json` or `native`. Default review stays
 single-shot with protocol `none` when no tool is needed. The
-controller never switches protocols. Supplies, omission reasons and
-tool results (without skill bodies) are recorded on the #48 manifest,
-including SHA256 digests from the run snapshot. Paths, scripts,
+controller never switches protocols. Supplies are committed only after
+a tool result is delivered; retrieval without delivery is not supply
+evidence. Omission reasons and tool results (without skill bodies) are
+recorded on the #48 manifest, including SHA256 digests from the run
+snapshot. Tool-enabled review uses the adapter output cap and does not
+invent a 16000-token default. Paths, scripts,
 writes, vector DBs and agent frameworks are rejected. Live `json` /
 `native` still require verified per-alias #30 evidence; unknown stays
 blocked. This build includes the merged #54 controller, #48 registry,

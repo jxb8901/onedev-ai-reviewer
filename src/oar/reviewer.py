@@ -1168,6 +1168,11 @@ class ReviewEngine:
             knowledge, trimmed_skips = self._fit_optional_knowledge(
                 review, knowledge, limit
             )
+            from oar.skills import reconcile_fitted_knowledge
+
+            reconcile_fitted_knowledge(
+                self._knowledge, tuple(item.name for item in knowledge)
+            )
             self._pruned_optional = bool(trimmed_skips)
             skipped, estimates = self._knowledge_skip_attribution(
                 trimmed_skips
@@ -1548,6 +1553,7 @@ class ReviewEngine:
             # selected; the controller never switches protocols.
             from oar.skills import (
                 build_skill_tool_registry,
+                finalize_skill_supplies,
                 skill_provider_from,
             )
             from oar.tools import (
@@ -1564,15 +1570,17 @@ class ReviewEngine:
             limits = None
             budget = None
             model_cap = self._max_output_tokens
+            skill_provider = None
             if protocol != PROTOCOL_NONE:
                 skill_provider = skill_provider_from(self._knowledge)
                 if skill_provider is not None and skill_provider.catalog is not None:
-                    registry = build_skill_tool_registry(skill_provider)
-                    limits = ToolLimits(
-                        max_result_bytes=max(
-                            32 * 1024, skill_provider.spec.max_file_bytes + 2048
-                        )
+                    result_limit = max(
+                        32 * 1024, skill_provider.spec.max_file_bytes + 2048
                     )
+                    registry = build_skill_tool_registry(
+                        skill_provider, max_result_bytes=result_limit
+                    )
+                    limits = ToolLimits(max_result_bytes=result_limit)
                 if self._context_limit_tokens is not None:
                     budget = BudgetSettings(
                         context_length=self._context_limit_tokens,
@@ -1585,8 +1593,6 @@ class ReviewEngine:
                         ),
                         output_reserve_tokens=max(1, self._output_reserve_tokens),
                     )
-                if model_cap is None:
-                    model_cap = 16000
             controller = ToolController(
                 self._llm,
                 protocol=protocol,
@@ -1597,14 +1603,19 @@ class ReviewEngine:
                 capability=self._capability,
                 model_max_output_tokens=model_cap,
             )
-            result = controller.run(
-                model=model,
-                messages=(
-                    Message("system", system),
-                    Message("user", prompt),
-                ),
-                run_id=run_id,
-            )
+            try:
+                result = controller.run(
+                    model=model,
+                    messages=(
+                        Message("system", system),
+                        Message("user", prompt),
+                    ),
+                    run_id=run_id,
+                )
+            except Exception:
+                finalize_skill_supplies(self._knowledge, False)
+                raise
+            finalize_skill_supplies(self._knowledge, True)
             response = result.response
             self._last_controller_result = result
             if (
@@ -2207,6 +2218,8 @@ class ReviewEngine:
         extra_prompts = []  # type: List[str]
         if skill_provider is not None:
             for item in skill_provider._items:
+                # Only items still held by the provider after fit/commit.
+                # Pruned optional content is not reintroduced here.
                 if item.name not in names:
                     items.append(item)
                     names.add(item.name)

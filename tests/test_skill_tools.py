@@ -15,6 +15,7 @@ from oar.skills import (
     SkillKnowledgeProvider,
     SkillSpec,
     build_skill_tool_registry,
+    finalize_skill_supplies,
 )
 from oar.tools import (
     PROTOCOL_JSON,
@@ -22,6 +23,7 @@ from oar.tools import (
     PROTOCOL_NONE,
     ToolController,
     ToolControllerError,
+    ToolLimits,
 )
 
 SRC = "a" * 40
@@ -145,6 +147,12 @@ class SkillRetrievalUnitTests(unittest.TestCase):
             self.assertTrue(ref_payload["ok"])
             self.assertIn("optional extra body", ref_payload["content"])
             selected = [item.path for item in provider.last_manifest.selected]
+            self.assertNotIn("skill/notes/SKILL.md", selected)
+            self.assertTrue(
+                any(item.status == "retrieved" for item in provider.last_manifest.tool_results)
+            )
+            provider.commit_pending_supplies()
+            selected = [item.path for item in provider.last_manifest.selected]
             self.assertIn("skill/notes/SKILL.md", selected)
             self.assertIn("skill/notes/references/extra.md", selected)
             reasons = [item.reason for item in provider.last_manifest.selected]
@@ -260,6 +268,7 @@ class SkillToolProtocolTests(unittest.TestCase):
                         result = ToolController(
                             client, protocol=protocol, registry=registry
                         ).run(alias, (Message("user", "review"),))
+                        finalize_skill_supplies(provider, True)
                         self.assertEqual(result.llm_calls, 2)
                         self.assertEqual(result.tool_calls, 1)
                         self.assertEqual(result.tool_names, ("get_skill",))
@@ -372,3 +381,270 @@ class SkillToolProtocolTests(unittest.TestCase):
             self.assertIn("get_skill", prompt)
             self.assertNotIn("You have no tools", prompt)
             self.assertNotIn(os.path.abspath(tmp), prompt)
+
+
+def _tight_limit(review, items, extra_bytes):
+    from oar.reviewer import measure_prompt_bytes
+
+    mandatory = tuple(item for item in items if item.mandatory)
+    base = measure_prompt_bytes(review, mandatory)
+    return base + extra_bytes
+
+
+class SkillSupplyDeliveryTests(unittest.TestCase):
+    def test_pruned_optional_is_not_reported_supplied(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            write_optional_skill(tmp, body="# " + ("p" * 800) + "\n")
+            provider = SkillKnowledgeProvider(
+                SkillSpec(roots=(tmp,), optional=("notes",), match_optional=False)
+            )
+            review = make_input()
+            items = provider.load(review)
+            self.assertIn("skill/notes/SKILL.md", [item.name for item in items])
+            limit = _tight_limit(review, items, 64)
+            client = ScriptedClient([_response(review_json())])
+            engine = ReviewEngine(
+                client,
+                knowledge=provider,
+                context_limit_tokens=limit,
+                output_reserve_tokens=16,
+                safety_margin_tokens=0,
+            )
+            report = engine.run(review, model="qwen")
+            self.assertEqual(report.status.value, "COMPLETED")
+            self.assertNotIn("skill/notes/SKILL.md", report.knowledge_names)
+            self.assertNotIn(
+                "skill/notes/SKILL.md",
+                [item.path for item in provider.last_manifest.selected],
+            )
+
+    def test_pruned_optional_can_be_retrieved_later(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            write_optional_skill(tmp, body="# " + ("p" * 800) + "\n")
+            provider = SkillKnowledgeProvider(
+                SkillSpec(roots=(tmp,), optional=("notes",), match_optional=False)
+            )
+            review = make_input()
+            items = provider.load(review)
+            fitted = tuple(
+                item.name for item in items if item.name != "skill/notes/SKILL.md"
+            )
+            provider.reconcile_fitted_items(fitted)
+            self.assertNotIn(
+                "skill/notes/SKILL.md",
+                [item.path for item in provider.last_manifest.selected],
+            )
+            payload = json.loads(provider.retrieve_skill("notes"))
+            self.assertTrue(payload["ok"])
+            self.assertNotIn(
+                "skill/notes/SKILL.md",
+                [item.path for item in provider.last_manifest.selected],
+            )
+            provider.commit_pending_supplies()
+            self.assertIn(
+                "skill/notes/SKILL.md",
+                [item.path for item in provider.last_manifest.selected],
+            )
+
+    def test_oversized_escaped_json_is_not_supplied(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            write_optional_skill(tmp, body='"' * 120 + "\n")
+            provider = SkillKnowledgeProvider(SkillSpec(roots=(tmp,)))
+            provider.load_with_manifest(make_input())
+            registry = build_skill_tool_registry(provider, max_result_bytes=180)
+            payload = json.loads(
+                registry.execute("get_skill", {"skill_id": "notes"}, 180)
+            )
+            self.assertTrue(payload.get("denied"))
+            self.assertEqual(payload.get("reason"), "result_overflow")
+            finalize_skill_supplies(provider, False)
+            self.assertNotIn(
+                "skill/notes/SKILL.md",
+                [item.path for item in provider.last_manifest.selected],
+            )
+
+    def test_multi_reference_aggregate_overflow_is_not_supplied(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            skill = Path(tmp) / "bundle"
+            skill.mkdir()
+            (skill / "SKILL.md").write_text("# bundle\n", encoding="utf-8")
+            ref_dir = skill / "references"
+            ref_dir.mkdir()
+            (ref_dir / "one.md").write_text("one-body\n", encoding="utf-8")
+            (ref_dir / "two.md").write_text("two-body\n", encoding="utf-8")
+            (skill / "skill.json").write_text(
+                json.dumps(
+                    {
+                        "id": "bundle",
+                        "references": [
+                            {
+                                "id": "one",
+                                "path": "references/one.md",
+                                "required": True,
+                            },
+                            {
+                                "id": "two",
+                                "path": "references/two.md",
+                                "required": True,
+                            },
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            provider = SkillKnowledgeProvider(SkillSpec(roots=(tmp,)))
+            provider.load_with_manifest(make_input())
+            registry = build_skill_tool_registry(provider, max_result_bytes=120)
+            payload = json.loads(registry.execute("get_skill", {"skill_id": "bundle"}, 120))
+            self.assertTrue(payload.get("denied"))
+            self.assertEqual(payload.get("reason"), "result_overflow")
+            finalize_skill_supplies(provider, False)
+            selected = [item.path for item in provider.last_manifest.selected]
+            self.assertNotIn("skill/bundle/SKILL.md", selected)
+            self.assertNotIn("skill/bundle/references/one.md", selected)
+
+    def test_budget_failure_after_retrieval_does_not_supply(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            write_optional_skill(tmp)
+            provider = SkillKnowledgeProvider(SkillSpec(roots=(tmp,)))
+            provider.load_with_manifest(make_input())
+            registry = build_skill_tool_registry(provider)
+            client = ScriptedClient(
+                [
+                    _response(
+                        json.dumps(
+                            {
+                                "name": "get_skill",
+                                "arguments": {"skill_id": "notes"},
+                            }
+                        )
+                    ),
+                    _response(review_json()),
+                ]
+            )
+            with self.assertRaises(ToolControllerError) as ctx:
+                try:
+                    ToolController(
+                        client,
+                        protocol=PROTOCOL_JSON,
+                        registry=registry,
+                        limits=ToolLimits(
+                            max_cumulative_input_tokens=40,
+                            max_llm_calls=4,
+                        ),
+                    ).run("qwen", (Message("user", "review"),))
+                finally:
+                    finalize_skill_supplies(provider, False)
+            self.assertIn(
+                ctx.exception.reason,
+                ("input_token_budget", "mandatory_overflow", "response_budget_overflow"),
+            )
+            self.assertNotIn(
+                "skill/notes/SKILL.md",
+                [item.path for item in provider.last_manifest.selected],
+            )
+
+    def test_cancel_after_retrieval_does_not_supply(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            write_optional_skill(tmp)
+            provider = SkillKnowledgeProvider(SkillSpec(roots=(tmp,)))
+            provider.load_with_manifest(make_input())
+            registry = build_skill_tool_registry(provider)
+            client = ScriptedClient(
+                [
+                    _response(
+                        json.dumps(
+                            {
+                                "name": "get_skill",
+                                "arguments": {"skill_id": "notes"},
+                            }
+                        )
+                    )
+                ]
+            )
+            state = {"calls": 0}
+
+            def cancel_check():
+                state["calls"] += 1
+                return state["calls"] > 3
+
+            with self.assertRaises(ToolControllerError) as ctx:
+                try:
+                    ToolController(
+                        client,
+                        protocol=PROTOCOL_JSON,
+                        registry=registry,
+                        cancel_check=cancel_check,
+                    ).run("qwen", (Message("user", "review"),))
+                finally:
+                    finalize_skill_supplies(provider, False)
+            self.assertEqual(ctx.exception.reason, "cancelled")
+            self.assertNotIn(
+                "skill/notes/SKILL.md",
+                [item.path for item in provider.last_manifest.selected],
+            )
+
+    def test_adapter_output_cap_is_used_without_engine_override(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            write_optional_skill(tmp)
+            provider = SkillKnowledgeProvider(SkillSpec(roots=(tmp,)))
+            client = ScriptedClient(
+                [_response(review_json())], max_output_tokens=4096
+            )
+            engine = ReviewEngine(
+                client,
+                knowledge=provider,
+                tool_protocol=PROTOCOL_JSON,
+            )
+            report = engine.run(make_input(), model="qwen")
+            self.assertEqual(report.status.value, "COMPLETED")
+            self.assertEqual(client.requests[0].max_tokens, 4096)
+
+    def test_missing_optional_required_reference_is_denied(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            skill = Path(tmp) / "notes"
+            skill.mkdir()
+            (skill / "SKILL.md").write_text("# notes\n", encoding="utf-8")
+            ref_dir = skill / "references"
+            ref_dir.mkdir()
+            (ref_dir / "need.md").write_text("required body\n", encoding="utf-8")
+            (skill / "skill.json").write_text(
+                json.dumps(
+                    {
+                        "id": "notes",
+                        "references": [
+                            {
+                                "id": "need",
+                                "path": "references/need.md",
+                                "required": True,
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            provider = SkillKnowledgeProvider(SkillSpec(roots=(tmp,)))
+            provider.load_with_manifest(make_input())
+            (ref_dir / "need.md").unlink()
+            payload = json.loads(provider.retrieve_reference("notes", "need"))
+            self.assertTrue(payload["denied"])
+            self.assertIn(payload["reason"], ("missing", "unreadable"))
+            self.assertNotIn(
+                "skill/notes/references/need.md",
+                [item.path for item in provider.last_manifest.selected],
+            )
+
+    def test_budget_limited_optional_reference_is_denied(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            write_optional_skill(tmp, body="# notes\n")
+            provider = SkillKnowledgeProvider(
+                SkillSpec(roots=(tmp,), max_file_bytes=240, max_total_bytes=240)
+            )
+            provider.load_with_manifest(make_input())
+            payload = json.loads(provider.retrieve_reference("notes", "extra"))
+            self.assertTrue(payload["denied"])
+            self.assertEqual(payload["reason"], "budget")
+            self.assertNotIn(
+                "skill/notes/references/extra.md",
+                [item.path for item in provider.last_manifest.selected],
+            )
