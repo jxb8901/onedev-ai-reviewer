@@ -359,9 +359,23 @@ def parse_knowledge_suggestions(raw, *, path="knowledge_suggestions"):
     return tuple(parsed)
 
 
+_SUGGESTION_INDEX_RE = re.compile(r"^knowledge_suggestions\[\d+\]")
+
+
+def _remap_suggestion_path(path, index):
+    # type: (str, int) -> str
+    """Replace a singleton validator index with the original suggestion index."""
+    actual = "knowledge_suggestions[{0}]".format(index)
+    if not isinstance(path, str) or not path:
+        return actual
+    if path.startswith("knowledge_suggestions["):
+        return _SUGGESTION_INDEX_RE.sub(actual, path, count=1)
+    return path
+
+
 def _rejection_record(path, index):
     # type: (str, int) -> str
-    field = path or "knowledge_suggestions[{0}]".format(index)
+    field = _remap_suggestion_path(path, index)
     if len(field) > 80:
         field = field[:80]
     return "{0}: rejected".format(field)
@@ -373,16 +387,18 @@ def isolate_knowledge_suggestions(
     finding_ids=None,
     approved=None,
     citable_rule_ids=None,
+    source_indices=None,
     path="knowledge_suggestions",
 ):
-    # type: (object, Optional[Iterable[str]], Optional[Mapping[str, Set[str]]], Optional[Iterable[str]], str) -> Tuple[Tuple[KnowledgeSuggestion, ...], Tuple[str, ...]]
+    # type: (object, Optional[Iterable[str]], Optional[Mapping[str, Set[str]]], Optional[Iterable[str]], Optional[Sequence[int]], str) -> Tuple[Tuple[KnowledgeSuggestion, ...], Tuple[str, ...], Tuple[int, ...]]
     """Keep valid suggestions and record bounded rejection paths.
 
     Invalid advisory suggestions are omitted. Findings are not discarded.
-    Rejection records use field paths only; untrusted values are not echoed.
+    Rejection records use the original suggestion index, including after a
+    prior filtering pass. Untrusted values are not echoed.
     """
     if raw is None or raw == () or raw == []:
-        return (), ()
+        return (), (), ()
     if isinstance(raw, tuple) and all(
         isinstance(item, KnowledgeSuggestion) for item in raw
     ):
@@ -390,15 +406,26 @@ def isolate_knowledge_suggestions(
     else:
         items = raw
     if not isinstance(items, list):
-        return (), ("{0}: rejected".format(path),)
+        return (), ("{0}: rejected".format(path),), ()
     if len(items) > MAX_KNOWLEDGE_SUGGESTIONS:
-        return (), ("{0}: rejected".format(path),)
+        return (), ("{0}: rejected".format(path),), ()
+    if source_indices is None:
+        indices = tuple(range(len(items)))
+    else:
+        indices = tuple(source_indices)
+        if len(indices) != len(items):
+            return (), ("{0}: rejected".format(path),), ()
     accepted = []  # type: List[KnowledgeSuggestion]
+    accepted_indices = []  # type: List[int]
     rejections = []  # type: List[str]
     seen_ids = set()  # type: Set[str]
     known_findings = None if finding_ids is None else set(finding_ids)
     known_rules = None if citable_rule_ids is None else set(citable_rule_ids)
-    for index, item in enumerate(items):
+    for offset, item in enumerate(items):
+        index = indices[offset]
+        if isinstance(index, bool) or not isinstance(index, int) or index < 0:
+            rejections.append(_rejection_record(path, offset))
+            continue
         try:
             if isinstance(item, KnowledgeSuggestion):
                 suggestion = item
@@ -424,9 +451,10 @@ def isolate_knowledge_suggestions(
                 validate_supplied_rule_ids((suggestion,), known_rules)
             seen_ids.add(suggestion.id)
             accepted.append(suggestion)
+            accepted_indices.append(index)
         except SuggestionError as exc:
             rejections.append(_rejection_record(exc.path, index))
-    return tuple(accepted), tuple(rejections)
+    return tuple(accepted), tuple(rejections), tuple(accepted_indices)
 
 
 def validate_related_findings(suggestions, finding_ids):

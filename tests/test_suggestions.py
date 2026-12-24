@@ -223,6 +223,40 @@ class SuggestionEngineTests(unittest.TestCase):
         self.assertTrue(report.suggestion_rejections)
         self.assertNotIn("not-approved", report.render_result())
 
+    def test_mixed_valid_and_invalid_suggestions_keep_original_indexes(self):
+        valid = dict(SUGGESTION)
+        invalid_target = dict(SUGGESTION)
+        invalid_target["id"] = "KS2"
+        invalid_target["target"] = "not-approved"
+        invalid_schema = {
+            "id": "KS3",
+            "action": "update",
+            "target": "always-on",
+        }
+        later_invalid = dict(SUGGESTION)
+        later_invalid["id"] = "KS4"
+        later_invalid["rule_ids"] = ["not-supplied"]
+        client = MockLLMClient(
+            content=result_json(
+                [FINDING],
+                [valid, invalid_target, invalid_schema, later_invalid],
+            )
+        )
+        report = ReviewEngine(client, knowledge=skill_provider()).run(
+            make_input(), model="mock"
+        )
+        self.assertEqual(report.status, ExecutionStatus.COMPLETED)
+        self.assertEqual(len(report.findings), 1)
+        self.assertEqual(len(report.knowledge_suggestions), 1)
+        self.assertEqual(report.knowledge_suggestions[0].id, "KS1")
+        joined = " ".join(report.suggestion_rejections)
+        self.assertIn("knowledge_suggestions[1]", joined)
+        self.assertIn("knowledge_suggestions[2]", joined)
+        self.assertIn("knowledge_suggestions[3]", joined)
+        self.assertNotIn("knowledge_suggestions[0].target", joined)
+        self.assertNotIn("not-approved", report.render_result())
+        self.assertNotIn("not-supplied", joined)
+
     def test_unsupplied_rule_id_is_isolated(self):
         item = dict(SUGGESTION)
         item["rule_ids"] = ["not-supplied"]

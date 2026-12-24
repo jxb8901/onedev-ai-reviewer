@@ -39,7 +39,7 @@ the ID, not proof that the model understood the skill.
 
 Invalid optional suggestions are isolated: the review keeps otherwise
 valid findings, coverage gates and verdict, and records a bounded
-sanitized rejection path. If no skill catalog was loaded, suggestions
+sanitized rejection path with the original suggestion index. If no skill catalog was loaded, suggestions
 are omitted rather than failing the review.
 
 ## Presentation

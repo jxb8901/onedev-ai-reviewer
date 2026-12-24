@@ -273,6 +273,7 @@ class ValidatedResult:
     coverage: str = "complete"
     knowledge_suggestions: Tuple[Any, ...] = ()
     suggestion_rejections: Tuple[str, ...] = ()
+    suggestion_source_indices: Tuple[int, ...] = ()
 
 
 class ResultValidator(Protocol):
@@ -717,10 +718,11 @@ class BasicStructuralValidator:
             ) from exc
         suggestions = ()  # type: Tuple[Any, ...]
         rejections = ()  # type: Tuple[str, ...]
+        source_indices = ()  # type: Tuple[int, ...]
         if "knowledge_suggestions" in raw:
             from oar.suggestions import isolate_knowledge_suggestions
 
-            suggestions, rejections = isolate_knowledge_suggestions(
+            suggestions, rejections, source_indices = isolate_knowledge_suggestions(
                 raw["knowledge_suggestions"],
                 finding_ids=[item.id for item in assigned],
             )
@@ -729,6 +731,7 @@ class BasicStructuralValidator:
             findings=assigned,
             knowledge_suggestions=suggestions,
             suggestion_rejections=rejections,
+            suggestion_source_indices=source_indices,
         )
 
 
@@ -2293,11 +2296,17 @@ class ReviewEngine:
                     "expected": "unique_finding_id",
                 },
             ) from exc
-        isolated, extra_rejections = isolate_knowledge_suggestions(
+        source_indices = tuple(
+            getattr(result, "suggestion_source_indices", ()) or ()
+        )
+        if len(source_indices) != len(suggestions):
+            source_indices = tuple(range(len(suggestions)))
+        isolated, extra_rejections, _kept_indices = isolate_knowledge_suggestions(
             suggestions,
             finding_ids=[getattr(item, "id", "") for item in findings],
             approved=self._approved_suggestion_targets,
             citable_rule_ids=self._citable_rule_ids,
+            source_indices=source_indices,
         )
         prior = tuple(getattr(result, "suggestion_rejections", ()) or ())
         rejections = prior + extra_rejections
