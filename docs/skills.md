@@ -96,7 +96,10 @@ content is not treated as proof that the model understood the skill
 (`understood` stays false on tool payloads).
 
 Review attaches a mandatory `rules/supplied.json` item after optional
-fitting. A finding may cite a `rule_id` only when that skill's
+fitting. If that item exceeds the prompt budget or a fixed item/byte
+bound, the engine prunes the whole optional skill group, including
+required references, and does not leave a skill body without those
+references. A finding may cite a `rule_id` only when that skill's
 `SKILL.md` body was supplied. Generic findings omit `rule_ids`; the
 engine does not invent citations. Supplied coverage is not proof of
 reasoning or compliance.

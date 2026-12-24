@@ -359,6 +359,135 @@ class FindingReferenceTests(unittest.TestCase):
         self.assertIn("syn-bounds", generic.supplied_rule_ids)
         self.assertNotIn("syn-style", generic.supplied_rule_ids)
 
+    def test_near_limit_prunes_whole_optional_skill_group(self) -> None:
+        from oar.skills import supplied_rules_item
+
+        review = make_input()
+        provider = SkillKnowledgeProvider(
+            SkillSpec(
+                roots=(str(SAMPLE_ROOT),),
+                mandatory=("always-on",),
+                optional=("python-style",),
+            )
+        )
+        items, manifest = provider.load_with_manifest(review)
+        mandatory_only = tuple(
+            item for item in items if "python-style" not in item.name
+        )
+        partial = tuple(
+            item
+            for item in items
+            if item.name != "skill/python-style/references/naming.md"
+        )
+        kept = mandatory_only + (supplied_rules_item(mandatory_only, manifest),)
+        partial_rules = partial + (supplied_rules_item(partial, manifest),)
+        full = items + (supplied_rules_item(items, manifest),)
+        # Room for the skill body without its required reference, but not
+        # for the whole optional group plus the rule manifest.
+        limit = measure_prompt_bytes(review, partial_rules) + 4096 + 512
+        self.assertGreaterEqual(
+            limit, measure_prompt_bytes(review, kept) + 4096 + 512
+        )
+        self.assertLess(limit, measure_prompt_bytes(review, full) + 4096 + 512)
+        report = ReviewEngine(
+            MockLLMClient(content=result_json([FINDING])),
+            knowledge=SkillKnowledgeProvider(
+                SkillSpec(
+                    roots=(str(SAMPLE_ROOT),),
+                    mandatory=("always-on",),
+                    optional=("python-style",),
+                )
+            ),
+            context_limit_tokens=limit,
+            output_reserve_tokens=4096,
+            safety_margin_tokens=512,
+        ).run(review, model="mock")
+        self.assertEqual(report.status, ExecutionStatus.COMPLETED)
+        self.assertIn("skill/always-on/SKILL.md", report.knowledge_names)
+        self.assertNotIn("skill/python-style/SKILL.md", report.knowledge_names)
+        self.assertNotIn(
+            "skill/python-style/references/naming.md", report.knowledge_names
+        )
+        self.assertIn("syn-bounds", report.supplied_rule_ids)
+        self.assertNotIn("syn-style", report.supplied_rule_ids)
+        self.assertTrue(
+            any(
+                "python-style" in skipped and "budget" in skipped
+                for skipped in report.knowledge_skipped
+            )
+        )
+
+    def test_fixed_bounds_prune_optional_skill_group(self) -> None:
+        import oar.reviewer as reviewer_mod
+
+        review = make_input()
+        provider = SkillKnowledgeProvider(
+            SkillSpec(
+                roots=(str(SAMPLE_ROOT),),
+                mandatory=("always-on",),
+                optional=("python-style",),
+            )
+        )
+        items, _manifest = provider.load_with_manifest(review)
+        original_items = reviewer_mod.MAX_KNOWLEDGE_ITEMS
+        original_bytes = reviewer_mod.MAX_KNOWLEDGE_BYTES
+        self.addCleanup(setattr, reviewer_mod, "MAX_KNOWLEDGE_ITEMS", original_items)
+        self.addCleanup(setattr, reviewer_mod, "MAX_KNOWLEDGE_BYTES", original_bytes)
+        # Loaded optional group fits the item cap; adding the rule manifest does not.
+        reviewer_mod.MAX_KNOWLEDGE_ITEMS = len(items)
+        report = ReviewEngine(
+            MockLLMClient(content=result_json([FINDING])),
+            knowledge=SkillKnowledgeProvider(
+                SkillSpec(
+                    roots=(str(SAMPLE_ROOT),),
+                    mandatory=("always-on",),
+                    optional=("python-style",),
+                )
+            ),
+        ).run(review, model="mock")
+        self.assertEqual(report.status, ExecutionStatus.COMPLETED)
+        self.assertNotIn("skill/python-style/SKILL.md", report.knowledge_names)
+        self.assertNotIn(
+            "skill/python-style/references/naming.md", report.knowledge_names
+        )
+        self.assertIn("skill/always-on/SKILL.md", report.knowledge_names)
+
+        reviewer_mod.MAX_KNOWLEDGE_ITEMS = original_items
+        mandatory_only = tuple(
+            item for item in items if "python-style" not in item.name
+        )
+        from oar.skills import supplied_rules_item
+
+        kept = mandatory_only + (
+            supplied_rules_item(mandatory_only, provider.last_manifest),
+        )
+        full = items + (supplied_rules_item(items, provider.last_manifest),)
+
+        def payload(seq):
+            return sum(
+                len(item.name.encode("utf-8")) + len(item.content.encode("utf-8"))
+                for item in seq
+            )
+
+        reviewer_mod.MAX_KNOWLEDGE_BYTES = payload(kept)
+        self.assertLess(reviewer_mod.MAX_KNOWLEDGE_BYTES, payload(full))
+        byte_report = ReviewEngine(
+            MockLLMClient(content=result_json([FINDING])),
+            knowledge=SkillKnowledgeProvider(
+                SkillSpec(
+                    roots=(str(SAMPLE_ROOT),),
+                    mandatory=("always-on",),
+                    optional=("python-style",),
+                )
+            ),
+        ).run(review, model="mock")
+        self.assertEqual(byte_report.status, ExecutionStatus.COMPLETED)
+        self.assertNotIn("skill/python-style/SKILL.md", byte_report.knowledge_names)
+        self.assertNotIn(
+            "skill/python-style/references/naming.md",
+            byte_report.knowledge_names,
+        )
+
     def test_citation_without_skills_fails_closed(self) -> None:
         finding = dict(FINDING)
         finding["rule_ids"] = ["syn-bounds"]
