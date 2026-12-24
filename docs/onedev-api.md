@@ -171,5 +171,17 @@ Until this succeeds on the internal 16.5.8 host, AGENTS.md still applies:
 | Internal 16.5.8 live probe | Not run in public CI; operator runs `onedev-probe` |
 | Verified production contract | Blocked on successful internal probe + human review |
 
+## Code/diff navigation URLs (#42 Phase A)
+
+Upstream OneDev tag `v16.5.8` (`87bb41e6bc619b14d6f20304980e1119e8fa8151`) source, not a live host probe:
+
+| Surface | Mount / parameters | Source |
+|---|---|---|
+| Blob / code | `/{project}/~files` plus indexed revision and path segments; query `position` | `BaseUrlMapper`, `ProjectBlobPage` |
+| Line position | `position=source-` + `PlanarRange.toString()` (`from.col-to.col-tabWidth`, 1-based) | `BlobRenderer`, commons `PlanarRange` used by 16.5.8 (`commons.version` 4.1.3) |
+| PR file changes | `/{project}/~pulls/{number}/changes` with `old-commit`, `new-commit`, `path-filter`, `mark` | `PullRequestChangesPage`, `Mark.toString()` = `commit~path~range` |
+
+Phase A builds the immutable blob URL from trusted `OAR_ONEDEV_URL` and encoded verified values. This is **not** a verified internal 16.5.8 contract. A human must open the generated links on the actual host. No private UI endpoints were used.
+
 ## Planned inline comment API feasibility (#43)
 Upstream [OD-3147](https://code.onedev.io/onedev/server/~issues/3147) is a lead that Code Comment CRUD endpoints were added in 16.8.0. Do not assume they exist in the internal 16.5.8 deployment. Inspect exact tagged source and verify supported endpoints, permissions, payload, commit/path/line-side anchors and receipts with a human-approved test PR before implementing native writes. #42 separately verifies supported navigation URLs. Unsupported native publication is BLOCKED; retain summary navigation and seek maintainer decision. Never use undocumented UI automation, database writes or automatic server upgrade.

@@ -4,6 +4,30 @@ All notable changes to OneDev AI Reviewer (OAR) are documented here.
 Public entries describe synthetic/mock capabilities only; live OneDev and
 gateway contracts remain unverified until internal probes succeed.
 
+## [0.2.0.dev9] — V0.2.0 verified finding anchors and code navigation
+
+Issue #42 Phase A (parent #47): derive path, side, line/range and
+immutable commit anchors from merge-base-to-source diff hunks,
+including renames, additions, deletions, binary files and special-
+character paths. Live wire findings (`path`/`line`) and canonical
+result findings (`path`/`start_line`/`end_line`) are inspected
+without a parallel schema. Model-supplied URLs and unverified lines
+never become links. The Traditional Chinese summary keeps every
+finding; clickable blob locations are added only when the hunk
+anchor and a trusted OneDev base URL produce an encoded same-origin
+URL. Otherwise the finding stays with a plain path/line and a
+reason. Summary-only publishing, one LLM request, one POST, dry-run,
+coverage, stale guards, redaction and bounded rendering are
+unchanged. Native inline publication remains Phase B (#43).
+
+The blob URL shape is taken from upstream OneDev `v16.5.8` source
+(`/{project}/~files/{commit}/{path}?position=source-...`). The live
+internal host link contract is **not** verified. This build does not
+reuse `0.2.0.dev2` through `0.2.0.dev8`. Matching
+[acceptance guide](docs/acceptance/0.2.0.dev9.md). This package
+includes the merged #67 configured capability-evidence build
+`0.2.0.dev8`.
+
 ## [0.2.0.dev8] — V0.2.0 configured per-alias capability evidence
 
 Issue #67: each existing model alias may set an optional trusted

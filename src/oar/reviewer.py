@@ -734,6 +734,9 @@ class ReviewReport:
     rule_digest: str = ""
     supplied_rule_ids: Tuple[str, ...] = ()
     diff_evidence_source: str = ""
+    # Unified merge-base-to-source diff used only for local anchor
+    # verification (#42). Never rendered raw and never taken from the model.
+    diff: str = field(default="", repr=False)
     published: bool = False
     publish_receipt_id: str = ""
     duration_ms: Optional[int] = None
@@ -1176,6 +1179,7 @@ class ReviewEngine:
             merge_base_sha=review.merge_base_sha,
             requested_model=model,
             diff_evidence_source=review.diff_evidence_source,
+            diff=review.diff,
         )
         attribution: Dict[str, Any] = {}
         # Wall time from review start to result ready, excluding publication.

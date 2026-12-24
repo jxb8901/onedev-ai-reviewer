@@ -1076,6 +1076,8 @@ def _run_live_review_body(
         transport,
         dry_run=not publish,
         known_secrets=tuple(known_secrets),
+        navigation_base_url=base_url,
+        allow_http=allow_http,
     )
     engine = ReviewEngine(
         llm,

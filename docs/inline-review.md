@@ -6,6 +6,13 @@ Approved roadmap change: #42 Phase A and #43 Phase B precede custom templates an
 
 Reuse existing review results and immutable merge-base/source/target diff evidence. Verify path, side, line/range and commit from actual diff hunks, including renames/additions/deletions. Never trust model-supplied URLs or line positions without verification. Generate supported, same-origin navigation links only from trusted configuration and encoded verified anchor values. Verify URL format on OneDev 16.5.8. If unknown or ambiguous, retain the finding and plain location with a reason. Preserve one Chinese summary comment, one LLM request, dry-run and publication guards.
 
+Implemented in `0.2.0.dev9`:
+
+- Anchors are computed from the review unified diff and immutable source/merge-base SHAs. Live wire `path`/`line` and canonical `path`/`start_line`/`end_line` are both accepted. There is no parallel result schema and no model URL field.
+- Upstream OneDev `v16.5.8` source maps blob pages at `/{project}/~files` with indexed revision/path segments (`BaseUrlMapper`, `ProjectBlobPage`) and `position=source-` plus `PlanarRange` (`fromRow.col-toRow.col-tabWidth`, 1-based in the URL). Pull-request file changes map at `/{project}/~pulls/{number}/changes` with `old-commit`, `new-commit`, `path-filter` and `mark`. Phase A emits the immutable blob URL.
+- Links use the trusted `OAR_ONEDEV_URL` (live review) and encoded verified values only. Missing URL, binary files, out-of-range lines, unsafe paths and ambiguous matches keep the finding with a plain location and a Traditional Chinese reason.
+- The live internal 16.5.8 host was not probed. Do not treat the source-derived format as a verified production contract until a human opens the links on that host.
+
 ## Phase B — conditional native publication
 
 First inspect exact tagged OneDev source and run approved human API probes. OD-3147 suggests native REST CRUD was added in 16.8.0; 16.5.8 support is unverified. If unsupported, mark native publication BLOCKED and seek maintainer decision. No private UI endpoints, browser automation, DB writes, server patches or automatic upgrade.

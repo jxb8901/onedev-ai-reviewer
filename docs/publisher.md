@@ -28,6 +28,11 @@ CLI subcommand yet (see Limitations), and no built-in live transport.
   Markdown block with blank lines before/after, separating severity,
   file/line, evidence and a neutral **問題及建議** section that
   preserves the issue description and any suggested correction.
+  When a finding maps onto verified diff hunks and a trusted OneDev
+  base URL is available, the location is a renderer-owned same-origin
+  blob link built from encoded verified values (#42). Otherwise the
+  finding remains with a plain path/line and a reason. Model-supplied
+  URLs are never used.
 - An idempotency marker (visible line plus an HTML comment):
   `oar-review:v1 source=<sha> target=<sha> digest=<…>` — the run ID
   itself is never embedded (only its digest), so a secret-bearing run
@@ -139,5 +144,5 @@ classification by HTTP status / timeout type.
 ## Planned localization and custom templates
 #57 uses one fixed Traditional Chinese Markdown format with numbered separated findings. No language selection or other languages. #37 adds trusted external Markdown templates using finite placeholders. Canonical results, marker, escaping, bounds and publication guards remain unchanged. See [review presentation design](review-presentation.md). Template options are planned, not implemented by this documentation change.
 
-## Planned V0.2.0 inline comments (#42/#43)
-Phase A adds verified code navigation while preserving one summary POST. Phase B adds native inline writes only after the target API is verified, with explicit opt-in, bounded plan, per-write freshness and receipt tracking, stop-on-failure/stale/ambiguity, and manual reconciliation. The existing summary remains authoritative and retains unanchorable findings. No automatic resolve/reopen or blind retries. See [inline review design](inline-review.md). This is planned, not current implementation.
+## V0.2.0 inline comments (#42/#43)
+Phase A (`0.2.0.dev9`) adds verified code navigation in the existing Chinese summary while preserving one summary POST. The URL shape is derived from upstream OneDev 16.5.8 source; the live host contract remains unverified until a human probe. Phase B adds native inline writes only after the target API is verified, with explicit opt-in, bounded plan, per-write freshness and receipt tracking, stop-on-failure/stale/ambiguity, and manual reconciliation. The existing summary remains authoritative and retains unanchorable findings. No automatic resolve/reopen or blind retries. See [inline review design](inline-review.md).
