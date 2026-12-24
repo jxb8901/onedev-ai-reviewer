@@ -3,8 +3,8 @@
 Status: trusted read-only skill directories, bounded catalog metadata,
 deterministic mandatory loading, optional path/import selection, and a
 SHA256 supply manifest. Optional in-review retrieval (`get_skill` /
-`get_reference`) is **#55** and is not implemented here. Profiles that
-select skill roots and IDs are **#37**.
+`get_reference`) is **#55**. Profiles that select skill roots, IDs and
+an explicit `tool_protocol` are **#37**.
 
 This is **not** a claim of full Agent Skills compatibility. Metadata is
 stdlib JSON.
@@ -49,7 +49,8 @@ Symlinks are rejected.
 4. An optional skill and its required references are selected
    atomically. If a required reference is missing, oversized, or does
    not fit, the whole optional group is omitted with a manifest reason.
-5. Optional references are recorded as `deferred_retrieval` until #55.
+5. Optional references are recorded as `deferred_retrieval` until an
+   explicit json/native review retrieves them with `get_reference`.
 6. Unselected catalog skills are recorded as `not_selected`.
 7. Catalog metadata is supplied as the mandatory item
    `skills/catalog.json` (IDs, descriptions, tags, match rules and
@@ -78,9 +79,17 @@ Each load records:
   `deferred_retrieval`, `not_selected`, …)
 - overall content digest and estimated tokens (1 token ≈ 1 UTF-8 byte)
 
-`SkillKnowledgeProvider.record_supplied` lets a later retrieval path
-append dynamically supplied content to the same manifest. Public
-summaries and JSON omit skill bodies.
+`SkillKnowledgeProvider.record_supplied` appends dynamically supplied
+content to the same manifest. Retrieval stages content as `retrieved`
+and commits `supplied` after the following LLM completion succeeds.
+A later size, budget, timeout or cancellation failure aborts only the
+still-pending batch; earlier delivered skills stay supplied. Retrieval uses the run snapshot digest; changed
+content is incomplete. Optional items pruned from the fitted prompt
+are not reported as supplied unless a later delivered retrieval
+returns them. Tool results record IDs, status, reason, SHA256 and
+byte length. Public summaries and JSON omit skill bodies. Supplied
+content is not treated as proof that the model understood the skill
+(`understood` stays false on tool payloads).
 
 ## Config (#37-compatible contract)
 
@@ -110,11 +119,20 @@ PYTHONPATH=src python3 -m oar skill-load \
 `oar review` accepts `--skill-root`, `--skill-mandatory` and
 `--skill-optional` (layered on config).
 
+## In-review retrieval (#55)
+
+`get_skill` accepts `skill_id` only. `get_reference` accepts
+`skill_id` and `reference_id` only. Both IDs must exist in the
+trusted run catalog. The tools never accept filesystem paths, never
+follow symlinks, and never write. Default review (protocol `none`)
+does not offer these tools. A profile may explicitly select `json`
+or `native`. If the model returns the final review JSON without a
+tool call, the run stays single-shot.
+
 ## Limitations
 
-- No `get_skill` / `get_reference` tools (#55) and no tool controller
-  wiring (#54).
-- No project profiles or instruction files (#37).
+- Finding rule-reference validation remains #52.
+- Live json/native retrieval still requires verified #30 evidence.
 - Path globs use `fnmatch`; `**` is not a special recursive operator.
 - Import matching searches added diff lines only; it does not parse
   source.

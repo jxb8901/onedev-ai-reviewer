@@ -4,6 +4,29 @@ All notable changes to OneDev AI Reviewer (OAR) are documented here.
 Public entries describe synthetic/mock capabilities only; live OneDev and
 gateway contracts remain unverified until internal probes succeed.
 
+## [0.2.0.dev6] — V0.2.0 read-only skill retrieval
+
+Issue #55 (parent #47): `get_skill` and `get_reference` retrieve
+authorized catalog IDs only. Mandatory skills and required references
+still load deterministically. Optional skills and optional references
+may be retrieved on demand during review when a trusted profile
+explicitly selects `json` or `native`. Default review stays
+single-shot with protocol `none` when no tool is needed. The
+controller never switches protocols. Supplies are committed after the
+following LLM completion succeeds. A later failed turn aborts only the
+undelivered batch; earlier delivered skills stay supplied. Omission reasons and tool results (without skill bodies) are
+recorded on the #48 manifest, including SHA256 digests from the run
+snapshot. Tool-enabled review uses the adapter output cap and does not
+invent a 16000-token default. Paths, scripts,
+writes, vector DBs and agent frameworks are rejected. Live `json` /
+`native` still require verified per-alias #30 evidence; unknown stays
+blocked. This build includes the merged #54 controller, #48 registry,
+#37 profiles and #56 debug CLI. It does not implement #52 finding
+rule-reference validation. Matching
+[acceptance guide](docs/acceptance/0.2.0.dev6.md). Does not reuse
+`0.2.0.dev2`, `0.2.0.dev3`, `0.2.0.dev4` or `0.2.0.dev5`. Live gateway
+and OneDev contracts are not claimed.
+
 ## [0.2.0.dev5] — V0.2.0 Phase 1 LLM observability
 
 Issue #56 (parent #47): non-streaming LLM interaction telemetry.

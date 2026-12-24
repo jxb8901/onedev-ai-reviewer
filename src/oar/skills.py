@@ -7,8 +7,9 @@ of full Agent Skills compatibility.
 
 Mandatory skills and required references load deterministically. Optional
 skills may be selected by explicit IDs and/or simple path/import matching.
-Optional retrieval during review is deferred to #55/#54; this module
-records an API for later dynamic supplies without adding tools.
+Optional retrieval during review uses get_skill / get_reference (#55)
+by authorized catalog IDs only. This module snapshots catalog content
+for the run and records dynamic supplies on the same manifest.
 
 No scripts, embeddings, vector DB, PR-controlled roots, or writes.
 Stdlib only; Python 3.6.8 compatible.
@@ -62,8 +63,14 @@ __all__ = [
     "SkillManifest",
     "SkillReference",
     "SkillSpec",
+    "SkillToolResult",
+    "SKILL_TOOL_SYSTEM_INSTRUCTION",
     "build_skill_catalog",
+    "build_skill_tool_registry",
     "manifest_to_summary",
+    "skill_provider_from",
+    "finalize_skill_supplies",
+    "reconcile_fitted_knowledge",
     "validate_skill_id",
 ]
 
@@ -78,6 +85,17 @@ MAX_DESCRIPTION_CHARS = 512
 SKILL_JSON_NAME = "skill.json"
 SKILL_MD_NAME = "SKILL.md"
 REFERENCES_DIR = "references"
+
+SKILL_TOOL_SYSTEM_INSTRUCTION = (
+    "A trusted tool protocol is enabled for this review. You may call "
+    "only get_skill with skill_id and get_reference with skill_id and "
+    "reference_id, using authorized catalog IDs from skills/catalog.json. "
+    "Do not request filesystem paths, scripts, writes, execution or "
+    "network access. Mandatory skills and required references are already "
+    "supplied. Optional skills and optional references may be retrieved "
+    "on demand. If no additional skill content is needed, return the "
+    "final review JSON without calling a tool."
+)
 
 _ID_RE = re.compile(r"^[a-z][a-z0-9_-]{0,63}$")
 _IMPORT_RE_TMPL = r"(^|[^A-Za-z0-9_]){0}([^A-Za-z0-9_]|$)"
@@ -399,6 +417,45 @@ class SkillSkip:
         )
 
 
+@dataclass(frozen=True)
+class PendingSupply:
+    """Retrieved content that is not supplied until the tool result is delivered."""
+
+    skill_id: str
+    reference_id: str
+    path: str
+    content: str
+    reason: str
+    sha256: str
+    byte_length: int
+    tool_name: str
+
+
+@dataclass(frozen=True)
+class SkillToolResult:
+    """Public tool outcome. Never includes skill bodies."""
+
+    name: str
+    skill_id: str
+    reference_id: str
+    status: str
+    reason: str
+    sha256: str = ""
+    byte_length: int = 0
+
+    def to_public_dict(self):
+        # type: () -> Dict[str, Any]
+        return {
+            "name": self.name,
+            "skill_id": self.skill_id,
+            "reference_id": self.reference_id,
+            "status": self.status,
+            "reason": self.reason,
+            "sha256": self.sha256,
+            "byte_length": self.byte_length,
+        }
+
+
 @dataclass
 class SkillManifest:
     """SHA256 manifest of catalog, initially loaded and dynamically supplied content."""
@@ -417,6 +474,7 @@ class SkillManifest:
     max_total_bytes: int
     prompt_bytes: Optional[int] = None
     match_optional: bool = True
+    tool_results: Tuple[SkillToolResult, ...] = ()
 
     def to_public_dict(self):
         # type: () -> Dict[str, Any]
@@ -438,6 +496,7 @@ class SkillManifest:
             "match_optional": self.match_optional,
             "selected_count": len(self.selected),
             "skipped_count": len(self.skipped),
+            "tool_results": [item.to_public_dict() for item in self.tool_results],
         }
 
     def skip_summaries(self):
@@ -1081,6 +1140,12 @@ class SkillKnowledgeProvider:
     _last_manifest: Optional[SkillManifest] = field(default=None, init=False, repr=False)
     _catalog: Optional[SkillCatalog] = field(default=None, init=False, repr=False)
     _items: Tuple[KnowledgeItem, ...] = field(default=(), init=False, repr=False)
+    _snapshot: Dict[Tuple[str, str], str] = field(default_factory=dict, init=False, repr=False)
+    _tool_results: List[SkillToolResult] = field(default_factory=list, init=False, repr=False)
+    _review: Optional[ReviewInput] = field(default=None, init=False, repr=False)
+    _prior_items: Tuple[KnowledgeItem, ...] = field(default=(), init=False, repr=False)
+    _pending: List["PendingSupply"] = field(default_factory=list, init=False, repr=False)
+    _max_tool_result_bytes: Optional[int] = field(default=None, init=False, repr=False)
 
     @property
     def last_manifest(self):
@@ -1104,13 +1169,21 @@ class SkillKnowledgeProvider:
     ):
         # type: (...) -> Tuple[Tuple[KnowledgeItem, ...], SkillManifest]
         self._last_manifest = None
+        if include_mandatory:
+            self._tool_results = []
+            self._snapshot = {}
+            self._pending = []
+        if review is not None:
+            self._review = review
         catalog = self._catalog
         if catalog is None or include_mandatory:
             catalog = build_skill_catalog(
                 self.spec.roots, max_file_bytes=self.spec.max_file_bytes
             )
             self._catalog = catalog
+            self._snapshot = self._build_content_snapshot(catalog)
         by_id = catalog.by_id()
+        self._prior_items = tuple(prior_items)
         selected_items = list(prior_items)  # type: List[KnowledgeItem]
         skill_items = []  # type: List[KnowledgeItem]
         selections = []  # type: List[SkillSelection]
@@ -1534,10 +1607,588 @@ class SkillKnowledgeProvider:
             max_total_bytes=self.spec.max_total_bytes,
             prompt_bytes=prompt_bytes,
             match_optional=self.spec.match_optional,
+            tool_results=tuple(self._tool_results),
         )
         self._items = items
         self._last_manifest = manifest
         return items, manifest
+
+    def _build_content_snapshot(self, catalog):
+        # type: (SkillCatalog) -> Dict[Tuple[str, str], str]
+        snapshot = {}  # type: Dict[Tuple[str, str], str]
+        for entry in catalog.entries:
+            snapshot[(entry.id, SKILL_MD_NAME)] = entry.skill_md_sha256
+            for ref in entry.references:
+                try:
+                    _content, _nbytes, digest = self._read_catalog_file(
+                        entry, ref.path, mandatory=False
+                    )
+                except KnowledgeError:
+                    snapshot[(entry.id, ref.path)] = ""
+                    continue
+                snapshot[(entry.id, ref.path)] = digest
+        return snapshot
+
+    def _read_catalog_file(self, entry, rel, *, mandatory):
+        # type: (SkillCatalogEntry, str, bool) -> Tuple[str, int, str]
+        root_path, root_fd = open_trusted_root(Path(entry.root))
+        try:
+            full = entry.directory + "/" + rel
+            return read_trusted_relative_file(
+                root_fd,
+                full,
+                max_file_bytes=self.spec.max_file_bytes,
+                mandatory=mandatory,
+                root_display=str(root_path),
+                validate_path=validate_skill_relative_path,
+            )
+        finally:
+            os.close(root_fd)
+
+    def _record_tool_result(self, result):
+        # type: (SkillToolResult) -> None
+        self._tool_results.append(result)
+        if self._last_manifest is not None:
+            self._last_manifest.tool_results = tuple(self._tool_results)
+
+    def _supplied_item(self, path_label):
+        # type: (str) -> Optional[KnowledgeItem]
+        for item in self._items:
+            if item.name == path_label:
+                return item
+        return None
+
+    def _pending_supply(self, path_label):
+        # type: (str) -> Optional[PendingSupply]
+        for item in self._pending:
+            if item.path == path_label:
+                return item
+        return None
+
+    def _known_content(self, path_label):
+        # type: (str) -> Optional[str]
+        item = self._supplied_item(path_label)
+        if item is not None:
+            return item.content
+        pending = self._pending_supply(path_label)
+        if pending is not None:
+            return pending.content
+        return None
+
+    def reconcile_fitted_items(self, fitted_names):
+        # type: (Sequence[str]) -> None
+        """Drop optional items the engine pruned before the prompt was sent."""
+        if self._last_manifest is None:
+            return
+        fitted = set(fitted_names)
+        kept = []  # type: List[KnowledgeItem]
+        removed = []  # type: List[KnowledgeItem]
+        for item in self._items:
+            if item.mandatory or item.name in fitted:
+                kept.append(item)
+            else:
+                removed.append(item)
+        if not removed:
+            return
+        removed_names = set(item.name for item in removed)
+        selected = []  # type: List[SkillSelection]
+        skipped = list(self._last_manifest.skipped)
+        skipped_paths = set(skip.path for skip in skipped)
+        for selection in self._last_manifest.selected:
+            if selection.path in removed_names and not selection.mandatory:
+                if selection.path not in skipped_paths:
+                    skipped.append(
+                        SkillSkip(
+                            skill_id=selection.skill_id,
+                            reference_id=selection.reference_id,
+                            path=selection.path,
+                            reason="budget",
+                            estimated_bytes=selection.byte_length,
+                            mandatory=False,
+                        )
+                    )
+                    skipped_paths.add(selection.path)
+                continue
+            selected.append(selection)
+        self._items = tuple(kept)
+        self._last_manifest.selected = tuple(selected)
+        self._last_manifest.skipped = tuple(skipped)
+        self._last_manifest.content_digest = digest_knowledge(self._items)
+        self._last_manifest.estimated_tokens = sum(
+            estimate_bytes(item.content) for item in self._items
+        )
+
+    def _stage_supply(
+        self,
+        *,
+        skill_id,
+        reference_id,
+        path,
+        content,
+        reason,
+        sha256,
+        byte_length,
+        tool_name,
+    ):
+        # type: (...) -> None
+        if self._supplied_item(path) is not None or self._pending_supply(path) is not None:
+            return
+        self._pending.append(
+            PendingSupply(
+                skill_id=skill_id,
+                reference_id=reference_id,
+                path=path,
+                content=content,
+                reason=reason,
+                sha256=sha256,
+                byte_length=byte_length,
+                tool_name=tool_name,
+            )
+        )
+
+    def _tool_result_fits(self, payload):
+        # type: (str) -> bool
+        if self._max_tool_result_bytes is None:
+            return True
+        return len(payload.encode("utf-8")) <= self._max_tool_result_bytes
+
+    def commit_pending_supplies(self):
+        # type: () -> None
+        """Record staged retrievals after the controller delivered the result."""
+        pending = list(self._pending)
+        self._pending = []
+        delivered = set()  # type: set
+        for item in pending:
+            if self._supplied_item(item.path) is None:
+                self.record_supplied(
+                    skill_id=item.skill_id,
+                    content=item.content,
+                    reference_id=item.reference_id,
+                    reason=item.reason,
+                    mandatory=False,
+                )
+            delivered.add((item.tool_name, item.skill_id, item.reference_id))
+        updated = []  # type: List[SkillToolResult]
+        for result in self._tool_results:
+            key = (result.name, result.skill_id, result.reference_id)
+            if result.status == "retrieved" and key in delivered:
+                updated.append(
+                    SkillToolResult(
+                        name=result.name,
+                        skill_id=result.skill_id,
+                        reference_id=result.reference_id,
+                        status="supplied",
+                        reason=result.reason,
+                        sha256=result.sha256,
+                        byte_length=result.byte_length,
+                    )
+                )
+            else:
+                updated.append(result)
+        self._tool_results = updated
+        if self._last_manifest is not None:
+            self._last_manifest.tool_results = tuple(self._tool_results)
+
+    def abort_pending_supplies(self):
+        # type: () -> None
+        """Drop undelivered retrievals so failed tool turns are not supplies."""
+        self._pending = []
+        updated = []  # type: List[SkillToolResult]
+        for result in self._tool_results:
+            if result.status == "retrieved":
+                updated.append(
+                    SkillToolResult(
+                        name=result.name,
+                        skill_id=result.skill_id,
+                        reference_id=result.reference_id,
+                        status="undelivered",
+                        reason="undelivered",
+                        sha256=result.sha256,
+                        byte_length=result.byte_length,
+                    )
+                )
+            else:
+                updated.append(result)
+        self._tool_results = updated
+        if self._last_manifest is not None:
+            self._last_manifest.tool_results = tuple(self._tool_results)
+
+    def _would_fit_optional(self, extra_items, nbytes):
+        # type: (Sequence[KnowledgeItem], int) -> bool
+        used = 0
+        pending_items = tuple(
+            KnowledgeItem(name=item.path, content=item.content, mandatory=False)
+            for item in self._pending
+        )
+        current = self._prior_items + self._items + pending_items
+        for existing in current:
+            used += estimate_bytes(existing.content)
+        extra = tuple(extra_items)
+        if used + nbytes > self.spec.max_total_bytes:
+            return False
+        if len(current) + len(extra) > MAX_KNOWLEDGE_ITEMS:
+            return False
+        review = self._review
+        if review is not None:
+            candidate = current + extra
+            try:
+                prompt_bytes = measure_prompt_bytes(
+                    review, candidate, self.extra_system
+                )
+            except ValueError:
+                return False
+            return prompt_fits_context(
+                prompt_bytes,
+                self.budget.context_limit_tokens,
+                **self.budget.fit_kwargs()
+            )
+        available = self.budget.available_bytes()
+        if available is None:
+            return True
+        return used + nbytes <= available
+
+    def _deny_optional(self, *, name, skill_id, reference_id, path, reason, nbytes=None):
+        # type: (...) -> str
+        if self._last_manifest is not None:
+            already = False
+            for skip in self._last_manifest.skipped:
+                if skip.path == path:
+                    already = True
+                    break
+            if not already:
+                self._last_manifest.skipped = self._last_manifest.skipped + (
+                    SkillSkip(
+                        skill_id=skill_id,
+                        reference_id=reference_id,
+                        path=path,
+                        reason=reason,
+                        estimated_bytes=nbytes,
+                        mandatory=False,
+                    ),
+                )
+        self._record_tool_result(
+            SkillToolResult(
+                name=name,
+                skill_id=skill_id,
+                reference_id=reference_id,
+                status="denied",
+                reason=reason,
+                byte_length=nbytes or 0,
+            )
+        )
+        payload = {
+            "ok": False,
+            "denied": True,
+            "skill_id": skill_id,
+            "reference_id": reference_id,
+            "reason": reason,
+        }
+        return json.dumps(payload, ensure_ascii=False, sort_keys=True)
+
+    def _require_snapshot_digest(self, skill_id, rel, digest):
+        # type: (str, str, str) -> None
+        expected = self._snapshot.get((skill_id, rel))
+        if not expected:
+            raise SkillError(
+                "skill content is missing from the run snapshot",
+                stage="retrieve",
+                incomplete=True,
+                path=_item_name(skill_id, rel),
+            )
+        if digest != expected:
+            raise SkillError(
+                "skill content changed after the run snapshot",
+                stage="retrieve",
+                incomplete=True,
+                path=_item_name(skill_id, rel),
+            )
+
+    def _read_verified(self, entry, rel, *, mandatory):
+        # type: (SkillCatalogEntry, str, bool) -> Tuple[str, int, str]
+        path_label = _item_name(entry.id, rel)
+        try:
+            content, nbytes, digest = self._read_catalog_file(
+                entry, rel, mandatory=mandatory
+            )
+        except KnowledgeError as exc:
+            raise SkillError(
+                str(exc),
+                stage=getattr(exc, "stage", "retrieve") or "retrieve",
+                incomplete=True,
+                path=path_label,
+                root=entry.root,
+            ) from exc
+        self._require_snapshot_digest(entry.id, rel, digest)
+        known = self._known_content(path_label)
+        if known is not None and known != content:
+            raise SkillError(
+                "skill content changed after the run snapshot",
+                stage="retrieve",
+                incomplete=True,
+                path=path_label,
+            )
+        return content, nbytes, digest
+
+    def retrieve_skill(self, skill_id):
+        # type: (object) -> str
+        if self._last_manifest is None or self._catalog is None:
+            raise SkillError("cannot retrieve a skill before a catalog load")
+        skill_id = validate_skill_id(skill_id)
+        entry = self._catalog.by_id().get(skill_id)
+        if entry is None:
+            raise SkillError("unknown skill id", path=str(skill_id), stage="retrieve")
+        optional = skill_id not in self.spec.mandatory
+        group = [(SKILL_MD_NAME, "", "dynamic_retrieval")]
+        for ref in entry.references:
+            if ref.required:
+                group.append((ref.path, ref.id, "required_reference"))
+        loaded = []  # type: List[Tuple[str, str, str, int, str]]
+        pending_bytes = 0
+        pending_items = []  # type: List[KnowledgeItem]
+        for rel, ref_id, reason in group:
+            try:
+                content, nbytes, digest = self._read_verified(
+                    entry, rel, mandatory=not optional
+                )
+            except SkillError as exc:
+                message = str(exc)
+                missing = "missing" in message
+                unreadable = "unreadable" in message or "symlink" in message
+                if optional and (missing or unreadable):
+                    return self._deny_optional(
+                        name="get_skill",
+                        skill_id=entry.id,
+                        reference_id=ref_id,
+                        path=_item_name(entry.id, rel),
+                        reason="missing" if missing else "unreadable",
+                    )
+                raise
+            path_label = _item_name(entry.id, rel)
+            loaded.append((rel, ref_id, content, nbytes, digest, reason))
+            if self._known_content(path_label) is None:
+                pending_items.append(
+                    KnowledgeItem(name=path_label, content=content, mandatory=False)
+                )
+                pending_bytes += nbytes
+        if pending_items:
+            if pending_bytes and not self._would_fit_optional(
+                tuple(pending_items), pending_bytes
+            ):
+                if optional:
+                    return self._deny_optional(
+                        name="get_skill",
+                        skill_id=entry.id,
+                        reference_id="",
+                        path=_item_name(entry.id, SKILL_MD_NAME),
+                        reason="budget",
+                        nbytes=pending_bytes,
+                    )
+                raise SkillError(
+                    "mandatory skill exceeds remaining context budget; not truncated",
+                    stage="budget",
+                    incomplete=True,
+                    path=_item_name(entry.id, SKILL_MD_NAME),
+                    root=entry.root,
+                )
+        refs = []  # type: List[Dict[str, Any]]
+        skill_payload = None  # type: Optional[Dict[str, Any]]
+        staged = []  # type: List[Tuple[str, str, str, int, str, str]]
+        for rel, ref_id, content, nbytes, digest, reason in loaded:
+            path_label = _item_name(entry.id, rel)
+            already = self._supplied_item(path_label) is not None
+            if not already:
+                staged.append((path_label, ref_id, content, nbytes, digest, reason))
+            item = {
+                "id": ref_id,
+                "sha256": digest,
+                "bytes": nbytes,
+                "content": content,
+                "rule_ids": list(entry.rule_ids),
+            }
+            if ref_id:
+                refs.append(item)
+            else:
+                skill_payload = {
+                    "sha256": digest,
+                    "bytes": nbytes,
+                    "content": content,
+                }
+        payload = {
+            "ok": True,
+            "skill_id": entry.id,
+            "sha256": skill_payload["sha256"] if skill_payload else "",
+            "bytes": skill_payload["bytes"] if skill_payload else 0,
+            "content": skill_payload["content"] if skill_payload else "",
+            "required_references": refs,
+            "rule_ids": list(entry.rule_ids),
+            "understood": False,
+        }
+        encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+        if not self._tool_result_fits(encoded):
+            if optional:
+                return self._deny_optional(
+                    name="get_skill",
+                    skill_id=entry.id,
+                    reference_id="",
+                    path=_item_name(entry.id, SKILL_MD_NAME),
+                    reason="result_overflow",
+                    nbytes=len(encoded.encode("utf-8")),
+                )
+            raise SkillError(
+                "tool result exceeds size limit",
+                stage="retrieve",
+                incomplete=True,
+                path=_item_name(entry.id, SKILL_MD_NAME),
+            )
+        for path_label, ref_id, content, nbytes, digest, reason in staged:
+            self._stage_supply(
+                skill_id=entry.id,
+                reference_id=ref_id,
+                path=path_label,
+                content=content,
+                reason=reason,
+                sha256=digest,
+                byte_length=nbytes,
+                tool_name="get_skill",
+            )
+            self._record_tool_result(
+                SkillToolResult(
+                    name="get_skill",
+                    skill_id=entry.id,
+                    reference_id=ref_id,
+                    status="retrieved",
+                    reason=reason,
+                    sha256=digest,
+                    byte_length=nbytes,
+                )
+            )
+        for rel, ref_id, content, nbytes, digest, reason in loaded:
+            path_label = _item_name(entry.id, rel)
+            if self._supplied_item(path_label) is not None:
+                self._record_tool_result(
+                    SkillToolResult(
+                        name="get_skill",
+                        skill_id=entry.id,
+                        reference_id=ref_id,
+                        status="already_supplied",
+                        reason="already_supplied",
+                        sha256=digest,
+                        byte_length=nbytes,
+                    )
+                )
+        return encoded
+
+    def retrieve_reference(self, skill_id, reference_id):
+        # type: (object, object) -> str
+        if self._last_manifest is None or self._catalog is None:
+            raise SkillError("cannot retrieve a reference before a catalog load")
+        skill_id = validate_skill_id(skill_id)
+        reference_id = validate_skill_id(reference_id, what="reference id")
+        entry = self._catalog.by_id().get(skill_id)
+        if entry is None:
+            raise SkillError("unknown skill id", path=str(skill_id), stage="retrieve")
+        refs = {ref.id: ref for ref in entry.references}
+        ref = refs.get(reference_id)
+        if ref is None:
+            raise SkillError(
+                "unknown reference id", path=str(reference_id), stage="retrieve"
+            )
+        skill_mandatory = skill_id in self.spec.mandatory
+        ref_mandatory = skill_mandatory and ref.required
+        try:
+            content, nbytes, digest = self._read_verified(
+                entry, ref.path, mandatory=ref_mandatory
+            )
+        except SkillError as exc:
+            message = str(exc)
+            missing = "missing" in message
+            unreadable = "unreadable" in message or "symlink" in message
+            if not ref_mandatory and (missing or unreadable):
+                return self._deny_optional(
+                    name="get_reference",
+                    skill_id=entry.id,
+                    reference_id=ref.id,
+                    path=_item_name(entry.id, ref.path),
+                    reason="missing" if missing else "unreadable",
+                )
+            raise
+        path_label = _item_name(entry.id, ref.path)
+        already = self._supplied_item(path_label) is not None
+        if not already and self._pending_supply(path_label) is None:
+            item = KnowledgeItem(name=path_label, content=content, mandatory=False)
+            if not self._would_fit_optional((item,), nbytes):
+                if not ref_mandatory:
+                    return self._deny_optional(
+                        name="get_reference",
+                        skill_id=entry.id,
+                        reference_id=ref.id,
+                        path=path_label,
+                        reason="budget",
+                        nbytes=nbytes,
+                    )
+                raise SkillError(
+                    "mandatory skill exceeds remaining context budget; not truncated",
+                    stage="budget",
+                    incomplete=True,
+                    path=path_label,
+                    root=entry.root,
+                )
+        payload = {
+            "ok": True,
+            "skill_id": entry.id,
+            "reference_id": ref.id,
+            "sha256": digest,
+            "bytes": nbytes,
+            "content": content,
+            "required": ref.required,
+            "rule_ids": list(entry.rule_ids),
+            "understood": False,
+        }
+        encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+        if not self._tool_result_fits(encoded):
+            if not ref_mandatory:
+                return self._deny_optional(
+                    name="get_reference",
+                    skill_id=entry.id,
+                    reference_id=ref.id,
+                    path=path_label,
+                    reason="result_overflow",
+                    nbytes=len(encoded.encode("utf-8")),
+                )
+            raise SkillError(
+                "tool result exceeds size limit",
+                stage="retrieve",
+                incomplete=True,
+                path=path_label,
+            )
+        if already:
+            status = "already_supplied"
+            reason = "already_supplied"
+        else:
+            self._stage_supply(
+                skill_id=entry.id,
+                reference_id=ref.id,
+                path=path_label,
+                content=content,
+                reason="dynamic_retrieval",
+                sha256=digest,
+                byte_length=nbytes,
+                tool_name="get_reference",
+            )
+            status = "retrieved"
+            reason = "dynamic_retrieval"
+        self._record_tool_result(
+            SkillToolResult(
+                name="get_reference",
+                skill_id=entry.id,
+                reference_id=ref.id,
+                status=status,
+                reason=reason,
+                sha256=digest,
+                byte_length=nbytes,
+            )
+        )
+        return encoded
 
     def record_supplied(
         self,
@@ -1597,7 +2248,117 @@ class SkillKnowledgeProvider:
         self._last_manifest.skipped = skipped
         self._last_manifest.content_digest = digest_knowledge(self._items)
         self._last_manifest.estimated_tokens += nbytes
+        self._last_manifest.tool_results = tuple(self._tool_results)
         return selection
+
+
+def skill_provider_from(provider):
+    # type: (Any) -> Optional[SkillKnowledgeProvider]
+    if isinstance(provider, SkillKnowledgeProvider):
+        return provider
+    skills = getattr(provider, "skills", None)
+    if isinstance(skills, SkillKnowledgeProvider):
+        return skills
+    return None
+
+
+def reconcile_fitted_knowledge(provider, fitted_names):
+    # type: (Any, Sequence[str]) -> None
+    reconcile = getattr(provider, "reconcile_fitted_items", None)
+    if callable(reconcile):
+        reconcile(fitted_names)
+
+
+def finalize_skill_supplies(provider, delivered):
+    # type: (Any, bool) -> None
+    if delivered:
+        commit = getattr(provider, "commit_pending_supplies", None)
+        if callable(commit):
+            commit()
+        return
+    abort = getattr(provider, "abort_pending_supplies", None)
+    if callable(abort):
+        abort()
+
+
+def build_skill_tool_registry(provider, max_result_bytes=None):
+    # type: (SkillKnowledgeProvider, Optional[int]) -> Any
+    from oar.diagnostics import ExecutionStatus
+    from oar.tools import ToolControllerError, ToolRegistry, ToolSpec
+
+    registry = ToolRegistry()
+    provider._max_tool_result_bytes = max_result_bytes
+
+    def _fail(exc):
+        status = (
+            ExecutionStatus.INCOMPLETE
+            if getattr(exc, "incomplete", False)
+            else ExecutionStatus.FAILED
+        )
+        raise ToolControllerError(
+            str(exc),
+            status=status,
+            reason="skill_retrieval_failed",
+        ) from exc
+
+    def get_skill(arguments):
+        try:
+            return provider.retrieve_skill(arguments.get("skill_id"))
+        except SkillError as exc:
+            _fail(exc)
+            return ""
+
+    def get_reference(arguments):
+        try:
+            return provider.retrieve_reference(
+                arguments.get("skill_id"), arguments.get("reference_id")
+            )
+        except SkillError as exc:
+            _fail(exc)
+            return ""
+
+    registry.register(
+        ToolSpec(
+            name="get_skill",
+            description=(
+                "Return one authorized skill by catalog skill_id. "
+                "Does not accept filesystem paths."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {"skill_id": {"type": "string"}},
+                "required": ["skill_id"],
+                "additionalProperties": False,
+            },
+            required=("skill_id",),
+            allowed=("skill_id",),
+            arg_types={"skill_id": str},
+        ),
+        get_skill,
+    )
+    registry.register(
+        ToolSpec(
+            name="get_reference",
+            description=(
+                "Return one approved skill reference by catalog IDs. "
+                "Does not accept filesystem paths."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "skill_id": {"type": "string"},
+                    "reference_id": {"type": "string"},
+                },
+                "required": ["skill_id", "reference_id"],
+                "additionalProperties": False,
+            },
+            required=("skill_id", "reference_id"),
+            allowed=("skill_id", "reference_id"),
+            arg_types={"skill_id": str, "reference_id": str},
+        ),
+        get_reference,
+    )
+    return registry
 
 
 def _merge_knowledge_manifests(first, second):
@@ -1645,6 +2406,7 @@ def _merge_skill_manifests(first, second):
         max_total_bytes=first.max_total_bytes,
         prompt_bytes=second.prompt_bytes,
         match_optional=first.match_optional,
+        tool_results=tuple(first.tool_results) + tuple(second.tool_results),
     )
 
 
@@ -1656,6 +2418,9 @@ class CombinedKnowledgeProvider:
     skills: Optional[SkillKnowledgeProvider] = None
     _last_manifest: Optional[CombinedKnowledgeManifest] = field(
         default=None, init=False, repr=False
+    )
+    _knowledge_items: Tuple[KnowledgeItem, ...] = field(
+        default=(), init=False, repr=False
     )
 
     @property
@@ -1739,5 +2504,98 @@ class CombinedKnowledgeProvider:
             skipped=tuple(skipped),
             content_digest=digest_knowledge(items),
         )
+        if self.skills is not None and skill_manifest is not None:
+            # Align the skill provider with the merged run manifest so
+            # later retrieval records supplies against every loaded path.
+            self.skills._last_manifest = skill_manifest
+            self.skills._items = tuple(skill_items)
+            self.skills._prior_items = tuple(knowledge_items)
+        self._knowledge_items = tuple(knowledge_items)
         self._last_manifest = manifest
         return items, manifest
+
+    def record_supplied(
+        self,
+        *,
+        skill_id,
+        content,
+        reference_id="",
+        reason="dynamic_retrieval",
+        mandatory=False,
+    ):
+        if self.skills is None:
+            raise SkillError("cannot record supply without a skill provider")
+        selection = self.skills.record_supplied(
+            skill_id=skill_id,
+            content=content,
+            reference_id=reference_id,
+            reason=reason,
+            mandatory=mandatory,
+        )
+        if self._last_manifest is not None and self.skills.last_manifest is not None:
+            skill_manifest = self.skills.last_manifest
+            selected = []  # type: List[Any]
+            skipped = []  # type: List[Any]
+            if self._last_manifest.knowledge is not None:
+                selected.extend(self._last_manifest.knowledge.selected)
+                skipped.extend(self._last_manifest.knowledge.skipped)
+            selected.extend(skill_manifest.selected)
+            skipped.extend(skill_manifest.skipped)
+            items = tuple(getattr(self, "_knowledge_items", ())) + tuple(
+                self.skills._items
+            )
+            self._last_manifest = CombinedKnowledgeManifest(
+                knowledge=self._last_manifest.knowledge,
+                skills=skill_manifest,
+                selected=tuple(selected),
+                skipped=tuple(skipped),
+                content_digest=digest_knowledge(items),
+            )
+        return selection
+
+    def sync_from_skills(self):
+        if self.skills is None or self._last_manifest is None:
+            return
+        skill_manifest = self.skills.last_manifest
+        if skill_manifest is None:
+            return
+        selected = []  # type: List[Any]
+        skipped = []  # type: List[Any]
+        if self._last_manifest.knowledge is not None:
+            selected.extend(self._last_manifest.knowledge.selected)
+            skipped.extend(self._last_manifest.knowledge.skipped)
+        selected.extend(skill_manifest.selected)
+        skipped.extend(skill_manifest.skipped)
+        items = tuple(self._knowledge_items) + tuple(self.skills._items)
+        self._last_manifest = CombinedKnowledgeManifest(
+            knowledge=self._last_manifest.knowledge,
+            skills=skill_manifest,
+            selected=tuple(selected),
+            skipped=tuple(skipped),
+            content_digest=digest_knowledge(items),
+        )
+
+    def reconcile_fitted_items(self, fitted_names):
+        # type: (Sequence[str]) -> None
+        fitted = set(fitted_names)
+        self._knowledge_items = tuple(
+            item
+            for item in self._knowledge_items
+            if item.mandatory or item.name in fitted
+        )
+        if self.skills is not None:
+            self.skills.reconcile_fitted_items(fitted_names)
+            self.skills._prior_items = tuple(self._knowledge_items)
+        self.sync_from_skills()
+
+    def commit_pending_supplies(self):
+        # type: () -> None
+        if self.skills is not None:
+            self.skills.commit_pending_supplies()
+            self.sync_from_skills()
+
+    def abort_pending_supplies(self):
+        # type: () -> None
+        if self.skills is not None:
+            self.skills.abort_pending_supplies()
+            self.sync_from_skills()

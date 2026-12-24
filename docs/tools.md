@@ -1,12 +1,12 @@
 # Bounded read-only tool controller (#54)
 
 Status: shared controller implemented for synthetic native and JSON
-round trips. Live `oar review` stays **single-shot**. Native mode is
-**not enabled**. JSON review fallback is **not enabled**. Per-alias
-live protocol evidence from #30 remains unverified until a human runs
-the capability probes. Skill tools (`get_skill` / `get_reference`) are
-#55. Source tools are V0.3. Debug telemetry (#56) records controller
-calls without changing protocol `none` for live review.
+round trips and for #55 skill retrieval. Default `oar review` stays
+**single-shot** with protocol `none`. A trusted profile may explicitly
+select `json` or `native`; the controller never switches protocols.
+Live json/native still requires verified per-alias #30 evidence.
+Unknown or unsupported evidence leaves live multi-turn blocked. Source
+tools are V0.3. Debug telemetry (#56) records controller calls.
 
 ## Scope
 
@@ -30,11 +30,11 @@ native path, fails closed.
 
 ## Live review
 
-`LIVE_REVIEW_PROTOCOL` is `none`. ReviewEngine always uses that
-protocol, so mock and live review still make one LLM call and still
-require `finish_reason=stop`. Do not enable native mode from this
-package. Enabling a live multi-turn protocol requires recorded #30
-evidence for that alias and a later explicit trusted selection.
+`LIVE_REVIEW_PROTOCOL` remains the default `none`. ReviewEngine uses
+protocol `none` unless a trusted profile explicitly selects `json` or
+`native`. When the model returns a final answer without requesting a
+tool, the controller stops after one completion. Live json/native
+requires recorded #30 `verified_supported` evidence for that alias.
 
 ## Registry and arguments
 
@@ -44,7 +44,9 @@ call IDs and repeated identical name+argument calls fail closed. Tool
 handlers return bounded UTF-8 text. Oversized results are incomplete;
 they are not silently truncated.
 
-The production review registry is empty until #55.
+The production review registry offers `get_skill` and `get_reference`
+when skills are configured and an explicit json/native protocol is
+selected. Arguments are catalog IDs only.
 
 ## Budgets
 

@@ -6,11 +6,13 @@ Native ``tools`` / ``tool_calls`` / ``tool`` messages and the explicit
 JSON fallback are separate protocols: the controller never switches
 silently.
 
-Live review stays single-shot. Native and JSON review protocols are not
-enabled until a human records per-alias capability evidence (#30) and
-trusted configuration selects one protocol. This module does not run a
-shell, open arbitrary files or network destinations, write, or load an
-agent framework.
+Default review stays single-shot with protocol ``none``. Native and
+JSON review protocols run only when trusted configuration selects one
+explicitly. Live json/native still requires verified per-alias #30
+evidence. The controller never switches protocols. Skill tools
+(``get_skill`` / ``get_reference``) register on this shared registry.
+This module does not run a shell, open arbitrary files or network
+destinations, write, or load an agent framework.
 
 Diagnostics keep tool names, safe call IDs, counters and budget numbers.
 Raw prompts, tool arguments, tool results, reasoning and credentials are
@@ -41,9 +43,8 @@ PROTOCOL_JSON = "json"
 PROTOCOL_NATIVE = "native"
 PROTOCOLS = frozenset({PROTOCOL_NONE, PROTOCOL_JSON, PROTOCOL_NATIVE})
 
-# Live/mock review never offers tools until per-alias verification and an
-# explicit trusted protocol selection. #54 delivers the controller; live
-# native mode stays disabled.
+# Default live/mock review protocol. Explicit profile tool_protocol may
+# select json or native; the controller never switches silently.
 LIVE_REVIEW_PROTOCOL = PROTOCOL_NONE
 
 DEFAULT_MAX_LLM_CALLS = 4

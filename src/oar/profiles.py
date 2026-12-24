@@ -3,10 +3,12 @@
 P0: project profiles and bounded UTF-8 review instructions. Custom
 Markdown templates are deferred. Profiles select trusted skill roots
 and IDs through the #48 registry, and may still select the legacy
-knowledge layout. Non-``none`` tool protocols fail closed because live
-review stays single-shot. Immutable safety, schema, locale and
-publication rules cannot be overridden. PR content never selects a
-profile, instruction file or model.
+knowledge layout. ``tool_protocol`` is an explicit trusted selection of ``none``,
+``json`` or ``native``. Default ``none`` keeps review single-shot.
+Non-``none`` protocols never switch silently. Live json/native still
+requires verified per-alias #30 evidence. Immutable safety, schema,
+locale and publication rules cannot be overridden. PR content never
+selects a profile, instruction file or model.
 """
 
 import errno
@@ -15,7 +17,7 @@ import os
 import stat
 from oar.compat import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Mapping, Optional, Tuple, Union
+from typing import Any, Dict, List, Mapping, Optional, Tuple, Union
 
 from oar.config import (
     Config,
@@ -67,8 +69,8 @@ _KNOWLEDGE_PROFILE_KEYS = frozenset(
         "max_total_bytes",
     }
 )
-_SUPPORTED_TOOL_PROTOCOLS = frozenset({"none"})
-_UNAVAILABLE_TOOL_PROTOCOLS = frozenset({"json", "native"})
+_SUPPORTED_TOOL_PROTOCOLS = frozenset({"none", "json", "native"})
+_UNAVAILABLE_TOOL_PROTOCOLS = frozenset()
 
 
 class ProfileError(ConfigError):
@@ -120,6 +122,7 @@ class ResolvedReviewSettings:
     skills: SkillsConfig
     selected: SelectedModel
     extra_system: str
+    tool_protocol: str = "none"
 
 
 def _alias_ok(value):
@@ -494,13 +497,27 @@ def load_profile(config, profile_id):
 
 def _require_review_protocol(profile):
     # type: (ReviewProfile) -> None
-    if profile.tool_protocol != "none":
+    if profile.tool_protocol not in ("none", "json", "native"):
         raise ProfileError(
-            "profile {0!r} tool_protocol {1!r} is not enabled on this "
-            "package; reviews remain single-shot with protocol none".format(
+            "profile {0!r} tool_protocol {1!r} is not a supported "
+            "explicit protocol".format(
                 profile.profile_id, profile.tool_protocol
             )
         )
+
+
+def live_protocol_allowed(protocol, capability):
+    # type: (str, Any) -> bool
+    """Live json/native require verified_supported #30 evidence."""
+    if protocol == "none":
+        return True
+    if capability is None:
+        return False
+    if protocol == "native":
+        return getattr(capability, "native_tools", "") == "verified_supported"
+    if protocol == "json":
+        return getattr(capability, "json_fallback", "") == "verified_supported"
+    return False
 
 
 def _apply_profile_skills(base, profile, profiles_root):
@@ -767,6 +784,9 @@ def resolve_review_settings(
         skills=skills,
         selected=selected,
         extra_system=extra_system,
+        tool_protocol=(
+            profile.tool_protocol if profile is not None else "none"
+        ),
     )
 
 

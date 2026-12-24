@@ -292,7 +292,7 @@ class ProfileResolutionTests(unittest.TestCase):
         self.assertEqual(settings.skills.optional, ("python-style",))
         self.assertTrue(settings.skills.match_optional)
 
-    def test_tool_protocol_json_fail_closed(self):
+    def test_tool_protocol_json_is_explicit_selection(self):
         write_json(
             self.profiles / "tools.json",
             {"version": 1, "id": "tools", "tool_protocol": "json"},
@@ -305,8 +305,8 @@ class ProfileResolutionTests(unittest.TestCase):
             },
             source=str(self.config_path),
         )
-        with self.assertRaisesRegex(ProfileError, "tool_protocol"):
-            resolve_review_settings(cfg, project="group/name", environ={})
+        settings = resolve_review_settings(cfg, project="group/name", environ={})
+        self.assertEqual(settings.tool_protocol, "json")
 
     def test_missing_profile_file_fails_closed(self):
         cfg = parse_config(

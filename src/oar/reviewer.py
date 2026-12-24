@@ -773,8 +773,12 @@ _SYSTEM_PROMPT = (
     "guessing when the diff or requirements are insufficient."
 )
 
+_NO_TOOLS_SENTENCE = (
+    "You have no tools and must not request execution or file access. "
+)
 
-def _system_prompt_for_review(extra_system: str = "") -> str:
+
+def _system_prompt_for_review(extra_system: str = "", tool_protocol: str = "none") -> str:
     """Exact system prompt (budget + LLM): base, optional trusted
     operator instructions (#37), then the fixed Traditional Chinese
     locale instruction (#57). Extra instructions cannot replace locale.
@@ -782,6 +786,10 @@ def _system_prompt_for_review(extra_system: str = "") -> str:
     from oar.locale import system_prompt_for
 
     base = _SYSTEM_PROMPT
+    if tool_protocol in ("json", "native"):
+        from oar.skills import SKILL_TOOL_SYSTEM_INSTRUCTION
+
+        base = base.replace(_NO_TOOLS_SENTENCE, SKILL_TOOL_SYSTEM_INSTRUCTION + " ")
     extra = extra_system.strip() if isinstance(extra_system, str) else ""
     if extra:
         base = base + " " + extra
@@ -792,6 +800,7 @@ def measure_prompt_bytes(
     review: ReviewInput,
     knowledge: Tuple[KnowledgeItem, ...] = (),
     extra_system: str = "",
+    tool_protocol: str = "none",
 ) -> int:
     """UTF-8 size of system prompt + serialized user JSON (no tokenizer).
 
@@ -821,7 +830,7 @@ def measure_prompt_bytes(
         },
     }
     prompt = json.dumps(payload, ensure_ascii=False, sort_keys=True)
-    system = _system_prompt_for_review(extra_system)
+    system = _system_prompt_for_review(extra_system, tool_protocol=tool_protocol)
     return len(prompt.encode("utf-8")) + len(system.encode("utf-8"))
 
 
@@ -880,6 +889,29 @@ def digest_knowledge(knowledge: Tuple[KnowledgeItem, ...]) -> str:
     return h.hexdigest()
 
 
+class _SkillDeliveryClient(object):
+    """Commit staged skill supplies after each successful completion."""
+
+    def __init__(self, inner, knowledge):
+        # type: (Any, Any) -> None
+        self._inner = inner
+        self._knowledge = knowledge
+
+    def complete(self, request):
+        # type: (Any) -> Any
+        from oar.skills import finalize_skill_supplies
+
+        response = self._inner.complete(request)
+        # A successful completion means the previous tool-result turn, if
+        # any, was delivered. Commit that batch before later handlers run.
+        finalize_skill_supplies(self._knowledge, True)
+        return response
+
+    def __getattr__(self, name):
+        # type: (str) -> Any
+        return getattr(self._inner, name)
+
+
 def _verdict(findings: Tuple[Finding, ...]) -> Verdict:
     if any(f.severity in ("critical", "major") for f in findings):
         return Verdict.CHANGES_REQUIRED
@@ -911,6 +943,8 @@ class ReviewEngine:
         telemetry=None,  # type: Optional[Any]
         capability=None,  # type: Optional[Any]
         on_reasoning=None,  # type: Optional[Any]
+        tool_protocol="none",  # type: str
+        max_output_tokens=None,  # type: Optional[int]
     ):
         # type: (...) -> None
         if context_limit_tokens is not None and (
@@ -962,6 +996,16 @@ class ReviewEngine:
         self._telemetry = telemetry
         self._capability = capability
         self._on_reasoning = on_reasoning
+        if tool_protocol not in ("none", "json", "native"):
+            raise ValueError("tool_protocol must be none, json or native")
+        self._tool_protocol = tool_protocol
+        if max_output_tokens is not None and (
+            isinstance(max_output_tokens, bool)
+            or not isinstance(max_output_tokens, int)
+            or max_output_tokens <= 0
+        ):
+            raise ValueError("max_output_tokens must be a positive integer or None")
+        self._max_output_tokens = max_output_tokens
         # Credential values the caller knows (e.g. read via api_key_env)
         # so diagnostics can redact them; never rendered anywhere.
         from oar.diagnostics import expand_credential_secrets
@@ -1003,7 +1047,7 @@ class ReviewEngine:
 
             telemetry = TelemetrySession(
                 alias=model,
-                protocol="none",
+                protocol=self._tool_protocol,
                 debug=self._debug,
                 secrets_list=self._known_secrets,
                 capability=self._capability
@@ -1014,14 +1058,16 @@ class ReviewEngine:
         else:
             self._run_telemetry = telemetry
             telemetry.alias = model
-            telemetry.protocol = "none"
+            telemetry.protocol = self._tool_protocol
             telemetry.debug = self._debug
         limit = (
             self._context_limit_tokens
             if context_limit_tokens is None
             else context_limit_tokens
         )
-        system_prompt = _system_prompt_for_review(self._extra_system)
+        system_prompt = _system_prompt_for_review(
+            self._extra_system, tool_protocol=self._tool_protocol
+        )
         session = DiagnosticSession(
             run_id=run_id,
             identity=CommitIdentity(
@@ -1145,6 +1191,11 @@ class ReviewEngine:
             knowledge, trimmed_skips = self._fit_optional_knowledge(
                 review, knowledge, limit
             )
+            from oar.skills import reconcile_fitted_knowledge
+
+            reconcile_fitted_knowledge(
+                self._knowledge, tuple(item.name for item in knowledge)
+            )
             self._pruned_optional = bool(trimmed_skips)
             skipped, estimates = self._knowledge_skip_attribution(
                 trimmed_skips
@@ -1222,6 +1273,9 @@ class ReviewEngine:
                 attribution,
                 session,
                 system_prompt=system_prompt,
+            )
+            knowledge = self._refresh_supplied_knowledge(
+                knowledge, attribution, session
             )
             session.set_model(
                 actual_model=attribution.get("actual_model", ""),
@@ -1512,28 +1566,86 @@ class ReviewEngine:
         system = (
             system_prompt
             if system_prompt is not None
-            else _system_prompt_for_review(self._extra_system)
+            else _system_prompt_for_review(
+                self._extra_system, tool_protocol=self._tool_protocol
+            )
         )
         try:
-            # Shared controller (#54). Live/mock review stays single-shot:
-            # protocol none, no tools offered, one completion.
-            from oar.tools import LIVE_REVIEW_PROTOCOL, ToolController, ToolControllerError
+            # Shared controller (#54/#55). Protocol none stays single-shot
+            # with no tools. json/native are used only when explicitly
+            # selected; the controller never switches protocols.
+            from oar.skills import (
+                build_skill_tool_registry,
+                finalize_skill_supplies,
+                skill_provider_from,
+            )
+            from oar.tools import (
+                BudgetSettings,
+                PROTOCOL_NONE,
+                ToolController,
+                ToolControllerError,
+                ToolLimits,
+                ToolRegistry,
+            )
 
+            protocol = self._tool_protocol or PROTOCOL_NONE
+            registry = ToolRegistry()
+            limits = None
+            budget = None
+            model_cap = self._max_output_tokens
+            skill_provider = None
+            if protocol != PROTOCOL_NONE:
+                skill_provider = skill_provider_from(self._knowledge)
+                if skill_provider is not None and skill_provider.catalog is not None:
+                    result_limit = max(
+                        32 * 1024, skill_provider.spec.max_file_bytes + 2048
+                    )
+                    registry = build_skill_tool_registry(
+                        skill_provider, max_result_bytes=result_limit
+                    )
+                    limits = ToolLimits(max_result_bytes=result_limit)
+                if self._context_limit_tokens is not None:
+                    budget = BudgetSettings(
+                        context_length=self._context_limit_tokens,
+                        max_context_length=self._max_context_length,
+                        server_context_limit=self._server_context_limit,
+                        safety_margin_ratio=(
+                            self._safety_margin_ratio
+                            if self._safety_margin_ratio is not None
+                            else 0.15
+                        ),
+                        output_reserve_tokens=max(1, self._output_reserve_tokens),
+                    )
+            llm = self._llm
+            if protocol != PROTOCOL_NONE:
+                llm = _SkillDeliveryClient(self._llm, self._knowledge)
             controller = ToolController(
-                self._llm,
-                protocol=LIVE_REVIEW_PROTOCOL,
+                llm,
+                protocol=protocol,
+                registry=registry,
+                limits=limits,
+                budget=budget,
                 telemetry=getattr(self, "_run_telemetry", None),
                 capability=self._capability,
+                model_max_output_tokens=model_cap,
             )
-            result = controller.run(
-                model=model,
-                messages=(
-                    Message("system", system),
-                    Message("user", prompt),
-                ),
-                run_id=run_id,
-            )
+            try:
+                result = controller.run(
+                    model=model,
+                    messages=(
+                        Message("system", system),
+                        Message("user", prompt),
+                    ),
+                    run_id=run_id,
+                )
+            except Exception:
+                # Abort only the still-pending batch. Earlier turns that
+                # completed successfully already committed their supplies.
+                finalize_skill_supplies(self._knowledge, False)
+                raise
+            finalize_skill_supplies(self._knowledge, True)
             response = result.response
+            self._last_controller_result = result
             if (
                 self._on_reasoning is not None
                 and isinstance(getattr(response, "reasoning", None), str)
@@ -2120,6 +2232,38 @@ class ReviewEngine:
                 },
             )
 
+    def _refresh_supplied_knowledge(self, knowledge, attribution, session):
+        # type: (Tuple[KnowledgeItem, ...], Dict[str, Any], DiagnosticSession) -> Tuple[KnowledgeItem, ...]
+        """Refresh names/digest after optional in-review skill retrieval."""
+        from oar.skills import CombinedKnowledgeProvider, skill_provider_from
+
+        provider = self._knowledge
+        if isinstance(provider, CombinedKnowledgeProvider):
+            provider.sync_from_skills()
+        skill_provider = skill_provider_from(provider)
+        items = list(knowledge)
+        names = set(item.name for item in items)
+        extra_prompts = []  # type: List[str]
+        if skill_provider is not None:
+            for item in skill_provider._items:
+                # Only items still held by the provider after fit/commit.
+                # Pruned optional content is not reintroduced here.
+                if item.name not in names:
+                    items.append(item)
+                    names.add(item.name)
+                    extra_prompts.append(item.content)
+        if extra_prompts:
+            session.add_redaction_context(prompts=tuple(extra_prompts))
+        refreshed = tuple(items)
+        skipped, estimates = self._knowledge_skip_attribution(())
+        attribution.update(
+            knowledge_names=tuple(k.name for k in refreshed),
+            knowledge_digest=digest_knowledge(refreshed),
+            knowledge_skipped=skipped,
+            knowledge_estimates=estimates,
+        )
+        return refreshed
+
     def _load_knowledge(self, review: ReviewInput) -> Tuple[KnowledgeItem, ...]:
         try:
             raw = self._knowledge.load(review)
@@ -2275,7 +2419,10 @@ class ReviewEngine:
         while items:
             try:
                 size = measure_prompt_bytes(
-                    review, tuple(items), self._extra_system
+                    review,
+                    tuple(items),
+                    self._extra_system,
+                    tool_protocol=self._tool_protocol,
                 )
             except (UnicodeEncodeError, ValueError, TypeError) as exc:
                 err = ReviewError(
@@ -2360,7 +2507,10 @@ class ReviewEngine:
         # type: (...) -> str
         try:
             prompt_bytes = measure_prompt_bytes(
-                review, knowledge, self._extra_system
+                review,
+                knowledge,
+                self._extra_system,
+                tool_protocol=self._tool_protocol,
             )
             # Rebuild text once for the LLM call (measure already validated
             # encodability; rebuild keeps a single serialization path).
@@ -2426,7 +2576,10 @@ class ReviewEngine:
             try:
                 mandatory_only = tuple(k for k in knowledge if k.mandatory)
                 mandatory_bytes = measure_prompt_bytes(
-                    review, mandatory_only, self._extra_system
+                    review,
+                    mandatory_only,
+                    self._extra_system,
+                    tool_protocol=self._tool_protocol,
                 )
             except (UnicodeEncodeError, ValueError, TypeError):
                 mandatory_bytes = None

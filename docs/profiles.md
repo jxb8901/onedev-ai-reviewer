@@ -104,8 +104,10 @@ A profile `skills` object may set:
 Legacy `knowledge.root` plus `mandatory` / `optional` `.md` paths
 remain available and can be combined with skills.
 
-`tool_protocol` other than `none` fails closed because live review
-stays single-shot.
+`tool_protocol` is an explicit `none` / `json` / `native` selection.
+Default `none` keeps review single-shot. Live `json` or `native`
+requires verified #30 evidence for the resolved alias. The controller
+never switches protocols.
 
 CLI `--knowledge-root` / `--knowledge-mandatory` /
 `--knowledge-optional` and `--skill-root` / `--skill-mandatory` /
@@ -128,7 +130,6 @@ instruction files.
 ## Deferred
 
 - Custom publication templates (#37 secondary)
-- Enabling `json` / `native` tool protocols on the live review path
-  (#54 controller is present; review stays protocol `none`)
-- In-review skill retrieval (#55)
+- Live json/native enablement without recorded #30 evidence
+- Finding rule-reference validation (#52)
 - Language selection (forbidden)

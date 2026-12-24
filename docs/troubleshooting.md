@@ -38,9 +38,9 @@ Capability/limits probes never run during `oar review`.
 
 | Observation | Likely cause | What to do |
 |---|---|---|
-| Live/mock review still one LLM call | Expected | Review protocol stays `none`; native mode is not enabled |
+| Default live/mock review still one LLM call | Expected | Protocol stays `none` unless a profile explicitly selects json/native |
 | Synthetic native/JSON tests pass | Controller fixtures only | Not live alias evidence; run #30 probes separately |
-| Multi-turn review tools not offered | #55 not delivered; live protocol disabled | Do not add ad-hoc tools or switch protocol |
+| Live json/native exits 2 | Missing or unverified #30 evidence | Record per-alias probes; do not switch protocol |
 
 ## Review engine
 
@@ -52,7 +52,7 @@ Capability/limits probes never run during `oar review`.
 | `FAILED` + `UNDETERMINED` | Invalid model JSON, timeout, publisher error | Do not treat as no findings; check diagnostics |
 | `STALE` on publish | Source/target SHA moved | Re-run against current SHAs |
 | Synthetic `--publish` refused | Mock path must not write to OneDev (#33) | Use `--mode live` with `review --repo … --publish` |
-| Profile or instruction file rejected | Missing file, symlink, FIFO/non-regular file, invalid UTF-8, oversized file, unknown skill ID, or tool protocol other than `none` | Fix the trusted profile/instruction file; see [profiles.md](profiles.md) |
+| Profile or instruction file rejected | Missing file, symlink, FIFO/non-regular file, invalid UTF-8, oversized file, unknown skill ID, or invalid `tool_protocol` | Fix the trusted profile/instruction file; see [profiles.md](profiles.md) |
 | Doctor `mode=unverified` offline | LLM probe defaults to live | Pass `--llm mock` for offline/CI |
 | Missing target tip / objects | Tips use `git ls-remote` on branch refs | Enable `--fetch` / `repository.allow_fetch`; check remotes |
 | Stale local refs but remote moved | Local tracking is not authoritative | Expected — ls-remote sees remote; publish refuses drift |
