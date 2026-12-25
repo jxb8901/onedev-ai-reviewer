@@ -106,3 +106,52 @@ into the public repository.
   configuration only.
 - `read_blob` refuses symlinks (`mode 120000`) and validates
   repository-relative paths (no `..`, no absolute paths).
+
+## Immutable source context (#86, 0.3.0.dev1)
+
+`oar.source_context.ImmutableSourceContext` is the read-only source
+adapter for later V0.3 source tools (#87/#88). It is bound at
+construction to one already-verified `GitRepository` and one captured
+`CommitIdentity`: the source/target/merge-base ids must be full object
+ids of existing commits in that repository, and the captured
+merge-base must be the unique merge-base of the captured target and
+source. After construction a caller can name only the explicit `old`
+side (merge-base commit) or `new` side (source commit), a
+repository-relative path and an optional 1-based line range. Refs,
+short SHAs, `HEAD`, branch names, remote URLs, filesystem paths and
+working-tree content are never accepted or read; there is no
+checkout, fetch, cache, index or write.
+
+Paths and tree entries are validated before any blob read: traversal,
+absolute/drive/`~` paths, empty/`.` segments, option-injection or
+pathspec-magic prefixes, backslashes, control characters and `.git`
+segments are denied without rewriting the path. Every ancestor entry
+must be a tree; symlink, gitlink/submodule, directory and other
+non-regular entries (including symlink/gitlink ancestors) are denied.
+Regular files (including executable mode) are read by full blob id
+via `cat-file` only after a header size check against the bounded
+limit; binary content (NUL), non-UTF-8 encoding and oversized files
+are bounded denials. Glob characters in file names are matched with
+the existing literal pathspec.
+
+Results distinguish `complete`, `absent` (path or requested lines not
+present at the approved commit), `denied` (stable reason code,
+sanitized fixed message) and `truncated` (result line/byte cap cut at
+a line boundary; a single line over the byte cap returns no partial
+fragment). Returned content carries shared evidence identity — side,
+full commit SHA, path, returned line range and `sha256:` content
+digest — plus whole-file digest and total line/byte counts, for
+#87/#88 citation and re-verification. Public result mappings exclude
+raw source text, internal repository paths, stderr and credentials.
+
+All subprocesses reuse the trusted Git client internals above
+(argv-only, scrubbed environment, hooks/replace-objects/lazy-fetch
+disabled, bounded stdout/stderr) with a per-read overall deadline:
+sequential subprocesses (including the two `cat-file` header calls)
+share one monotonic deadline and receive only the remaining time,
+and decode/slice post-processing is checked against the same
+deadline, so timeouts cannot accumulate past the caller's bound.
+The adapter performs only local object reads (`rev-parse`,
+`merge-base`, `ls-tree`, `cat-file`) and starts no network operation,
+so the #74 TLS policy is neither needed nor bypassed. No LLM or
+tool-controller wiring exists yet; that is #87/#88.
