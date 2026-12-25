@@ -49,7 +49,7 @@ PYTHONPATH=src python3 -m oar review --mode mock ... --diff-complete --publish
 # oar review ... --model deepseek --publish
 
 # Offline package build + exclusion checks (see tests/test_packaging.py)
-python3 packaging/build_offline_tarball.py --version 0.1.0-ci --dist-dir /tmp/oar-dist-test
+SOURCE_COMMIT=$(git rev-parse HEAD) python3 packaging/build_offline_tarball.py --ci-version --dist-dir /tmp/oar-dist-test
 ```
 
 Covered by `tests/test_acceptance.py`, `tests/test_live_review_e2e.py`,
@@ -89,7 +89,7 @@ Covered by `tests/test_acceptance.py`, `tests/test_live_review_e2e.py`,
 
 `OAR_PACKAGE_ALLOW_DIRTY=1` is **test-only**: version token must contain
 `test`, `SOURCE_COMMIT` must be unset, and `PACKAGE_META` stamps
-`evidence=dirty_worktree_test_only`. CI (`0.1.0-ci`) and RC builds must
+`evidence=dirty_worktree_test_only`. CI (`<runtime>-ci.<sha>`) and RC builds must
 not use it.
 
 OAR-09 / PR #27 is merged: `tests/test_acceptance.py` includes an
