@@ -242,8 +242,13 @@ class GitTlsPolicyTests(unittest.TestCase):
             "GIT_COMMITTER_NAME": "OAR Fixture",
             "GIT_COMMITTER_EMAIL": "oar-fixture@example.invalid",
         }
+        # git init -b needs Git >= 2.28; the Python 3.6 CI image ships
+        # older Git, so set the initial branch via symbolic-ref instead.
+        subprocess.check_call(["git", "init", "-q", str(repo)], env=env)
         subprocess.check_call(
-            ["git", "init", "-q", "-b", "main", str(repo)], env=env
+            ["git", "-C", str(repo), "symbolic-ref", "HEAD",
+             "refs/heads/main"],
+            env=env,
         )
         fake = _FakeGit(self.root, "exit 0")
         client = GitRepository(
