@@ -251,6 +251,9 @@ class IdentityTests(unittest.TestCase):
             target_sha=TGT,
             merge_base_sha=BASE,
             diff="diff --git a/app.py b/app.py\n+print('synthetic')\n",
+            diff_byte_length=len(
+                "diff --git a/app.py b/app.py\n+print('synthetic')\n".encode()
+            ),
             changed_paths=("app.py",),
             diff_complete=True,
             diff_evidence_source="synthetic",

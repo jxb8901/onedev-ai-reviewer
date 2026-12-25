@@ -212,7 +212,7 @@ class PlanTests(unittest.TestCase):
             finding, make_report(findings=(finding,)), finding_index=1
         )
         self.assertLessEqual(len(text), 4000)
-self.assertRegex(text, r"finding=F[0-9a-f]{16}$")
+        self.assertRegex(text, r"finding=F[0-9a-f]{16}$")
 
 
 class AssessmentTests(unittest.TestCase):
