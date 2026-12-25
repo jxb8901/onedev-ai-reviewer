@@ -150,6 +150,58 @@ remain #81; no live feedback ingestion is claimed.
   This is not formal 0.3.0: #81 collection, #89 integrated
   regression and #90 human acceptance remain required.
 
+
+## [0.3.0.dev1] — V0.3.0 development build 1
+
+Issue #86 (parent epic #85; related #40), first source-track
+prerequisite on the `v0.3.0` integration branch, based on the
+immutable `0.2.0-rc2` baseline. Matching
+[delta acceptance guide](docs/acceptance/0.3.0.dev1.md). Human
+acceptance has not been executed; the checklist starts PENDING.
+
+- Immutable source context (`src/oar/source_context.py`): a minimal
+  read-only adapter over the existing verified PR repository and the
+  captured `CommitIdentity`. Construction re-verifies that the
+  source/target/merge-base ids are full object ids of existing
+  commits in that repository and that the captured merge-base is the
+  unique merge-base of the captured target and source. Callers may
+  name only the explicit `old` side (merge-base) or `new` side
+  (source), a repository-relative path and an optional 1-based line
+  range — no refs, short SHAs, HEAD, remote URLs, filesystem paths,
+  shell, checkout, fetch or working-tree reads.
+- Path/tree validation rejects traversal, absolutes, option-injection
+  and pathspec-magic prefixes, backslashes, control characters and
+  `.git` segments, and denies symlink, gitlink/submodule, directory
+  and other non-regular entries (including symlink/gitlink
+  ancestors), binary content, non-UTF-8 encoding and oversized files
+  with bounded, sanitized denials. Executable regular files remain
+  readable; glob characters in names are matched literally.
+- Shared result/evidence contract for #87/#88: `complete`, `absent`,
+  `denied` and `truncated` (line/byte result cap, cut at a line
+  boundary) are distinguished with stable reason codes, and returned
+  content carries evidence identity (side, full commit SHA, path,
+  returned line range, SHA-256 content digest) plus whole-file digest
+  and line/byte counts. Public result mappings exclude raw source
+  text, internal repository paths, stderr and credentials.
+- Git access reuses the existing trusted subprocess internals
+  (argv-only, scrubbed environment, hooks disabled, replace-objects
+  and lazy fetch disabled, bounded stdout/stderr) with a per-read
+  overall deadline threaded through `ls-tree`/`cat-file` object
+  reads: sequential subprocesses (including the two `cat-file`
+  header calls) share one monotonic deadline and receive only the
+  remaining time, and decode/slice post-processing is checked
+  against the same deadline, so timeouts cannot accumulate past
+  the caller's bound. The adapter starts no network operation, so
+  the #74 TLS policy is neither needed nor bypassed. No LLM,
+  tool-controller,
+  publication, configuration or CLI changes.
+- Synthetic tests (`tests/test_source_context.py`) cover old/new
+  revisions, changed working tree/HEAD ignored, deleted/renamed/
+  added files, traversal and option injection, symlink/gitlink
+  (including ancestors), binary/unsupported-encoding/oversized
+  files, truncation, invalid sides/refs/identities, timeout and
+  sanitized Git failures, malformed objects, repository scoping and
+  no mutation, on Python 3.6.8-compatible stdlib only.
 ## [0.2.0-rc2] — V0.2.0 release candidate 2
 
 Issues #74/#75/#76/#77/#79 in one PR (RC1 acceptance blockers under #51;
