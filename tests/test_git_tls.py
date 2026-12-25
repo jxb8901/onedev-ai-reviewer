@@ -352,14 +352,25 @@ class GitTlsEffectiveConfigTests(unittest.TestCase):
         return path
 
     def _real_git_env(self, config_text):
-        """Env for direct real-Git queries against a fixture config."""
+        """Env for direct real-Git queries against a fixture config.
+
+        The fixture lives at ``$HOME/.gitconfig`` because
+        ``GIT_CONFIG_GLOBAL``/``GIT_CONFIG_SYSTEM`` only exist on
+        Git >= 2.32; the Python 3.6 CI image ships older Git, which
+        silently ignores them and would query an empty config (the
+        premise assertions then see only the ``-c`` pins and no
+        ``insteadOf`` rewrite). ``GIT_CONFIG_NOSYSTEM`` isolates the
+        system scope on old Git; the ``GIT_CONFIG_*`` file overrides
+        keep the same isolation on new Git.
+        """
         case = self._fixture_dir()
-        config = case / "gitconfig"
+        config = case / ".gitconfig"
         config.write_text(config_text, encoding="utf-8")
         return {
             "PATH": os.environ.get("PATH", ""),
             "HOME": str(case),
             "XDG_CONFIG_HOME": str(case / "xdg"),
+            "GIT_CONFIG_NOSYSTEM": "1",
             "GIT_CONFIG_SYSTEM": "/dev/null",
             "GIT_CONFIG_GLOBAL": str(config),
             "GIT_TERMINAL_PROMPT": "0",
