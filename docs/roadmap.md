@@ -67,3 +67,7 @@ V0.3 source tools unchanged; add P0 feedback protocol and collection (#80/#81). 
 
 ## Human feedback delivery sequence
 #80 stable identity/protocol -> #81 authorized collection/SQLite (V0.3 P0) -> #82 memory/retrieval/analytics (V0.4) -> #83 assisted evolution (V0.5) -> #84 controlled autonomous evolution (V0.6). See [design](feedback-evolution.md). No change to V0.2 RC2 scope or #51 gate. OneDev 16.5.8 live read/authorization contract must be verified; trusted local import fallback. #53 remains optional for V0.2; evolution evaluation is required in V0.5.
+
+
+## V0.3.0 delivery (epic #85)
+Two parallel tracks: source-aware review (#86 immutable Git source access -> #87 bounded file/list/search tools -> #88 review integration, delivered evidence and cumulative budgets); feedback (#80 run/finding identity -> #81 authorized OneDev collection and local SQLite). Proposed integrated handoffs: dev1 #86/#80; dev2 #87/#81; dev3 #88 with both tracks; #89 integrated regression and immutable offline RC1; #90 human-only cumulative acceptance and GA approval after #51. Use one integration branch from approved V0.2 baseline; #40 applies to every handoff, version numbers are proposed until allocated. Source tools opt-in, none remains single-shot per attempt, JSON/native per verified alias. No memory retrieval/evolution, arbitrary execution, symbol index, chunking or automatic trigger in V0.3; optional file diff deferred pending evidence. See #85 for dependencies and acceptance; no dates committed.
