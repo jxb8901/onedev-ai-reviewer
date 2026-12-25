@@ -6,13 +6,13 @@ gateway contracts remain unverified until internal probes succeed.
 
 ## [0.3.0.dev3] — V0.3.0 development build 3
 
-Issue #87 (parent epic #85; related #40), stacked on #86
-(`0.3.0.dev1`). Matching
+Issue #87 (parent epic #85; related #40), on the `v0.3.0`
+integration branch after #86 (`0.3.0.dev1`) and #80
+(`0.3.0.dev2`). Matching
 [delta acceptance guide](docs/acceptance/0.3.0.dev3.md). Human
 acceptance has not been executed; the checklist starts PENDING.
-Version note: `0.3.0.dev2` is the parallel #80 build; if the #81
-stack also claims dev3, version-identity files reconcile on the later
-PR before merge.
+Version note: reconciled against the merged `0.3.0.dev2` (#80)
+identity entries before merge; #81 follows as `0.3.0.dev4`.
 
 - Bounded source tools (`src/oar/source_tools.py`):
   `get_file_content(side, path, optional line range)`,
@@ -56,6 +56,43 @@ PR before merge.
   (including long-line many-match and mock-clock deadline cases) and
   sanitized Git failure, malformed entries and zero mutation, on
   Python 3.6.8-compatible stdlib only.
+
+## [0.3.0.dev2] — V0.3.0 development delta 2
+
+Issue #80 (parent epic #85; related #40): stable finding identity
+and human feedback protocol. Merge order: #86 (`0.3.0.dev1`)
+lands on `v0.3.0` first; this delta builds on that integrated
+baseline. Authorized OneDev collection and durable SQLite storage
+remain #81; no live feedback ingestion is claimed.
+
+- Identity (`src/oar/feedback.py`): every Chinese summary
+  publishes a public run ID (`R` + 24 hex) as mandatory
+  renderer chrome and a public finding ID (`F` + 16 hex) on every
+  finding block and inline comment, including custom summary
+  templates (finite placeholders; identity block and marker are
+  appended when a template omits them). The run ID binds trusted
+  server/project/PR, source/target/merge-base SHAs,
+  requested/actual model, profile, trusted-instructions digest,
+  knowledge revision and actual supplied knowledge item digests;
+  repeat runs and multiple models never collide and the raw
+  internal run nonce is never published. Finding IDs derive from
+  the canonical finding, so identical findings are recognisable
+  across runs while the (run, finding) pair is the unique
+  feedback address; #88 reuses this canonical identity.
+- Protocol: strict bounded `/oar-feedback RUN FINDING
+  confirmed|false-positive|partial|severity P0..P3|accepted-risk|revoked`
+  and `/oar-feedback RUN missed` with `Path:`/`Evidence:`; reason
+  required for negative/partial/severity/risk/revoked/missed;
+  accepted-risk is not a false positive. Comment text is inert
+  data, never executed or sent to an LLM. Originals are
+  immutable, corrections/revocations append-only, cross-author
+  disagreement is conflicting (never last-writer-wins), and
+  unreviewed/revoked/unknown/stale states are distinguished.
+- No extra LLM calls, no active knowledge edits, no config
+  changes. Matching [delta acceptance guide](docs/acceptance/0.3.0.dev2.md).
+  This is not formal 0.3.0: #81 collection, #89 integrated
+  regression and #90 human acceptance remain required.
+
 
 ## [0.3.0.dev1] — V0.3.0 development build 1
 
