@@ -33,13 +33,23 @@ Required top-level fields (no defaults):
 
 Optional:
 
-- `knowledge_suggestions` — array of structured knowledge proposals
-  (`action` add/update/remove, `target`, optional `proposed_text`,
-  `rationale`, `related_finding`)
+- `knowledge_suggestions` — array of structured skill proposals (#49).
+  Each item requires `id`, `action` (`add`/`update`/`remove`), `target`
+  (skill ID or `skill_id/reference_id`), `related_findings`, `title`,
+  `proposed_content` and `rationale`. Optional `rule_ids` preserve
+  traceability. Path targets and the previous `proposed_text` /
+  `related_finding` shape are rejected. See [suggestions.md](suggestions.md).
 
 Each finding requires `severity`, `summary`, `evidence` and repository-relative
 `path`. Optional `id`, `start_line`, `end_line` (positive ints;
-`end_line` requires `start_line` and must be ≥ it).
+`end_line` requires `start_line` and must be ≥ it) and optional
+`rule_ids` (stable operator-defined identifiers). Legacy findings
+without `rule_ids` remain valid. Navigation URLs are not result
+fields: #42 derives anchors from the review diff after validation
+and never accepts a model-supplied URL. Unknown or duplicate rule IDs fail
+closed. The review engine additionally rejects citations whose exact
+skill/reference content was not supplied in that run. Catalog metadata
+alone is not supply. Generic findings are not force-mapped.
 
 Severities: `info`, `suggestion`, `warning`, `required`.
 `warning` / `required` imply verdict `CHANGES_REQUIRED` when the run
@@ -103,5 +113,17 @@ callers that need execution-status exit codes should read
 
 No publisher, memory store, or full orchestrator integration in this issue.
 Knowledge suggestions are validated structure only; AI must never modify
-knowledge (architecture). Aligning OAR-07’s temporary validator onto this
-schema is an integration step, not scope expansion here.
+knowledge (architecture). The review engine additionally checks targets
+against the approved run catalog and supplied rule IDs. Aligning OAR-07’s
+temporary validator onto this schema is an integration step, not scope
+expansion here.
+
+## Coverage reason and limitations (#75)
+
+Canonical `coverage` gains additive optional `reason` (structured
+code; see review-engine doc) and `limitations` (at most 8 bounded
+strings). Legacy payloads without them remain valid and serialize
+byte-stably; `COMPLETED` forbids a non-empty reason but allows
+limitations. `coverage.truncated=true` is still always rejected; the
+reason code carries the truncation/output-length distinction.
+Limitations are local diagnostics and are never published.

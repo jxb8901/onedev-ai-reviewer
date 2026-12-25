@@ -24,7 +24,10 @@ from unset — it does not fall back to built-in defaults.
 See [`config.example.json`](../config.example.json) (mock/fictional).
 Top level: `version` (must be `1`), optional `default_model`, optional
 `knowledge` (OAR-10; see [knowledge.md](knowledge.md)), optional
-`repository` (#33 live Git mapping), and a non-empty `models` object.
+`skills` (#48; see [skills.md](skills.md)), optional
+`repository` (#33 live Git mapping), optional `review` / `profiles`
+(#37; see [profiles.md](profiles.md)), optional `publication`
+(#43 native inline comments), and a non-empty `models` object.
 Each model entry may set:
 
 - `enabled` (boolean, default `true`)
@@ -45,6 +48,12 @@ Each model entry may set:
 - `safety_margin_ratio` (finite number in `[0, 1)`, default `0.15`; used by
   the adaptive per-request budget)
 - `timeout_seconds` (finite, in `(0, 600]`, default 60)
+- `capability_evidence` (path string or `null`, default `null`; #67).
+  Optional trusted sanitized #30 probe report for that alias. Relative
+  paths resolve against the `config.json` directory, not the process
+  cwd. Absolute paths are used as given. There is no directory scan
+  and no fallback to another alias. Evidence does not select or enable
+  a protocol; the trusted profile `tool_protocol` stays authoritative.
 
 Adaptive budgeting (ADR-012 / OAR-29): before each planned LLM call the
 engine chooses the smallest integer context `C >= context_length` such that
@@ -67,6 +76,28 @@ objects (OAR-29):
   `@SECLEVEL` only — never a global policy change)
 
 Doctor warns when verification is disabled or a security level is set.
+
+The `onedev` object also governs Git HTTPS subprocesses (#74):
+`ls-remote`, bare clone, controlled fetch and publish freshness checks
+apply the same `verify` / `ca_file` / `security_level` to the exact
+configured OneDev origin (from `OAR_ONEDEV_URL`) only, per subprocess,
+via URL-scoped `git -c http.<origin>.*` plus exact-URL pins, identity
+`insteadOf` rewrites and an effective-config preflight that fails
+closed on conflicting path/user config or URL rewriting. There is no separate
+`tls.git` object and PR content cannot set any of this. Verification
+is on by default and overrides a host `http.sslVerify=false` for that
+origin; `verify=false` applies only when explicitly configured here,
+with warnings, and is never an automatic downgrade or insecure retry.
+Redirects from the scoped origin are refused (`followRedirects=false`)
+so the policy cannot leak to another origin — configure the final
+origin in `OAR_ONEDEV_URL`. Global/system/repository Git config and OS
+crypto policy are never mutated; `GIT_SSL_*` / `GIT_CONFIG*` / askpass
+environment overrides are dropped, while the operator
+`credential.helper` and SSH agent still apply. SSH remotes are
+unaffected. Prefer an absolute `ca_file` path. The permanent fix for a
+weak server certificate is a compliant certificate plus trusted CA;
+treat `verify=false` as a temporary approved exception and remove it
+afterwards.
 
 Optional `repository` object (#33 live review):
 
@@ -94,6 +125,33 @@ Optional `knowledge` object (when present):
   reserve `max_output_tokens + reasoning_reserve_tokens` instead)
 - `reasoning_reserve_tokens` (non-negative int; default `2048`)
 
+Optional `skills` object (#48; #37 profiles select the same
+roots and IDs):
+
+- `roots` (array of trusted skill root paths, ≤8; empty = unset)
+- `mandatory` / `optional` (arrays of skill IDs matching
+  `[a-z][a-z0-9_-]{0,63}`, ≤64)
+- `match_optional` (boolean, default `true`)
+- `max_file_bytes` / `max_total_bytes` (positive ints; file ≤ total ≤ 128 KiB)
+
+`roots` is required when any skill ID list is non-empty. Unknown keys
+are rejected. PR content cannot set skill roots.
+
+Optional `review.recovery` object (#79, bounded review recovery):
+
+```json
+{"review":{"recovery":{"enabled":true,"max_retries":1}}}
+```
+
+- `enabled` defaults to `true`; `max_retries` defaults to `1` and
+  must be an integer in `0..3` (hard bound; extra attempts, not total
+  attempts). Unknown keys and out-of-bound values are hard errors.
+- One shared allowance covers transport and validation failures;
+  eligible failures, cumulative budget rules and publication guards
+  are documented in [review-engine.md](review-engine.md). Disabled
+  preserves single-attempt behaviour. No CLI flag or profile override;
+  PR content and model output cannot change it.
+
 ### Review text language (#57)
 
 There is **no** `review.language` setting and **no** `--language` flag.
@@ -103,13 +161,16 @@ verdict/severity labels, evidence labels, problem/recommendation text
 and the advisory notice are Traditional Chinese. Finding messages ask
 for the issue and, where supported, a concise correction. Reviewer-
 authored evidence explanations are Traditional Chinese. Original code,
-identifiers, literal source excerpts and model names stay as supplied. Existing configs
-need no new keys (`review` is rejected as unknown). Stderr discloses
+identifiers, literal source excerpts and model names stay as supplied.
+Existing configs need no new keys. An omitted `review` object keeps
+previous behaviour apart from the #79 recovery defaults above. `review.language` is rejected. Stderr discloses
 `review_text: zh-TW Chinese only`. Bounds and safety guards are
 unchanged. Canonical JSON enums, paths, SHAs, publication marker and
-CLI machine-readable status stay English. External templates /
-instructions / profiles are deferred to V0.2.0 (#37). This supersedes
-the previous bilingual presentation from #36.
+CLI machine-readable status stay English. Optional trusted
+`review.instructions_file` and project profiles are implemented in
+#37; custom `publication.template_file` remains deferred. This
+supersedes the previous bilingual presentation from #36. See
+[profiles.md](profiles.md).
 
 Unknown keys at any level are rejected, as are duplicate JSON keys and
 nonstandard JSON constants (`NaN`, `Infinity`). `version` must be the
@@ -136,10 +197,11 @@ not scanned or auto-redacted, so they must not contain secrets.
 
 Highest first:
 
-1. explicit CLI selection (`oar doctor --model ALIAS`)
+1. explicit CLI selection (`oar doctor --model ALIAS` / `oar review --model ALIAS`)
 2. `OAR_MODEL` environment variable
-3. `default_model` in the config file
-4. built-in default (`qwen`)
+3. selected profile `default_model` (#37; review path)
+4. `default_model` in the config file
+5. built-in default (`qwen`)
 
 An explicitly selected (CLI or env) alias that is unknown or disabled
 is a **hard error — no silent fallback** to another model. A configured
@@ -151,5 +213,49 @@ still fails closed as unverified: configuring an endpoint does not
 verify the protocol. See [install.md](install.md) and
 [troubleshooting.md](troubleshooting.md).
 
-## Planned review presentation configuration
-#57 (V0.1.0) requires fixed Traditional Chinese review output and supersedes the bilingual presentation from #36. No language setting or CLI language option is needed or supported; existing configuration stays unchanged. #37 (V0.2.0) plans optional `review.instructions_file` and `publication.template_file` (null defaults), plus project profiles, without introducing language selection. See [review presentation design](review-presentation.md).
+## Capability evidence (#67)
+
+After the final model alias is resolved with the precedence above,
+review selects evidence in this order:
+
+1. explicit CLI `--capability-evidence PATH`
+2. `models.<resolved-alias>.capability_evidence` from trusted config
+3. absent
+
+An invalid explicit CLI override fails closed and does **not** fall
+back to the configured path. Missing, malformed, oversized,
+non-regular, or alias-mismatched evidence fails closed. Live `json` /
+`native` still require `verified_supported` for the requested
+protocol before any LLM call or publication. Protocol `none` without
+evidence remains single-shot. Explicit evidence keeps the existing
+strict schema and alias checks. Mock review does not use the live
+protocol gate. Reasoning continuation stays enabled only when the
+loaded evidence says `required` for that protocol.
+
+Operator workflow: run the opt-in #30 probe per alias, save the
+sanitized JSON next to trusted config (or at an absolute path), set
+`capability_evidence` on that alias, then refresh the file after
+gateway or model changes. Do not copy matrix fields into `config.json`.
+`oar doctor --check config` validates configured evidence offline and
+prints sanitized matrix fields only. Doctor does not probe, switch
+models, mutate config, or make network calls.
+
+See [llm-gateway.md](llm-gateway.md).
+
+## Review presentation and profiles
+#57 (V0.1.0) requires fixed Traditional Chinese review output and supersedes the bilingual presentation from #36. No language setting or CLI language option is needed or supported. #37 implements optional `review.instructions_file` (null default) and project profiles. Custom `publication.template_file` stays deferred. See [profiles.md](profiles.md) and [review presentation design](review-presentation.md).
+
+### Native inline comments (#43)
+
+Optional trusted `publication.inline_comments`:
+
+```json
+{"publication":{"inline_comments":{"enabled":false,"max_comments":20,"verified_contract":null}}}
+```
+
+- `enabled` defaults to `false`. `max_comments` defaults to `20` and must be an integer in `1..100`.
+- `verified_contract` defaults to `null`. When present it must record the operator-verified `server` origin (no path, query or fragment) and exact `version`. `enabled` alone is not evidence. A matching live version below 16.8.0 still stays summary-only.
+- No CLI flag or profile override. Enabling inline comments alone never authorizes writes. Dry-run remains the default; `--publish` remains the write authorization.
+- Disabled or omitted: existing summary-only publication.
+- Enabled without a matching operator-verified contract, or when the live server/version does not match that contract: summary-only with an explicit diagnostic. Version `>=16.8` plus a GET list is not verification, and later versions are not assumed supported.
+- Unanchorable or capped findings stay in the summary. The live 16.8 contract is unverified until a human probe records the contract.

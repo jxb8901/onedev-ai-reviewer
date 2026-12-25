@@ -32,6 +32,34 @@
     "safety_margin_tokens": 512,
     "reasoning_reserve_tokens": 2048
   },
+  "skills": {
+    "roots": [],
+    "mandatory": [],
+    "optional": [],
+    "match_optional": true,
+    "max_file_bytes": 65536,
+    "max_total_bytes": 131072
+  },
+  "review": {
+    "instructions_file": null,
+    "default_profile": null,
+    "recovery": {
+      "enabled": true,
+      "max_retries": 1
+    }
+  },
+  "profiles": {
+    "root": null,
+    "default": null,
+    "projects": {}
+  },
+  "publication": {
+    "inline_comments": {
+      "enabled": false,
+      "max_comments": 20,
+      "verified_contract": null
+    }
+  },
   "models": {
     "qwen": {
       "enabled": true,
@@ -43,7 +71,8 @@
       "server_context_limit": 262144,
       "max_output_tokens": 16000,
       "safety_margin_ratio": 0.15,
-      "timeout_seconds": 60
+      "timeout_seconds": 60,
+      "capability_evidence": null
     },
     "deepseek": {
       "enabled": false,
@@ -55,7 +84,8 @@
       "server_context_limit": 1048576,
       "max_output_tokens": 16000,
       "safety_margin_ratio": 0.15,
-      "timeout_seconds": 60
+      "timeout_seconds": 60,
+      "capability_evidence": null
     }
   }
 }

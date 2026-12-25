@@ -4,6 +4,392 @@ All notable changes to OneDev AI Reviewer (OAR) are documented here.
 Public entries describe synthetic/mock capabilities only; live OneDev and
 gateway contracts remain unverified until internal probes succeed.
 
+## [0.2.0] — V0.2.0 formal release
+
+Maintainer manual acceptance of the 0.2.0-rc2 candidate passed and
+formal release was approved on 2026-12-25 (#51, epic #47). This is an
+identity-only bump from the accepted rc2 tree: VERSION, runtime
+`__version__`, changelog, README status, acceptance index and the
+[0.2.0 identity guide](docs/acceptance/0.2.0.md) are aligned to
+0.2.0, with no runtime behavior changes. Custom publication
+templates (#37, secondary/deferred) and the optional benchmark
+harness (#53, P4 non-gating) are not included and remain open.
+
+## [0.2.0-rc2] — V0.2.0 release candidate 2
+
+Issues #74/#75/#76/#77/#79 in one PR (RC1 acceptance blockers under #51;
+related #40): align OneDev Git TLS policy and improve Git diagnostics /
+doctor (#74); clarify diff coverage semantics and diagnose incomplete
+reviews (#75); deterministic diff anchor resolution (#76); uppercase
+Rule IDs (#77). Live review
+previously failed before diff/LLM/publication at `ls-remote` (Git exit
+128, weak EE certificate) because REST used the configured
+`tls.onedev` policy while Git HTTPS used host defaults.
+
+- Scoped TLS: `ls-remote`, bare clone, controlled fetch and publish
+  freshness checks apply the trusted `tls.onedev` verify / `ca_file` /
+  `security_level` settings to the exact configured OneDev HTTPS
+  origin only, per subprocess, via URL-scoped
+  `git -c http.<origin>.sslVerify/sslCAInfo/sslCipherList` overrides.
+  Verification stays on by default; `verify=false` only when explicitly
+  configured (with warnings), never as an automatic downgrade or
+  insecure retry. Redirects are refused for the scoped origin and
+  submodule recursion is disabled, so the policy cannot leak to other
+  remotes. Global/system/repository Git config and OS crypto policy
+  are never mutated; the operator credential helper still applies and
+  REST tokens are never injected. `GIT_SSL_*` / `GIT_CONFIG*` /
+  askpass environment overrides are dropped. The permanent fix remains
+  replacing the weak server certificate with a compliant certificate
+  and trusted CA; any `verify=false` exception is temporary, approved
+  and must be removed afterwards.
+- Diagnostics: Git failures expose stage, exit status, command, safe
+  remote/ref and a bounded sanitized stderr excerpt, classified as
+  TLS / authentication / authorization / DNS / connectivity / timeout /
+  missing-ref / unknown where evidence permits. Credentials, URL
+  userinfo, tokens and sensitive query values never appear in normal,
+  debug or doctor output. Fail-closed review/publication is unchanged.
+- Doctor: explicit opt-in read-only `oar doctor --check git --project
+  <path> [--git-ref <ref>]` runs the same `ls-remote` policy path; it
+  is not part of the default/offline suite, makes no LLM calls and no
+  OneDev writes.
+- Synthetic tests cover verify=true/default, approved verify=false,
+  custom CA, unrelated-origin/redirect isolation, no persistent Git
+  config mutation, ls-remote/clone/fetch consistency, credential-helper
+  preservation, classification/redaction and the doctor probe.
+- Coverage semantics (#75): `complete` means every supplied changed
+  path/hunk in the evidence-gated diff was reviewed; missing external
+  context alone is not incomplete and is recorded as bounded
+  `coverage_limitations` (limitation text never published; the
+  summary labels coverage as supplied-diff completeness and shows
+  only a bounded limitation count, so full-context confidence is
+  not overstated). Model-declared incomplete
+  carries a structured `model_*` `coverage_reason`; engine sources are
+  distinguished (`diff_truncated`, `input_budget`, `tool_budget`,
+  `output_length`, …). Independently validated partial findings are
+  preserved for local viewing only, marked incomplete/unverified,
+  never published and never a passing verdict. Reports/diagnostics
+  expose coverage reason/limitation count, finish reason, reported
+  usage and bounded diff/prompt/context/output limit evidence.
+- Anchor resolution (#76): evidence must be verbatim contiguous whole
+  lines from the verified diff. A missing/invalid line with a unique
+  exact evidence match resolves deterministically; a valid line whose
+  evidence does not match exactly at that range, and ambiguous /
+  paraphrased / truncated / wrong-side evidence, fall back to a
+  verified file-only link with a bounded reason and provenance.
+  Empty/whitespace (or missing/non-string) production evidence is
+  invalid supplied evidence (`evidence_missing`), not legacy
+  absence; only internal `evidence=None` keeps line-only anchoring.
+  Unverified model lines are no longer re-displayed. Inline
+  eligibility/API gates are not weakened; inline comments print the
+  resolved anchor.
+- Uppercase Rule IDs (#77): rule ID validation is now
+  `[A-Za-z][A-Za-z0-9_-]{0,63}` with exact case-sensitive identity;
+  lowercase IDs remain valid and are never normalized. Skill, profile
+  and reference IDs stay lowercase. Exact duplicates and case-only
+  collisions are rejected with skill + ID diagnostics. The starter
+  knowledge guide's eight skills / 92 rules now use conventional
+  uppercase IDs (`GEN-001`, `SQL-001`, `JAVA-001`, …) and are
+  validated through the actual loader in tests. Deployed knowledge is
+  not rewritten automatically; older builds reject uppercase IDs.
+- Bounded review recovery (#79): trusted `review.recovery`
+  (`enabled` default true, `max_retries` default 1, hard-bounded
+  0..3) restarts the whole attempt under one shared allowance across
+  transport and validation failures, with no adapter/controller
+  internal retries. One unambiguous single JSON fenced object is
+  deterministically unwrapped before strict schema validation.
+  Eligible only: malformed/empty JSON, model-declared incomplete
+  coverage of the fully supplied diff, output length when the
+  cumulative budget permits, and transient HTTP 429/5xx with bounded
+  backoff. No retry for missing/truncated input, invalid config,
+  Git/auth, schema/finding-evidence failures, timeouts, exhausted
+  budget or publication. Restarts reuse the immutable diff/model/
+  profile/knowledge/prompt/protocol, roll back attempt-local tool
+  supplies/citations, preserve cumulative call/token/time accounting
+  checked before every call (unknown usage conservative), and only
+  the final validated complete result can publish (at most once;
+  dry-run zero writes). Sanitized per-attempt recovery telemetry.
+  Disabled preserves single-attempt behaviour.
+  Matching [delta acceptance guide](docs/acceptance/0.2.0-rc2.md).
+  This is not formal 0.2.0: #51 human acceptance/approval is still
+  required, RC1 stays immutable, and further fixes use rc3/rcN. No
+  live OneDev/Git success is claimed until human verification.
+
+## [0.2.0-rc1] — V0.2.0 release candidate 1
+
+Release-candidate preparation for human acceptance #51 (parent #47),
+based on the integrated regression delivery `0.2.0.dev12` (#50). No
+runtime behavior change from `0.2.0.dev12`; this version aligns VERSION,
+runtime, README, changelog, acceptance index and the matching
+[acceptance guide](docs/acceptance/0.2.0-rc1.md) for the #51 cumulative gate:
+both aliases, at least five representative real PRs, V0.1.0 regression,
+verified links, native inline only on an operator-verified supported
+contract, profiles/templates, knowledge selection/suggestions, #52
+traceability, #30 capability matrix, #56 observability and a bounded
+opt-in synthetic probe. #53 remains optional and non-gating; #43 needs a
+recorded maintainer decision only if unsupported/deferred. This is not a
+formal 0.2.0 release: explicit human approval under #51 is still
+required, and any fix after acceptance starts uses a fresh rc2/rcN
+version. Live gateway and OneDev contracts are not claimed from
+synthetic tests.
+
+## [0.2.0.dev12] — V0.2.0 integrated regression and offline delivery
+
+Issue #50 (parent #47): integrated regression over the merged V0.2.0
+builds `0.2.0.dev1`–`0.2.0.dev11` — #30 capability probe/evidence,
+#54 bounded tool controller, #48 skill registry/catalog/manifest,
+#37 trusted profiles/instructions, #56 LLM observability, #55 skill
+retrieval, #52 rule IDs, #67 configured capability evidence, #42
+verified anchors/navigation, #49 knowledge suggestions and optional
+#43 native inline publication. Adds
+`tests/test_integrated_regression.py`: one synthetic live-CLI scenario
+for both aliases combining profile selection, mandatory/optional
+skills, explicit JSON retrieval, rule-ID validation, a knowledge
+suggestion, Traditional Chinese presentation, stderr debug telemetry
+and dry-run zero writes, plus publish with inline enabled but
+unverified falling back to exactly one summary comment. Delivery
+identity (VERSION, runtime, README, changelog, acceptance index and
+guide, packaged synthetic samples) is regression-tested. No runtime
+behavior change. #53 remains optional and is not a delivery gate.
+This is a development acceptance build, not a formal RC: RC/final
+numbering and release approval stay with human acceptance #51.
+Matching [acceptance guide](docs/acceptance/0.2.0.dev12.md). Does not
+reuse `0.2.0.dev1` through `0.2.0.dev11`. Live gateway and OneDev
+contracts are not claimed from synthetic tests.
+
+## [0.2.0.dev11] — V0.2.0 optional native inline publication
+
+Issue #43 Phase B (parent #47): trusted
+`publication.inline_comments.enabled` (default false) and
+`max_comments` (default 20, integer 1..100). Enabling inline comments
+alone never authorizes writes. Dry-run and existing `--publish`
+authorization stay authoritative. Disabled or omitted config keeps
+summary-only publication. Inline writes also require
+`publication.inline_comments.verified_contract` recording the
+operator-verified server origin and exact version. Version strings
+must match exactly after trimming; a suffix or extra component is
+not a match. A recorded and live version below 16.8.0 stays
+summary-only. Version `>=16.8` plus a GET list is not verification,
+and later versions are not assumed supported. Unsupported or unverified live behavior stays
+summary-only with an explicit diagnostic and never attempts
+undocumented writes.
+Eligible findings reuse #42 verified anchors; unanchorable or capped
+findings remain in the Chinese summary. Knowledge suggestions from
+#49 stay in that summary. No extra LLM call. Identity and SHA are
+rechecked immediately before the summary and each inline write.
+Publication receipts, the correlation marker and inline counts are
+reported. Publication failures keep the review verdict. No blind
+retry or deletion. The live 16.8 host contract is
+**not** verified. This build does not reuse `0.2.0.dev2` through
+`0.2.0.dev10`. Matching
+[acceptance guide](docs/acceptance/0.2.0.dev11.md). This package
+includes the merged #49 knowledge-suggestion build `0.2.0.dev10`
+and the #42 Phase A build `0.2.0.dev9`.
+
+## [0.2.0.dev10] — V0.2.0 knowledge suggestions
+
+Issue #49 (parent #47): after knowledge selection, a review may emit
+structured advisory suggestions with id, action, target, related
+findings, title, proposed content and rationale. Targets are skill
+IDs and approved reference IDs. Path targets, executable assets and
+unknown IDs are isolated so otherwise valid findings stay
+available and publishable.
+Optional `rule_ids` preserve traceability against supplied rule
+content. Suggestion headings, labels and action display labels are
+Traditional Chinese, matching finding presentation. Schema keys,
+action enums and IDs stay unchanged. Humans edit knowledge; OAR never
+writes skills. Rejection diagnostics keep the original suggestion
+index across isolation passes.
+Suggestions use the same review completion and do not add an LLM
+call by default. Paths, schema and bounds are validated and output
+is escaped. Findings and publication guards are unchanged. This
+build includes #42 Phase A from 0.2.0.dev9. Does not reuse
+`0.2.0.dev2` through `0.2.0.dev9`. Matching
+[acceptance guide](docs/acceptance/0.2.0.dev10.md). Live gateway and
+OneDev contracts are not claimed.
+
+## [0.2.0.dev9] — V0.2.0 verified finding anchors and code navigation
+
+Issue #42 Phase A (parent #47): derive path, side, line/range and
+immutable commit anchors from merge-base-to-source diff hunks,
+including renames, additions, deletions, binary files and special-
+character paths. Live wire findings (`path`/`line`) and canonical
+result findings (`path`/`start_line`/`end_line`) are inspected
+without a parallel schema. The default, sample and json/native
+system prompts instruct the model to report source-commit path/line,
+use merge-base only for a whole-file deletion, and set `line` to
+null when no reliable source line exists. Model-supplied URLs and
+unverified lines never become links. Live findings use a source-side contract;
+old-side anchors are used only for verified deletions. The
+Traditional Chinese summary keeps every finding; clickable blob
+locations are added only when the hunk anchor and a trusted OneDev
+base URL produce an encoded same-origin URL, and those links are
+labelled as source-derived and unverified. Otherwise the finding
+stays with a plain path/line and a reason. Summary-only publishing,
+no extra LLM call, one POST, dry-run, coverage, stale guards,
+redaction and bounded rendering are unchanged. Native inline
+publication remains Phase B (#43).
+
+The blob URL shape is taken from upstream OneDev `v16.5.8` source
+(`/{project}/~files/{commit}/{path}?position=source-...`). The live
+internal host link contract is **not** verified. This build does not
+reuse `0.2.0.dev2` through `0.2.0.dev8`. Matching
+[acceptance guide](docs/acceptance/0.2.0.dev9.md). This package
+includes the merged #67 configured capability-evidence build
+`0.2.0.dev8`.
+
+## [0.2.0.dev8] — V0.2.0 configured per-alias capability evidence
+
+Issue #67: each existing model alias may set an optional trusted
+`capability_evidence` path. After CLI/`OAR_MODEL`/profile/config alias
+resolution, review uses explicit `--capability-evidence`, then the
+configured path for that alias, then absent. Relative configured paths
+resolve against the `config.json` directory; absolute paths work.
+There is no directory scan or cross-alias fallback. The existing
+bounded regular-file reader, strict schema, alias validation,
+redaction and live protocol gate are reused. An invalid CLI override
+does not fall back. Missing, invalid or mismatched evidence, or an
+unverified requested capability, fails closed for live `json`/`native`
+before LLM calls or publication. Protocol `none` without evidence
+stays single-shot. Explicit evidence keeps existing validation.
+Evidence does not select or enable a protocol. Mock behavior and
+reasoning continuation policy are unchanged. Doctor validates
+configured evidence offline with sanitized diagnostics and does not
+mutate config. No automatic probe, model switch, extra LLM call or
+new persistent state. Matching
+[acceptance guide](docs/acceptance/0.2.0.dev8.md). Does not reuse
+`0.2.0.dev2` through `0.2.0.dev7`. Live gateway and OneDev contracts
+are not claimed.
+
+## [0.2.0.dev7] — V0.2.0 rule IDs and finding traceability
+
+Issue #52 (parent #47): stable operator-defined skill `rule_ids`,
+duplicate and invalid ID rejection, and a digest of the exact supplied
+rule content. Findings may optionally cite `rule_ids`. Citations are
+validated against skill/reference bodies actually supplied in that
+run, including dynamically delivered `get_skill` / `get_reference`
+content, not against catalog metadata alone. Catalog-only, unknown,
+denied, undelivered, and budget-omitted rule IDs fail closed. Generic
+findings are not force-mapped. If the supplied-rule manifest exceeds
+the prompt budget or a fixed item/byte bound, the engine prunes the
+whole optional skill group, including required references, and
+reconciles the manifest. That attach measurement uses the review tool
+protocol, so a near-limit `json` or `native` prompt prunes the same
+optional group instead of failing the later prompt check. Supplied coverage is not treated as proof of
+reasoning or compliance. Legacy findings without `rule_ids` remain
+valid. Traditional Chinese rendering, stale publication guards and
+redaction are unchanged. This build includes #55 retrieval from
+0.2.0.dev6. Does not reuse `0.2.0.dev2` through `0.2.0.dev6`. Matching
+[acceptance guide](docs/acceptance/0.2.0.dev7.md). Live gateway and
+OneDev contracts are not claimed.
+
+## [0.2.0.dev6] — V0.2.0 read-only skill retrieval
+
+Issue #55 (parent #47): `get_skill` and `get_reference` retrieve
+authorized catalog IDs only. Mandatory skills and required references
+still load deterministically. Optional skills and optional references
+may be retrieved on demand during review when a trusted profile
+explicitly selects `json` or `native`. Default review stays
+single-shot with protocol `none` when no tool is needed. The
+controller never switches protocols. Supplies are committed after the
+following LLM completion succeeds. A later failed turn aborts only the
+undelivered batch; earlier delivered skills stay supplied. Omission reasons and tool results (without skill bodies) are
+recorded on the #48 manifest, including SHA256 digests from the run
+snapshot. Tool-enabled review uses the adapter output cap and does not
+invent a 16000-token default. Paths, scripts,
+writes, vector DBs and agent frameworks are rejected. Live `json` /
+`native` still require verified per-alias #30 evidence; unknown stays
+blocked. This build includes the merged #54 controller, #48 registry,
+#37 profiles and #56 debug CLI. It does not implement #52 finding
+rule-reference validation. Matching
+[acceptance guide](docs/acceptance/0.2.0.dev6.md). Does not reuse
+`0.2.0.dev2`, `0.2.0.dev3`, `0.2.0.dev4` or `0.2.0.dev5`. Live gateway
+and OneDev contracts are not claimed.
+
+## [0.2.0.dev5] — V0.2.0 Phase 1 LLM observability
+
+Issue #56 (parent #47): non-streaming LLM interaction telemetry.
+Default review runs emit concise progress and a usage summary on
+stderr; `--debug` adds per-call diagnostics. The stdout review report
+is unchanged. Estimates, gateway-reported usage and unknown values stay
+distinct; missing or malformed usage is `unknown`, never a fabricated
+zero. Reasoning and cache token subsets are not added to totals.
+Failed and unknown calls are accounted conservatively. `--debug
+--show-reasoning` displays only gateway-returned reasoning on a
+trusted interactive terminal and is suppressed in CI/non-TTY. Raw
+reasoning, prompts and tool payloads are not persisted or published.
+`--capability-evidence` consumes sanitized #30 probe JSON for the
+profile-resolved model alias; required reasoning continuation stays in
+transient memory only when that evidence says `required`. Debug
+`est_instructions` includes trusted profile/instruction text and
+`est_skills` counts supplied #48 skill registry content, including
+profile-selected skills. No extra LLM calls and no streaming. Live and
+mock `oar review` stay single-shot. This build includes the merged
+0.2.0.dev2 tool controller (#54), 0.2.0.dev3 skill registry (#48), and
+0.2.0.dev4 trusted profiles (#37). Matching
+[acceptance guide](docs/acceptance/0.2.0.dev5.md) covers the merged
+#54, #48 and #37 conditions plus this #56 delta. Live gateway and
+OneDev contracts are not claimed. Does not reuse `0.2.0.dev2`,
+`0.2.0.dev3` or `0.2.0.dev4`.
+
+## [0.2.0.dev4] — V0.2.0 trusted profiles and review instructions
+
+Issue #37 P0: trusted project profiles and bounded UTF-8 review
+instructions. Profile selection is explicit CLI `--profile`, then
+trusted project mapping, then default profile. Model selection is
+explicit CLI / `OAR_MODEL` / profile default / config default.
+Instructions supplement immutable safety, schema and the fixed
+Traditional Chinese locale contract; they count toward the prompt
+budget and do not add an LLM call. This package includes the merged
+#54 tool controller and #48 skill registry. Profiles select skill
+roots and IDs through that registry. Live and mock review stay
+single-shot with protocol `none`; non-`none` tool protocols fail
+closed. Skill and combined provider prompt estimates include trusted
+operator instructions. Profile and instruction files open
+non-blocking and must be regular files. Custom Markdown templates remain deferred. No language
+selector. Matching
+[acceptance guide](docs/acceptance/0.2.0.dev4.md). Live OneDev and
+gateway contracts are not claimed. Does not reuse `0.2.0.dev2` or
+`0.2.0.dev3`.
+
+## [0.2.0.dev3] — V0.2.0 skill registry, catalog and manifest
+
+Issue #48 (parent #47): trusted read-only skill directories with
+`SKILL.md`, optional `skill.json` metadata, bounded catalog IDs, tags
+and simple path/import matching. Mandatory skills and required
+references load deterministically; optional skills may be selected by
+ID and match rules. SHA256 manifests record supplied content, selection
+and omission reasons, and estimated tokens. Legacy `knowledge` file
+lists remain supported. Catalog/load CLI: `oar skill-catalog` and
+`oar skill-load`. Skill-root and ID fields are the contract later #37
+profiles should select. This build includes the merged 0.2.0.dev2 tool
+controller (#54). It does not implement #37, #55 or #56, does not add
+an AI selector call, and does not change Traditional Chinese review
+presentation. Matching
+[acceptance guide](docs/acceptance/0.2.0.dev3.md). Does not reuse
+`0.2.0.dev1` or `0.2.0.dev2`.
+
+## [0.2.0.dev2] — V0.2.0 Phase 1 tool controller
+
+Issue #54 (parent #47): shared bounded read-only tool controller with
+explicit `none` / `json` / `native` protocols, allowlisted registry,
+strict arguments, cumulative call/tool/token/time/result bounds,
+duplicate detection, cancellation, final-response reserve, and
+fail-closed protocol mismatch. Review follow-up clamps each request
+`max_tokens` to the trusted model output cap, caller cap, remaining
+cumulative budget and context cap, accounts
+missing usage with the sent cap, reserves final capacity before tools,
+rechecks cancellation and deadlines around completions and handlers,
+includes native schemas in the input estimate, rejects explicit
+protocols with an empty registry, and treats malformed JSON tool
+envelopes as failures. The OpenAI-compatible adapter can
+serialize tool messages when the controller opts in; default parse
+still rejects `finish_reason=tool_calls`. Live and mock `oar review`
+stay single-shot. Native mode is not enabled. JSON review fallback is
+not enabled. #56 telemetry, #48 skills and #37 profiles are not in
+this package. Matching
+[acceptance guide](docs/acceptance/0.2.0.dev2.md). Live gateway and
+OneDev contracts are not claimed. Does not allocate `0.1.0.devN`.
+
 ## [0.2.0.dev1] — V0.2.0 Phase 0 capability probe
 
 Probe `--output` uses exclusive create after the existing preflight so a

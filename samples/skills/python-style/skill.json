@@ -1,0 +1,18 @@
+{
+  "id": "python-style",
+  "description": "Synthetic Python style checks",
+  "tags": ["python", "style"],
+  "match": {
+    "paths": ["*.py"],
+    "imports": []
+  },
+  "references": [
+    {
+      "id": "naming",
+      "path": "references/naming.md",
+      "required": true,
+      "description": "Naming examples"
+    }
+  ],
+  "rule_ids": ["syn-style"]
+}

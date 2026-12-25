@@ -99,3 +99,41 @@ are never included. Public `public_dict()` views stay allowlisted and lean.
 
 Version endpoints alone may accept bare version text or a JSON string;
 all other OneDev APIs keep the strict JSON contract.
+
+## LLM interaction observability (#56)
+
+Review diagnostics stay on stderr. The stdout review report is unchanged.
+
+- Default: concise `review_progress` / `review_call` / `review_usage` lines.
+- `--debug`: per-call fields for alias, protocol, counters, latency,
+  finish reason, validation, context base/cap/effective, output reserve,
+  margin, estimated category tokens, remaining budget, reported usage
+  and cumulative totals. Existing `--debug` traceback chains remain.
+- Estimates, gateway-reported usage and unknown values stay distinct.
+  Missing or malformed usage is `unknown`, never a fabricated zero.
+  Reasoning and cache token subsets are reported separately and are not
+  added to totals. Failed or unknown calls are accounted conservatively.
+- `--debug --show-reasoning` may display gateway-returned reasoning only
+  on a trusted interactive terminal. CI and non-TTY runs suppress it.
+- Raw reasoning, prompts and tool payloads are never persisted or
+  published. Secrets and terminal controls are redacted/sanitized.
+- `--capability-evidence PATH` consumes a sanitized #30 probe report
+  for the profile-resolved model alias (CLI / `OAR_MODEL` / profile
+  default / config default). When the flag is omitted, review loads
+  `models.<alias>.capability_evidence` if configured. A report for a
+  different alias fails closed. An invalid CLI override does not fall
+  back to the configured path. Unknown capability stays unknown. No
+  extra LLM calls. No streaming.
+- Debug `est_instructions` includes trusted profile and instruction
+  text. Debug `est_skills` counts supplied #48 skill content, including
+  skills selected by the active profile. Those bytes also count toward
+  the prompt budget.
+
+See [llm-gateway.md](llm-gateway.md) and [review-engine.md](review-engine.md).
+
+Coverage diagnostics (#75) expose the structured `coverage_reason`
+and limitation count (never limitation text), finish reason, and
+bounded diff/prompt/context/output limit evidence where available, so
+model-declared incomplete, diff truncation, input/tool budget and
+output-length truncation are distinguishable without raw source,
+secrets or reasoning.

@@ -16,6 +16,7 @@ validators in the review engine (OAR-07) are replaced at integration.
 
 
 import json
+import re
 from oar.compat import dataclass
 from enum import Enum
 from pathlib import Path
@@ -25,6 +26,14 @@ from oar.diagnostics import (
     ExecutionStatus,
     parse_execution_status,
     trusted_text,
+)
+from oar.suggestions import (
+    MAX_PROPOSED_CONTENT_CHARS,
+    KnowledgeSuggestion,
+    SuggestionError,
+    assign_finding_ids,
+    parse_knowledge_suggestions,
+    validate_related_findings,
 )
 
 # ---------------------------------------------------------------------------
@@ -38,12 +47,32 @@ MAX_RESULT_BYTES = 1_000_000
 # Finding / suggestion text bounds (reject, never silently truncate).
 MAX_SUMMARY_CHARS = 2_000
 MAX_EVIDENCE_CHARS = 8_000
-MAX_PROPOSED_TEXT_CHARS = 8_000
-MAX_RATIONALE_CHARS = 2_000
+MAX_PROPOSED_TEXT_CHARS = MAX_PROPOSED_CONTENT_CHARS
 MAX_FINDINGS = 500
-MAX_KNOWLEDGE_SUGGESTIONS = 100
 MAX_PATH_CHARS = 512
 MAX_FINDING_ID_CHARS = 128
+MAX_FINDING_RULE_IDS = 32
+MAX_COVERAGE_OMITTED = 32
+MAX_COVERAGE_LIMITATIONS = 8
+MAX_COVERAGE_LIMITATION_CHARS = 200
+# #75 structured coverage reasons (model_* + engine; see reviewer).
+COVERAGE_REASONS = frozenset(
+    {
+        "model_supplied_diff_unreadable",
+        "model_supplied_diff_apparently_truncated",
+        "model_mandatory_context_missing",
+        "model_unable_to_review_all_supplied_diff",
+        "model_other",
+        "diff_truncated",
+        "diff_evidence_incomplete",
+        "input_budget",
+        "mandatory_context_incomplete",
+        "tool_budget",
+        "output_length",
+        "unspecified",
+    }
+)
+_RULE_ID_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")  # #77
 
 
 class Verdict(str, Enum):
@@ -68,8 +97,6 @@ class Severity(str, Enum):
 REQUIRED_SEVERITIES = frozenset({Severity.WARNING, Severity.REQUIRED})
 SUGGESTION_SEVERITIES = frozenset({Severity.INFO, Severity.SUGGESTION})
 
-KNOWLEDGE_ACTIONS = frozenset({"add", "update", "remove"})
-
 # Allowed top-level keys for schema v1 (unknown keys rejected).
 _TOP_KEYS = frozenset(
     {
@@ -84,7 +111,7 @@ _TOP_KEYS = frozenset(
     }
 )
 _COVERAGE_KEYS = frozenset(
-    {"mandatory_complete", "truncated", "omitted", "detail"}
+    {"mandatory_complete", "truncated", "omitted", "detail", "reason", "limitations"}
 )
 _FINDING_KEYS = frozenset(
     {
@@ -95,19 +122,9 @@ _FINDING_KEYS = frozenset(
         "path",
         "start_line",
         "end_line",
+        "rule_ids",
     }
 )
-_KNOWLEDGE_KEYS = frozenset(
-    {
-        "action",
-        "target",
-        "proposed_text",
-        "rationale",
-        "related_finding",
-    }
-)
-
-
 class ValidationError(ValueError):
     """Invalid review result.
 
@@ -164,21 +181,31 @@ class Coverage:
     truncated: bool = False
     omitted: Tuple[str, ...] = ()
     detail: str = ""
+    # #75 additive optional fields; empty values omitted on serialize
+    # so legacy payloads stay byte-stable.
+    reason: str = ""
+    limitations: Tuple[str, ...] = ()
 
     def implies_incomplete(self) -> bool:
         return (
             not self.mandatory_complete
             or self.truncated
             or bool(self.omitted)
+            or bool(self.reason)
         )
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        out = {
             "mandatory_complete": self.mandatory_complete,
             "truncated": self.truncated,
             "omitted": list(self.omitted),
             "detail": self.detail,
         }
+        if self.reason:
+            out["reason"] = self.reason
+        if self.limitations:
+            out["limitations"] = list(self.limitations)
+        return out
 
 
 @dataclass(frozen=True)
@@ -192,6 +219,7 @@ class Finding:
     id: str = ""
     start_line: Optional[int] = None
     end_line: Optional[int] = None
+    rule_ids: Tuple[str, ...] = ()
 
     def to_dict(self) -> Dict[str, Any]:
         out: Dict[str, Any] = {
@@ -206,30 +234,8 @@ class Finding:
             out["start_line"] = self.start_line
         if self.end_line is not None:
             out["end_line"] = self.end_line
-        return out
-
-
-@dataclass(frozen=True)
-class KnowledgeSuggestion:
-    """Structured knowledge change proposal (human maintenance only)."""
-
-    action: str
-    target: str
-    proposed_text: str = ""
-    rationale: str = ""
-    related_finding: str = ""
-
-    def to_dict(self) -> Dict[str, Any]:
-        out: Dict[str, Any] = {
-            "action": self.action,
-            "target": self.target,
-        }
-        if self.proposed_text:
-            out["proposed_text"] = self.proposed_text
-        if self.rationale:
-            out["rationale"] = self.rationale
-        if self.related_finding:
-            out["related_finding"] = self.related_finding
+        if self.rule_ids:
+            out["rule_ids"] = list(self.rule_ids)
         return out
 
 
@@ -452,8 +458,8 @@ def _parse_coverage(raw: object) -> Coverage:
     )
     truncated = _require_bool(obj["truncated"], field_path="coverage.truncated")
     omitted_raw = obj.get("omitted", [])
-    if not isinstance(omitted_raw, list):
-        raise ValidationError("must be an array", path="coverage.omitted")
+    if not isinstance(omitted_raw, list) or len(omitted_raw) > MAX_COVERAGE_OMITTED:
+        raise ValidationError("must be a bounded array", path="coverage.omitted")
     omitted: List[str] = []
     for i, item in enumerate(omitted_raw):
         omitted.append(
@@ -466,11 +472,39 @@ def _parse_coverage(raw: object) -> Coverage:
     detail = _optional_str(
         obj, "detail", field_path="coverage.detail", max_chars=500
     )
+    reason = _optional_str(
+        obj, "reason", field_path="coverage.reason", max_chars=64
+    )
+    if reason and reason not in COVERAGE_REASONS:
+        raise ValidationError("unknown coverage reason", path="coverage.reason")
+    limitations_raw = obj.get("limitations", [])
+    if (
+        not isinstance(limitations_raw, list)
+        or len(limitations_raw) > MAX_COVERAGE_LIMITATIONS
+    ):
+        raise ValidationError(
+            "must be a bounded array", path="coverage.limitations"
+        )
+    limitations = []
+    for i, item in enumerate(limitations_raw):
+        text = _require_str(
+            item,
+            field_path="coverage.limitations[{0}]".format(i),
+            max_chars=MAX_COVERAGE_LIMITATION_CHARS,
+        )
+        if any(ord(c) < 0x20 or ord(c) == 0x7F for c in text):
+            raise ValidationError(
+                "must not contain control characters",
+                path="coverage.limitations[{0}]".format(i),
+            )
+        limitations.append(text)
     return Coverage(
         mandatory_complete=mandatory,
         truncated=truncated,
         omitted=tuple(omitted),
         detail=detail,
+        reason=reason,
+        limitations=tuple(limitations),
     )
 
 
@@ -543,6 +577,38 @@ def _parse_finding(raw: object, *, index: int) -> Finding:
             "end_line must be >= start_line", path=f"{path_prefix}.end_line"
         )
 
+    rule_ids: Tuple[str, ...] = ()
+    if "rule_ids" in obj:
+        raw_rules = obj["rule_ids"]
+        if not isinstance(raw_rules, list):
+            raise ValidationError(
+                "must be an array", path=f"{path_prefix}.rule_ids"
+            )
+        if len(raw_rules) > MAX_FINDING_RULE_IDS:
+            raise ValidationError(
+                f"exceeds {MAX_FINDING_RULE_IDS} rule ids",
+                path=f"{path_prefix}.rule_ids",
+            )
+        parsed_rules: List[str] = []
+        seen_rules: Set[str] = set()
+        for i, rule_id in enumerate(raw_rules):
+            field_path = f"{path_prefix}.rule_ids[{i}]"
+            if not isinstance(rule_id, str) or _RULE_ID_RE.fullmatch(rule_id) is None:
+                raise ValidationError(
+                    "invalid rule id",
+                    path=field_path,
+                    trusted_detail=(
+                        f"type={type(rule_id).__name__}"
+                        if not isinstance(rule_id, str)
+                        else f"value_len={len(rule_id)}"
+                    ),
+                )
+            if rule_id.lower() in seen_rules:
+                raise ValidationError("duplicate rule id", path=field_path)
+            seen_rules.add(rule_id.lower())
+            parsed_rules.append(rule_id)
+        rule_ids = tuple(parsed_rules)
+
     return Finding(
         id=finding_id,
         severity=severity,
@@ -551,68 +617,15 @@ def _parse_finding(raw: object, *, index: int) -> Finding:
         path=path,
         start_line=start_line,
         end_line=end_line,
+        rule_ids=rule_ids,
     )
 
 
-def _parse_knowledge(raw: object, *, index: int) -> KnowledgeSuggestion:
-    path_prefix = f"knowledge_suggestions[{index}]"
-    obj = _require_mapping(raw, field_path=path_prefix)
-    _unknown_keys(obj, _KNOWLEDGE_KEYS, field_path=path_prefix)
-    for required in ("action", "target"):
-        if required not in obj:
-            raise ValidationError(
-                f"missing required field {required}",
-                path=path_prefix,
-            )
-    action = _require_str(
-        obj["action"], field_path=f"{path_prefix}.action", max_chars=32
-    )
-    if action not in KNOWLEDGE_ACTIONS:
-        raise ValidationError(
-            "invalid knowledge action",
-            path=f"{path_prefix}.action",
-        )
-    target = _require_str(
-        obj["target"],
-        field_path=f"{path_prefix}.target",
-        max_chars=MAX_PATH_CHARS,
-    )
-    # Knowledge targets are repository- or knowledge-root relative paths.
-    validate_repo_relative_path(target, field_path=f"{path_prefix}.target")
-    proposed = _optional_str(
-        obj,
-        "proposed_text",
-        field_path=f"{path_prefix}.proposed_text",
-        max_chars=MAX_PROPOSED_TEXT_CHARS,
-    )
-    if action in {"add", "update"} and not proposed.strip():
-        raise ValidationError(
-            "proposed_text required for add/update",
-            path=f"{path_prefix}.proposed_text",
-        )
-    if action == "remove" and proposed.strip():
-        raise ValidationError(
-            "proposed_text must be empty for remove",
-            path=f"{path_prefix}.proposed_text",
-        )
-    rationale = _optional_str(
-        obj,
-        "rationale",
-        field_path=f"{path_prefix}.rationale",
-        max_chars=MAX_RATIONALE_CHARS,
-    )
-    related = _optional_str(
-        obj,
-        "related_finding",
-        field_path=f"{path_prefix}.related_finding",
-        max_chars=MAX_FINDING_ID_CHARS,
-    )
-    return KnowledgeSuggestion(
-        action=action,
-        target=target,
-        proposed_text=proposed,
-        rationale=rationale,
-        related_finding=related.strip() if related else "",
+def _suggestion_error(exc: SuggestionError) -> ValidationError:
+    return ValidationError(
+        exc.message,
+        path=exc.path,
+        trusted_detail=exc.trusted_detail,
     )
 
 
@@ -702,40 +715,22 @@ def parse_review_result(payload: object) -> ReviewResult:
         _parse_finding(item, index=i) for i, item in enumerate(findings_raw)
     )
 
-    # Duplicate finding ids are rejected so memory can key on them later.
-    seen_ids: Set[str] = set()
-    for i, finding in enumerate(findings):
-        if not finding.id:
-            continue
-        if finding.id in seen_ids:
-            raise ValidationError(
-                "duplicate finding id",
-                path=f"findings[{i}].id",
-            )
-        seen_ids.add(finding.id)
+    try:
+        findings = assign_finding_ids(findings)
+    except SuggestionError as exc:
+        raise ValidationError(
+            "duplicate finding id",
+            path=exc.path or "findings",
+        )
 
     suggestions_raw = obj.get("knowledge_suggestions", [])
-    if not isinstance(suggestions_raw, list):
-        raise ValidationError("must be an array", path="knowledge_suggestions")
-    if len(suggestions_raw) > MAX_KNOWLEDGE_SUGGESTIONS:
-        raise ValidationError(
-            f"exceeds {MAX_KNOWLEDGE_SUGGESTIONS} suggestions",
-            path="knowledge_suggestions",
+    try:
+        suggestions = parse_knowledge_suggestions(suggestions_raw)
+        validate_related_findings(
+            suggestions, [finding.id for finding in findings]
         )
-    suggestions = tuple(
-        _parse_knowledge(item, index=i)
-        for i, item in enumerate(suggestions_raw)
-    )
-    finding_ids = {f.id for f in findings if f.id}
-    for i, suggestion in enumerate(suggestions):
-        if (
-            suggestion.related_finding
-            and suggestion.related_finding not in finding_ids
-        ):
-            raise ValidationError(
-                "related_finding does not match any finding id",
-                path=f"knowledge_suggestions[{i}].related_finding",
-            )
+    except SuggestionError as exc:
+        raise _suggestion_error(exc)
 
     # COMPLETED requires verified mandatory coverage (architecture / ADR-012).
     if execution_status is ExecutionStatus.COMPLETED:
@@ -748,6 +743,11 @@ def parse_review_result(payload: object) -> ReviewResult:
             raise ValidationError(
                 "COMPLETED forbids omitted mandatory context",
                 path="coverage.omitted",
+            )
+        if coverage.reason:
+            raise ValidationError(
+                "COMPLETED forbids a coverage reason",
+                path="coverage.reason",
             )
 
     expected = expected_verdict(execution_status, findings, coverage)
@@ -906,11 +906,14 @@ def build_fixture_payload(name: str) -> Union[Dict[str, Any], str]:
             ],
             "knowledge_suggestions": [
                 {
+                    "id": "KS1",
                     "action": "update",
-                    "target": "knowledge/style.md",
-                    "proposed_text": "Prefer descriptive helper names.",
-                    "rationale": "Aligns with finding F1.",
-                    "related_finding": "F1",
+                    "target": "python-style",
+                    "related_findings": ["F1"],
+                    "title": "釐清輔助函式命名規則",
+                    "proposed_content": "Prefer descriptive helper names.",
+                    "rationale": "對應發現項 F1。",
+                    "rule_ids": ["syn-style"],
                 }
             ],
         }
@@ -1032,7 +1035,9 @@ def console_summary(result: ReviewResult) -> str:
             "coverage "
             f"mandatory_complete={result.coverage.mandatory_complete} "
             f"truncated={result.coverage.truncated} "
-            f"omitted={len(result.coverage.omitted)}"
+            f"omitted={len(result.coverage.omitted)} "
+            f"reason={result.coverage.reason or '-'} "
+            f"limitations={len(result.coverage.limitations)}"
         ),
         f"empty_completed={result.is_empty_completed()}",
     ]

@@ -369,6 +369,35 @@ def is_target_onedev_version(value: Any) -> bool:
     return len(parts) >= 2 and parts[0] == "16" and parts[1] == "5"
 
 
+def parse_onedev_version_tuple(value: Any) -> Optional[Tuple[int, int, int]]:
+    """Parse a OneDev version into ``(major, minor, patch)`` or ``None``."""
+    if not is_version_string(value):
+        return None
+    text = str(value).strip()
+    core = text.split("-", 1)[0]
+    parts = core.split(".")
+    nums = []  # type: List[int]
+    for part in parts[:3]:
+        if not part.isdigit():
+            return None
+        nums.append(int(part))
+    while len(nums) < 3:
+        nums.append(0)
+    return (nums[0], nums[1], nums[2])
+
+
+def version_has_code_comment_crud_source(value: Any) -> bool:
+    """True when tagged-source evidence places Code Comment CRUD at 16.8.0+.
+
+    This is a local version-family check from upstream tags. It is **not** a
+    verified live host contract.
+    """
+    parsed = parse_onedev_version_tuple(value)
+    if parsed is None:
+        return False
+    return parsed >= (16, 8, 0)
+
+
 def require_int_id(value: Any, *, stage: str, path: str, field: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         if isinstance(value, str) and value.isdigit():
@@ -855,6 +884,33 @@ class OneDevClient:
             stage="onedev_server_version",
         )
 
+    def read_server_version(self) -> str:
+        """Read a parseable server version from known version endpoints.
+
+        Tries the 16.5.8 path, then the 17.x help path. Does not claim a
+        live contract. Raises the last OneDevError if neither path works.
+        """
+        last_error = None  # type: Optional[OneDevError]
+        for path in (VERSION_PATH_16_5, VERSION_PATH_17):
+            try:
+                value = self.request(
+                    "GET",
+                    path,
+                    expect_version=True,
+                    stage="onedev_server_version",
+                )
+            except OneDevError as exc:
+                last_error = exc
+                continue
+            if is_version_string(value):
+                return str(value).strip()
+        if last_error is not None:
+            raise last_error
+        raise OneDevError(
+            "Unable to read a parseable OneDev server version",
+            stage="onedev_server_version",
+        )
+
     def probe_version_endpoints(self) -> Dict[str, Any]:
         """Try 16.5.8 and 17.x version paths; record allowlisted outcomes.
 
@@ -1248,6 +1304,203 @@ class OneDevClient:
                 stage="onedev_pr_comment_update",
                 path="/pull-request-comments/{commentId}",
             )
+
+    def get_pull_request_code_comments(self, request_id: int) -> List[Dict[str, Any]]:
+        """List PR code comments using the tagged 16.8.0 REST path.
+
+        ``GET /pulls/{requestId}/code-comments``. Not present on tagged
+        16.5.8. Live support is unverified until a human probe.
+        """
+        if (
+            isinstance(request_id, bool)
+            or not isinstance(request_id, int)
+            or request_id <= 0
+        ):
+            raise OneDevError(
+                "Malformed requestId: expected positive int id",
+                stage="onedev_pr_code_comments",
+                path="/pulls/{requestId}/code-comments",
+            )
+        value = self.request(
+            "GET",
+            "/pulls/{0}/code-comments".format(request_id),
+            stage="onedev_pr_code_comments",
+        )
+        if not isinstance(value, list):
+            raise OneDevError(
+                "Unexpected code comments payload",
+                stage="onedev_pr_code_comments",
+                path="/pulls/{requestId}/code-comments",
+            )
+        rows = []  # type: List[Dict[str, Any]]
+        for item in value:
+            if not isinstance(item, dict):
+                raise OneDevError(
+                    "Malformed code comment row",
+                    stage="onedev_pr_code_comments",
+                    path="/pulls/{requestId}/code-comments",
+                )
+            rows.append(item)
+        return rows
+
+    def create_code_comment(
+        self,
+        *,
+        project_id: int,
+        content: str,
+        commit_hash: str,
+        path: str,
+        from_row: int,
+        to_row: int,
+        old_commit_hash: str,
+        new_commit_hash: str,
+        pull_request_id: int,
+        from_column: int = 0,
+        to_column: int = -1,
+        tab_width: int = 1,
+    ) -> int:
+        """Create a code comment using the tagged 16.8.0 REST contract.
+
+        ``POST /code-comments`` with ``projectId``, ``content``, ``mark`` and
+        ``compareContext``. The authenticated session supplies the user;
+        this body does not include ``userId``. Live receipts and UI
+        placement remain unverified until a human probe.
+        """
+        if (
+            isinstance(project_id, bool)
+            or not isinstance(project_id, int)
+            or project_id <= 0
+        ):
+            raise OneDevError(
+                "Malformed projectId: expected positive int id",
+                stage="onedev_code_comment_create",
+                path="/code-comments",
+            )
+        if (
+            isinstance(pull_request_id, bool)
+            or not isinstance(pull_request_id, int)
+            or pull_request_id <= 0
+        ):
+            raise OneDevError(
+                "Malformed pullRequestId: expected positive int id",
+                stage="onedev_code_comment_create",
+                path="/code-comments",
+            )
+        if not isinstance(content, str) or not content.strip():
+            raise OneDevError(
+                "Code comment content must be non-empty text",
+                stage="onedev_code_comment_create",
+                path="/code-comments",
+            )
+        if not is_git_sha(commit_hash) or not is_git_sha(new_commit_hash):
+            raise OneDevError(
+                "Code comment commits must be full hashes",
+                stage="onedev_code_comment_create",
+                path="/code-comments",
+            )
+        if not (
+            is_git_sha(old_commit_hash)
+            or old_commit_hash == ("0" * 40)
+        ):
+            raise OneDevError(
+                "compareContext.oldCommitHash must be a full hash",
+                stage="onedev_code_comment_create",
+                path="/code-comments",
+            )
+        if not isinstance(path, str) or not path or path.startswith("/") or ".." in path.split("/"):
+            raise OneDevError(
+                "Code comment path must be a repository-relative path",
+                stage="onedev_code_comment_create",
+                path="/code-comments",
+            )
+        for name, number in (
+            ("from_row", from_row),
+            ("to_row", to_row),
+            ("from_column", from_column),
+            ("to_column", to_column),
+            ("tab_width", tab_width),
+        ):
+            if isinstance(number, bool) or not isinstance(number, int):
+                raise OneDevError(
+                    "Malformed {0}: expected int".format(name),
+                    stage="onedev_code_comment_create",
+                    path="/code-comments",
+                )
+        if from_row < 0 or to_row < from_row or tab_width <= 0:
+            raise OneDevError(
+                "Code comment range is invalid",
+                stage="onedev_code_comment_create",
+                path="/code-comments",
+            )
+        body = {
+            "projectId": project_id,
+            "content": content,
+            "mark": {
+                "commitHash": commit_hash,
+                "path": path,
+                "range": {
+                    "fromRow": from_row,
+                    "fromColumn": from_column,
+                    "toRow": to_row,
+                    "toColumn": to_column,
+                    "tabWidth": tab_width,
+                },
+            },
+            "compareContext": {
+                "oldCommitHash": old_commit_hash,
+                "newCommitHash": new_commit_hash,
+                "pullRequestId": pull_request_id,
+            },
+        }
+        value = self.request(
+            "POST",
+            "/code-comments",
+            body=body,
+            stage="onedev_code_comment_create",
+        )
+        return require_int_id(
+            value,
+            stage="onedev_code_comment_create",
+            path="/code-comments",
+            field="comment_id",
+        )
+
+    def get_code_comment(self, comment_id: int) -> Dict[str, Any]:
+        """Read one code comment by id (16.5.8 GET; also present on 16.8.0)."""
+        if (
+            isinstance(comment_id, bool)
+            or not isinstance(comment_id, int)
+            or comment_id <= 0
+        ):
+            raise OneDevError(
+                "Malformed commentId: expected positive int id",
+                stage="onedev_code_comment_get",
+                path="/code-comments/{commentId}",
+            )
+        value = self.request(
+            "GET",
+            "/code-comments/{0}".format(comment_id),
+            stage="onedev_code_comment_get",
+        )
+        if not isinstance(value, dict):
+            raise OneDevError(
+                "Unexpected code comment payload",
+                stage="onedev_code_comment_get",
+                path="/code-comments/{commentId}",
+            )
+        got = require_int_id(
+            value.get("id"),
+            stage="onedev_code_comment_get",
+            path="/code-comments/{commentId}",
+            field="id",
+        )
+        if got != comment_id:
+            raise OneDevError(
+                "Code comment id mismatch",
+                stage="onedev_code_comment_get",
+                path="/code-comments/{commentId}",
+            )
+        return value
 
     def get_pull_request_comment(self, comment_id: int) -> Dict[str, Any]:
         value = self.request(

@@ -154,8 +154,9 @@ class RejectionTest(unittest.TestCase):
             '"execution_status":"COMPLETED","verdict":"NO_FINDINGS",'
             '"summary":"x",'
             '"coverage":{"mandatory_complete":true,"truncated":false},'
-            '"findings":[],"knowledge_suggestions":[{"action":"add",'
-            '"target":"a.md","proposed_text":NaN}]}'
+            '"findings":[],"knowledge_suggestions":[{"id":"KS1","action":"add",'
+            '"target":"new-skill","related_findings":[],"title":"t",'
+            '"proposed_content":NaN,"rationale":"r"}]}'
         )
         with self.assertRaises(ValidationError) as ctx:
             parse_review_result_json(raw)
@@ -267,19 +268,31 @@ class RejectionTest(unittest.TestCase):
         payload = build_fixture_payload("changes-suggested")
         assert isinstance(payload, dict)
         payload = copy.deepcopy(payload)
-        payload["knowledge_suggestions"][0]["related_finding"] = "missing"
+        payload["knowledge_suggestions"][0]["related_findings"] = ["missing"]
         with self.assertRaises(ValidationError):
             parse_review_result(payload)
 
-    def test_knowledge_remove_rejects_proposed_text(self) -> None:
+    def test_knowledge_remove_rejects_proposed_content(self) -> None:
         payload = _valid_completed()
         payload["knowledge_suggestions"] = [
             {
+                "id": "KS-RM",
                 "action": "remove",
-                "target": "knowledge/old.md",
-                "proposed_text": "should be empty",
+                "target": "python-style",
+                "related_findings": [],
+                "title": "移除過時規則",
+                "proposed_content": "should be empty",
+                "rationale": "不再適用。",
             }
         ]
+        with self.assertRaises(ValidationError):
+            parse_review_result(payload)
+
+    def test_knowledge_path_target_rejected(self) -> None:
+        payload = build_fixture_payload("changes-suggested")
+        assert isinstance(payload, dict)
+        payload = copy.deepcopy(payload)
+        payload["knowledge_suggestions"][0]["target"] = "knowledge/style.md"
         with self.assertRaises(ValidationError):
             parse_review_result(payload)
 

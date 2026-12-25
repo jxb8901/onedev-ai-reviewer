@@ -103,6 +103,8 @@ STAGES = (
 EXTRA_PUBLIC_KEYS = frozenset(
     {
         "git_exit_code",
+        "classification",
+        "command",
         "method",
         "path",
         "terminated_for_budget",
@@ -140,6 +142,14 @@ EXTRA_PUBLIC_KEYS = frozenset(
         "timeout_kind",
         "retries",
         # Validate-stage diagnostics (no raw model bodies / diffs).
+        "coverage_reason",
+        "coverage_limitation_count",
+        "tool_reason",
+        "diff_bytes",
+        "changed_path_count",
+        "prompt_bytes",
+        "max_output_tokens",
+        "sent_max_tokens",
         "validation_kind",
         "rule",
         "field_path",
@@ -149,6 +159,10 @@ EXTRA_PUBLIC_KEYS = frozenset(
         "actual_shape",
         "extra_key_count",
         "missing_key_count",
+        # Bounded recovery (#79) attempt counters/labels only.
+        "recovery_attempts",
+        "recovery_retries",
+        "recovery_reason",
     }
 )
 EXTRA_TRUSTED_KEYS = EXTRA_PUBLIC_KEYS | frozenset(
@@ -156,6 +170,8 @@ EXTRA_TRUSTED_KEYS = EXTRA_PUBLIC_KEYS | frozenset(
         "argv",
         "repo_path",
         "stderr",
+        "remote",
+        "ref",
         "message",
         "cause",
         "cause_type",
@@ -618,6 +634,9 @@ class CoverageInfo:
     truncated: bool = False
     omitted: Tuple[str, ...] = ()
     detail: str = ""
+    # #75 structured reason code + limitation count (never raw text).
+    reason: str = ""
+    limitation_count: int = 0
 
     def public_dict(
         self,
@@ -635,6 +654,10 @@ class CoverageInfo:
             "detail": safe_message(
                 self.detail, secrets_list=secrets_list, prompts=prompts, limit=120
             ),
+            "reason": safe_message(
+                self.reason, secrets_list=secrets_list, prompts=prompts, limit=64
+            ),
+            "limitation_count": int(self.limitation_count or 0),
         }
 
     def implies_incomplete(self) -> bool:
@@ -642,6 +665,7 @@ class CoverageInfo:
             not self.mandatory_complete
             or self.truncated
             or bool(self.omitted)
+            or bool(self.reason)
         )
 
 
@@ -847,6 +871,12 @@ class DiagnosticReport:
             f"truncated={cov['truncated']},"
             f"omitted={len(cov['omitted'])}"
         )
+        if cov.get("reason"):
+            parts.append("coverage_reason={0}".format(cov["reason"]))
+        if cov.get("limitation_count"):
+            parts.append(
+                "coverage_limitations={0}".format(cov["limitation_count"])
+            )
         failed_recs = [
             s for s in self.stages if s.status is not ExecutionStatus.COMPLETED
         ]
@@ -887,6 +917,13 @@ class DiagnosticReport:
                 trusted=False,
             )
             for key in (
+                "coverage_reason",
+                "coverage_limitation_count",
+                "tool_reason",
+                "finish_reason",
+                "classification",
+                "command",
+                "git_exit_code",
                 "bound_kind",
                 "bound_name",
                 "actual_bytes",

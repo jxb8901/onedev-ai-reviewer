@@ -10,6 +10,7 @@ from pathlib import Path
 
 from oar.cli import main
 from oar.llm import LLMTimeoutError, MockLLMClient
+from oar.publisher import AmbiguousPublishError, DefinitePublishError
 from oar.diagnostics import ExecutionStatus as DiagStatus
 from oar.diagnostics import exit_code_for
 from oar.reviewer import (
@@ -163,11 +164,42 @@ class ReviewEngineTests(unittest.TestCase):
         )
         report = engine.run(make_input(), model="qwen", publish=True)
         self.assertIs(report.status, ExecutionStatus.FAILED)
-        self.assertIs(report.verdict, Verdict.UNDETERMINED)
+        self.assertIs(report.verdict, Verdict.NO_FINDINGS)
+        self.assertEqual(report.publication_outcome, "failed")
         self.assertFalse(report.published)
         self.assertIsNotNone(report.error)
         assert report.error is not None
         self.assertIsInstance(report.error.__cause__, RuntimeError)
+
+    def test_ambiguous_summary_publish_preserves_verdict(self) -> None:
+        engine = ReviewEngine(
+            MockLLMClient(content=result_json([FINDING])),
+            publisher=RecordingPublisher(
+                error=AmbiguousPublishError("unknown", marker="oar-marker")
+            ),
+            sha_provider=StaticShas(),
+        )
+        report = engine.run(make_input(), model="qwen", publish=True)
+        self.assertIs(report.status, ExecutionStatus.FAILED)
+        self.assertIs(report.verdict, Verdict.CHANGES_REQUIRED)
+        self.assertEqual(report.publication_outcome, "ambiguous")
+        self.assertFalse(report.published)
+        rendered = report.render_result()
+        self.assertIn("verdict: CHANGES_REQUIRED", rendered)
+        self.assertIn("publication_outcome: ambiguous", rendered)
+
+    def test_definite_summary_publish_preserves_verdict(self) -> None:
+        engine = ReviewEngine(
+            MockLLMClient(content=result_json([FINDING])),
+            publisher=RecordingPublisher(
+                error=DefinitePublishError("rejected", marker="oar-marker")
+            ),
+            sha_provider=StaticShas(),
+        )
+        report = engine.run(make_input(), model="qwen", publish=True)
+        self.assertIs(report.status, ExecutionStatus.FAILED)
+        self.assertIs(report.verdict, Verdict.CHANGES_REQUIRED)
+        self.assertEqual(report.publication_outcome, "failed")
 
     def test_llm_timeout_diagnostics_expose_timeout_and_elapsed(self) -> None:
         err = LLMTimeoutError(
@@ -376,7 +408,11 @@ class ReviewEngineTests(unittest.TestCase):
 
         class Oversized:
             def load(self, review: ReviewInput) -> Tuple[KnowledgeItem, ...]:
-                return (KnowledgeItem("big.md", "x" * (128 * 1024 + 1)),)
+                return (
+                    KnowledgeItem(
+                        "big.md", "x" * (128 * 1024 + 1), mandatory=True
+                    ),
+                )
 
         report = ReviewEngine(
             MockLLMClient(content=result_json()), knowledge=Oversized()
@@ -411,18 +447,26 @@ class ReviewCliTests(unittest.TestCase):
         ]
 
     def test_cli_mock_dry_run_and_publish_fails_closed(self) -> None:
+        import contextlib
+        import io
+
         with tempfile.TemporaryDirectory() as tmp:
             diff_file = Path(tmp) / "diff.patch"
             diff_file.write_text(DIFF)
-            self.assertEqual(main(self._args(diff_file)), 0)
-            # Explicit publish, but no OAR-09 publisher configured.
-            self.assertEqual(main(self._args(diff_file, "--publish")), 2)  # FAILED
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(main(self._args(diff_file)), 0)
+                # Explicit publish, but no OAR-09 publisher configured.
+                self.assertEqual(main(self._args(diff_file, "--publish")), 2)  # FAILED
 
     def test_cli_unknown_model_exit_2(self) -> None:
+        import contextlib
+        import io
+
         with tempfile.TemporaryDirectory() as tmp:
             diff_file = Path(tmp) / "diff.patch"
             diff_file.write_text(DIFF)
-            self.assertEqual(main(self._args(diff_file, "--model", "nope")), 2)
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(main(self._args(diff_file, "--model", "nope")), 2)
 
     def test_cli_validation_failure_exposes_rule_diagnostics(self) -> None:
         import contextlib
@@ -667,7 +711,8 @@ class ReviewP1RegressionTests(unittest.TestCase):
         class ManyItems:
             def load(self, review):
                 return tuple(
-                    KnowledgeItem(f"k{i}.md", "x") for i in range(65)
+                    KnowledgeItem(f"k{i}.md", "x", mandatory=True)
+                    for i in range(65)
                 )
 
         report = ReviewEngine(

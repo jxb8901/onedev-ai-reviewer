@@ -19,8 +19,9 @@ Model selection precedence, highest first:
 
 1. explicit CLI selection (``--model``)
 2. ``OAR_MODEL`` environment variable
-3. ``default_model`` in the config file
-4. built-in default (``qwen``)
+3. selected profile ``default_model`` (#37)
+4. ``default_model`` in the config file
+5. built-in default (``qwen``)
 
 An explicitly selected (CLI or env) alias that is unknown or disabled is a
 hard error: there is no silent fallback to another model. The same holds
@@ -71,8 +72,40 @@ _SECRET_KEYS = frozenset(
     }
 )
 _TOP_KEYS = frozenset(
-    {"version", "default_model", "models", "knowledge", "tls", "repository"}
+    {
+        "version",
+        "default_model",
+        "models",
+        "knowledge",
+        "skills",
+        "tls",
+        "repository",
+        "review",
+        "profiles",
+        "publication",
+    }
 )
+_PUBLICATION_KEYS = frozenset({"inline_comments"})
+_INLINE_COMMENT_KEYS = frozenset(
+    {"enabled", "max_comments", "verified_contract"}
+)
+_VERIFIED_CONTRACT_KEYS = frozenset({"server", "version"})
+DEFAULT_INLINE_MAX_COMMENTS = 20
+MAX_INLINE_MAX_COMMENTS = 100
+_INLINE_SERVER_MAX_CHARS = 512
+_INLINE_VERSION_RE = re.compile(
+    r"^[0-9]+(\.[0-9]+){1,3}([.-][A-Za-z0-9._+-]+)?$"
+)
+_REVIEW_KEYS = frozenset({"instructions_file", "default_profile", "recovery"})
+_RECOVERY_KEYS = frozenset({"enabled", "max_retries"})
+# #79 hard bound: trusted config may lower the allowance, never raise it
+# past this ceiling. One allowance is shared across transport and
+# validation failures; there is no per-layer multiplication.
+MAX_RECOVERY_RETRIES = 3
+DEFAULT_RECOVERY_MAX_RETRIES = 1
+_PROFILES_KEYS = frozenset({"root", "default", "projects"})
+_PROFILE_ID_RE = re.compile(r"^[a-z][a-z0-9_-]{0,63}$")
+_MAX_PROFILE_PROJECTS = 256
 _REPOSITORY_KEYS = frozenset(
     {"root", "allow_fetch", "remote", "git_executable", "projects"}
 )
@@ -89,6 +122,7 @@ _MODEL_KEYS = frozenset(
         "max_output_tokens",
         "safety_margin_ratio",
         "timeout_seconds",
+        "capability_evidence",
     }
 )
 _KNOWLEDGE_KEYS = frozenset(
@@ -103,6 +137,17 @@ _KNOWLEDGE_KEYS = frozenset(
         "reasoning_reserve_tokens",
     }
 )
+_SKILLS_KEYS = frozenset(
+    {
+        "roots",
+        "mandatory",
+        "optional",
+        "match_optional",
+        "max_file_bytes",
+        "max_total_bytes",
+    }
+)
+_SKILL_ID_RE = re.compile(r"^[a-z][a-z0-9_-]{0,63}$")
 _TLS_KEYS = frozenset({"onedev", "llm"})
 # Defaults aligned with oar.knowledge / oar.reviewer bounds.
 _DEFAULT_MAX_FILE_BYTES = 64 * 1024
@@ -134,6 +179,7 @@ class ModelConfig:
     max_output_tokens: Optional[int] = _DEFAULT_MAX_OUTPUT_TOKENS
     safety_margin_ratio: float = _DEFAULT_SAFETY_MARGIN_RATIO
     timeout_seconds: float = 60.0
+    capability_evidence: Optional[str] = None
 
     @property
     def context_length(self):
@@ -173,6 +219,7 @@ class ModelConfig:
             "max_output_tokens": self.max_output_tokens,
             "safety_margin_ratio": self.safety_margin_ratio,
             "timeout_seconds": self.timeout_seconds,
+            "capability_evidence": self.capability_evidence,
         }
 
 
@@ -259,6 +306,32 @@ class KnowledgeConfig:
 
 
 @dataclass(frozen=True)
+class SkillsConfig:
+    """Trusted skill roots and IDs (#48). Later #37 profiles select these."""
+
+    roots: Tuple[str, ...] = ()
+    mandatory: Tuple[str, ...] = ()
+    optional: Tuple[str, ...] = ()
+    match_optional: bool = True
+    max_file_bytes: int = _DEFAULT_MAX_FILE_BYTES
+    max_total_bytes: int = _DEFAULT_MAX_TOTAL_BYTES
+
+    def redacted_summary(self) -> Dict[str, object]:
+        return {
+            "roots": list(self.roots),
+            "mandatory": list(self.mandatory),
+            "optional": list(self.optional),
+            "match_optional": self.match_optional,
+            "max_file_bytes": self.max_file_bytes,
+            "max_total_bytes": self.max_total_bytes,
+        }
+
+    @property
+    def configured(self) -> bool:
+        return bool(self.roots)
+
+
+@dataclass(frozen=True)
 class RepositoryConfig:
     """Trusted Git repository root / fetch policy (#33).
 
@@ -291,12 +364,164 @@ class RepositoryConfig:
 
 
 @dataclass(frozen=True)
+class RecoveryConfig:
+    """Trusted bounded review recovery settings (#79).
+
+    Enabled by default with one extra attempt. ``max_retries`` counts
+    extra attempts (not total attempts) and is hard-bounded by
+    :data:`MAX_RECOVERY_RETRIES` however it is constructed, so PR
+    content, profiles and model output can never widen it. Disabled
+    (or ``max_retries=0``) preserves the single-attempt behaviour.
+    """
+
+    enabled: bool = True
+    max_retries: int = DEFAULT_RECOVERY_MAX_RETRIES
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.enabled, bool):
+            raise ConfigError("review.recovery.enabled: must be a boolean")
+        if (
+            isinstance(self.max_retries, bool)
+            or not isinstance(self.max_retries, int)
+            or not 0 <= self.max_retries <= MAX_RECOVERY_RETRIES
+        ):
+            raise ConfigError(
+                "review.recovery.max_retries: must be an integer in "
+                "0..{0}".format(MAX_RECOVERY_RETRIES)
+            )
+
+    @property
+    def allowance(self) -> int:
+        """Extra attempts actually permitted (0 when disabled)."""
+        return self.max_retries if self.enabled else 0
+
+    def redacted_summary(self) -> Dict[str, object]:
+        return {"enabled": self.enabled, "max_retries": self.max_retries}
+
+
+@dataclass(frozen=True)
+class ReviewConfig:
+    """Trusted review instruction settings (#37). No language selector."""
+
+    instructions_file: Optional[str] = None
+    default_profile: Optional[str] = None
+    recovery: RecoveryConfig = field(default_factory=RecoveryConfig)
+
+    def redacted_summary(self) -> Dict[str, object]:
+        return {
+            "instructions_file": self.instructions_file,
+            "default_profile": self.default_profile,
+            "recovery": self.recovery.redacted_summary(),
+        }
+
+
+@dataclass(frozen=True)
+class ProfilesConfig:
+    """Trusted profile root and project mapping (#37)."""
+
+    root: Optional[str] = None
+    default: Optional[str] = None
+    projects: Mapping[str, str] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "projects", MappingProxyType(dict(self.projects))
+        )
+
+    def redacted_summary(self) -> Dict[str, object]:
+        return {
+            "root": self.root,
+            "default": self.default,
+            "project_mappings": len(self.projects),
+        }
+
+
+def normalize_inline_server(value: object, *, recorded: bool = False) -> str:
+    """Return a comparable origin for a trusted OneDev base URL.
+
+    ``recorded=True`` rejects path, query and fragment instead of stripping
+    them. Malformed URLs, including invalid ports and IPv6, return empty.
+    """
+    if not isinstance(value, str):
+        return ""
+    text = value.strip()
+    if not text or len(text) > _INLINE_SERVER_MAX_CHARS:
+        return ""
+    try:
+        parsed = urlsplit(text)
+        port = parsed.port
+    except ValueError:
+        return ""
+    if parsed.scheme not in ("https", "http") or not parsed.netloc:
+        return ""
+    if parsed.username or parsed.password:
+        return ""
+    if recorded and (
+        parsed.path not in ("", "/") or parsed.query or parsed.fragment
+    ):
+        return ""
+    host = parsed.hostname or ""
+    if not host:
+        return ""
+    default_port = 443 if parsed.scheme == "https" else 80
+    if port is None or port == default_port:
+        netloc = host.lower()
+    else:
+        netloc = "{0}:{1}".format(host.lower(), port)
+    return "{0}://{1}".format(parsed.scheme.lower(), netloc)
+
+
+@dataclass(frozen=True)
+class VerifiedInlineContract:
+    """Operator-recorded live Code Comment contract for one server/version."""
+
+    server: str
+    version: str
+
+    def redacted_summary(self) -> Dict[str, object]:
+        return {"server": self.server, "version": self.version}
+
+
+@dataclass(frozen=True)
+class InlineCommentsConfig:
+    """Trusted native inline-comment publication settings (#43)."""
+
+    enabled: bool = False
+    max_comments: int = DEFAULT_INLINE_MAX_COMMENTS
+    verified_contract: Optional[VerifiedInlineContract] = None
+
+    def redacted_summary(self) -> Dict[str, object]:
+        contract = None
+        if self.verified_contract is not None:
+            contract = self.verified_contract.redacted_summary()
+        return {
+            "enabled": self.enabled,
+            "max_comments": self.max_comments,
+            "verified_contract": contract,
+        }
+
+
+@dataclass(frozen=True)
+class PublicationConfig:
+    inline_comments: InlineCommentsConfig = field(
+        default_factory=InlineCommentsConfig
+    )
+
+    def redacted_summary(self) -> Dict[str, object]:
+        return {"inline_comments": self.inline_comments.redacted_summary()}
+
+
+@dataclass(frozen=True)
 class Config:
     models: Mapping[str, ModelConfig]
     default_model: Optional[str] = None
     knowledge: KnowledgeConfig = KnowledgeConfig()
+    skills: SkillsConfig = SkillsConfig()
     tls: ServiceTlsConfig = ServiceTlsConfig()
     repository: RepositoryConfig = RepositoryConfig()
+    review: ReviewConfig = ReviewConfig()
+    profiles: ProfilesConfig = ProfilesConfig()
+    publication: PublicationConfig = field(default_factory=PublicationConfig)
     source: str = "built-in defaults"
 
     def __post_init__(self) -> None:
@@ -307,8 +532,12 @@ class Config:
             "source": self.source,
             "default_model": self.default_model,
             "knowledge": self.knowledge.redacted_summary(),
+            "skills": self.skills.redacted_summary(),
             "tls": self.tls.redacted_summary(),
             "repository": self.repository.redacted_summary(),
+            "review": self.review.redacted_summary(),
+            "profiles": self.profiles.redacted_summary(),
+            "publication": self.publication.redacted_summary(),
             "models": {
                 alias: model.redacted_summary()
                 for alias, model in sorted(self.models.items())
@@ -337,7 +566,7 @@ def builtin_config() -> Config:
     }
     knowledge = KnowledgeConfig()
     _cross_validate_unified_budgets(models, knowledge)
-    return Config(models=models, knowledge=knowledge)
+    return Config(models=models, knowledge=knowledge, skills=SkillsConfig())
 
 
 def unified_reserve_for(model, knowledge):
@@ -527,6 +756,11 @@ def _parse_model(alias: str, raw: object) -> ModelConfig:
             )
         )
 
+    capability_evidence = _parse_optional_path(
+        raw.get("capability_evidence"),
+        "{0}.capability_evidence".format(where),
+    )
+
     if context is not None and max_context is not None and max_context < context:
         raise ConfigError(
             "{0}.max_context_length: must be >= context_length".format(where)
@@ -557,6 +791,7 @@ def _parse_model(alias: str, raw: object) -> ModelConfig:
         max_output_tokens=max_output,
         safety_margin_ratio=float(ratio),
         timeout_seconds=float(timeout),
+        capability_evidence=capability_evidence,
     )
 
 
@@ -657,6 +892,109 @@ def _parse_knowledge(raw: object) -> KnowledgeConfig:
     )
 
 
+def _parse_skill_id_list(raw: object, where: str) -> Tuple[str, ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, list) or not all(isinstance(p, str) for p in raw):
+        raise ConfigError(f"{where}: must be an array of strings")
+    if len(raw) > 64:
+        raise ConfigError(f"{where}: exceeds 64 entries")
+    seen = set()  # type: Set[str]
+    out = []  # type: List[str]
+    for skill_id in raw:
+        if not _SKILL_ID_RE.fullmatch(skill_id):
+            raise ConfigError(
+                f"{where}: each id must match [a-z][a-z0-9_-]{{0,63}}"
+            )
+        if skill_id in seen:
+            raise ConfigError(f"{where}: duplicate id {skill_id!r}")
+        seen.add(skill_id)
+        out.append(skill_id)
+    return tuple(out)
+
+
+def _parse_skill_roots(raw: object, where: str) -> Tuple[str, ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, list) or not all(isinstance(p, str) for p in raw):
+        raise ConfigError(f"{where}: must be an array of path strings")
+    if len(raw) > 8:
+        raise ConfigError(f"{where}: exceeds 8 roots")
+    out = []  # type: List[str]
+    seen = set()  # type: Set[str]
+    for root in raw:
+        if (
+            not root.strip()
+            or len(root) > 4096
+            or any(ord(c) < 0x20 for c in root)
+        ):
+            raise ConfigError(f"{where}: each root must be a non-empty path string")
+        if root in seen:
+            raise ConfigError(f"{where}: duplicate root")
+        seen.add(root)
+        out.append(root)
+    return tuple(out)
+
+
+def _parse_skills(raw: object) -> SkillsConfig:
+    where = "skills"
+    if raw is None:
+        return SkillsConfig()
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{where}: must be an object")
+    _check_unknown(set(raw), _SKILLS_KEYS, where)
+    roots = _parse_skill_roots(raw.get("roots"), f"{where}.roots")
+    mandatory = _parse_skill_id_list(raw.get("mandatory"), f"{where}.mandatory")
+    optional = _parse_skill_id_list(raw.get("optional"), f"{where}.optional")
+    overlap = set(mandatory) & set(optional)
+    if overlap:
+        raise ConfigError(
+            "{0}: skill id listed as both mandatory and optional: {1}".format(
+                where, ", ".join(sorted(overlap))
+            )
+        )
+    match_optional = raw.get("match_optional", True)
+    if type(match_optional) is not bool:
+        raise ConfigError(f"{where}.match_optional: must be a boolean")
+
+    def bound_int(key: str, default: int, *, lo: int, hi: int) -> int:
+        value = raw.get(key, default)
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, int)
+            or not lo <= value <= hi
+        ):
+            raise ConfigError(
+                f"{where}.{key}: must be an integer in {lo}..{hi}"
+            )
+        return value
+
+    max_file = bound_int(
+        "max_file_bytes", _DEFAULT_MAX_FILE_BYTES, lo=1, hi=_DEFAULT_MAX_TOTAL_BYTES
+    )
+    max_total = bound_int(
+        "max_total_bytes", _DEFAULT_MAX_TOTAL_BYTES, lo=1, hi=_DEFAULT_MAX_TOTAL_BYTES
+    )
+    if max_file > max_total:
+        raise ConfigError(
+            f"{where}.max_file_bytes: must not exceed max_total_bytes"
+        )
+    if not roots and (mandatory or optional):
+        raise ConfigError(
+            "{0}.roots: required when mandatory or optional skill IDs are set".format(
+                where
+            )
+        )
+    return SkillsConfig(
+        roots=roots,
+        mandatory=mandatory,
+        optional=optional,
+        match_optional=match_optional,
+        max_file_bytes=max_file,
+        max_total_bytes=max_total,
+    )
+
+
 def _parse_repository(raw: object) -> RepositoryConfig:
     if raw is None:
         return RepositoryConfig()
@@ -712,6 +1050,185 @@ def _parse_repository(raw: object) -> RepositoryConfig:
     )
 
 
+def _parse_optional_path(raw: object, where: str) -> Optional[str]:
+    if raw is None:
+        return None
+    if (
+        not isinstance(raw, str)
+        or not raw.strip()
+        or len(raw) > 4096
+        or any(ord(c) < 0x20 or ord(c) == 0x7F for c in raw)
+    ):
+        raise ConfigError(
+            "{0}: must be a non-empty path string or null".format(where)
+        )
+    return raw.strip()
+
+
+def _parse_profile_id(raw: object, where: str) -> Optional[str]:
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or not _PROFILE_ID_RE.fullmatch(raw):
+        raise ConfigError("{0}: must be a profile id or null".format(where))
+    return raw
+
+
+def _parse_publication(raw: object) -> PublicationConfig:
+    where = "publication"
+    if raw is None:
+        return PublicationConfig()
+    if not isinstance(raw, dict):
+        raise ConfigError("{0}: must be an object or null".format(where))
+    _check_unknown(set(raw), _PUBLICATION_KEYS, where)
+    inline_raw = raw.get("inline_comments")
+    if inline_raw is None:
+        return PublicationConfig()
+    inline_where = "publication.inline_comments"
+    if not isinstance(inline_raw, dict):
+        raise ConfigError("{0}: must be an object or null".format(inline_where))
+    _check_unknown(set(inline_raw), _INLINE_COMMENT_KEYS, inline_where)
+    enabled = inline_raw.get("enabled", False)
+    if not isinstance(enabled, bool):
+        raise ConfigError("{0}.enabled: must be a boolean".format(inline_where))
+    max_comments = inline_raw.get("max_comments", DEFAULT_INLINE_MAX_COMMENTS)
+    if (
+        isinstance(max_comments, bool)
+        or not isinstance(max_comments, int)
+        or max_comments < 1
+        or max_comments > MAX_INLINE_MAX_COMMENTS
+    ):
+        raise ConfigError(
+            "{0}.max_comments: must be an integer in 1..{1}".format(
+                inline_where, MAX_INLINE_MAX_COMMENTS
+            )
+        )
+    contract = _parse_verified_inline_contract(
+        inline_raw.get("verified_contract"),
+        "{0}.verified_contract".format(inline_where),
+    )
+    return PublicationConfig(
+        inline_comments=InlineCommentsConfig(
+            enabled=enabled,
+            max_comments=max_comments,
+            verified_contract=contract,
+        )
+    )
+
+
+def _parse_verified_inline_contract(
+    raw: object, where: str
+) -> Optional[VerifiedInlineContract]:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ConfigError("{0}: must be an object or null".format(where))
+    _check_unknown(set(raw), _VERIFIED_CONTRACT_KEYS, where)
+    server = raw.get("server")
+    version = raw.get("version")
+    origin = normalize_inline_server(server, recorded=True)
+    if not origin:
+        raise ConfigError(
+            "{0}.server: must be an http(s) origin without credentials, "
+            "path, query or fragment".format(where)
+        )
+    if not isinstance(version, str) or not _INLINE_VERSION_RE.fullmatch(
+        version.strip()
+    ):
+        raise ConfigError(
+            "{0}.version: must be a parseable server version".format(where)
+        )
+    return VerifiedInlineContract(server=origin, version=version.strip())
+
+
+def _parse_recovery(raw: object) -> RecoveryConfig:
+    where = "review.recovery"
+    if raw is None:
+        return RecoveryConfig()
+    if not isinstance(raw, dict):
+        raise ConfigError("{0}: must be an object or null".format(where))
+    _check_unknown(set(raw), _RECOVERY_KEYS, where)
+    enabled = raw.get("enabled", True)
+    if not isinstance(enabled, bool):
+        raise ConfigError("{0}.enabled: must be a boolean".format(where))
+    max_retries = raw.get("max_retries", DEFAULT_RECOVERY_MAX_RETRIES)
+    if (
+        isinstance(max_retries, bool)
+        or not isinstance(max_retries, int)
+        or not 0 <= max_retries <= MAX_RECOVERY_RETRIES
+    ):
+        raise ConfigError(
+            "{0}.max_retries: must be an integer in 0..{1}".format(
+                where, MAX_RECOVERY_RETRIES
+            )
+        )
+    return RecoveryConfig(enabled=enabled, max_retries=max_retries)
+
+
+def _parse_review(raw: object) -> ReviewConfig:
+    where = "review"
+    if raw is None:
+        return ReviewConfig()
+    if not isinstance(raw, dict):
+        raise ConfigError("{0}: must be an object or null".format(where))
+    _check_unknown(set(raw), _REVIEW_KEYS, where)
+    return ReviewConfig(
+        instructions_file=_parse_optional_path(
+            raw.get("instructions_file"), "{0}.instructions_file".format(where)
+        ),
+        default_profile=_parse_profile_id(
+            raw.get("default_profile"), "{0}.default_profile".format(where)
+        ),
+        recovery=_parse_recovery(raw.get("recovery")),
+    )
+
+
+def _parse_profiles(raw: object) -> ProfilesConfig:
+    where = "profiles"
+    if raw is None:
+        return ProfilesConfig()
+    if not isinstance(raw, dict):
+        raise ConfigError("{0}: must be an object or null".format(where))
+    _check_unknown(set(raw), _PROFILES_KEYS, where)
+    root = _parse_optional_path(raw.get("root"), "{0}.root".format(where))
+    default = _parse_profile_id(raw.get("default"), "{0}.default".format(where))
+    projects_raw = raw.get("projects", {})
+    if projects_raw is None:
+        projects_raw = {}
+    if not isinstance(projects_raw, dict):
+        raise ConfigError("{0}.projects: must be an object".format(where))
+    if len(projects_raw) > _MAX_PROFILE_PROJECTS:
+        raise ConfigError(
+            "{0}.projects: exceeds {1} entries".format(
+                where, _MAX_PROFILE_PROJECTS
+            )
+        )
+    projects = {}  # type: Dict[str, str]
+    for key, value in projects_raw.items():
+        if (
+            not isinstance(key, str)
+            or not key.strip()
+            or len(key) > 512
+            or any(ord(c) < 0x20 or ord(c) == 0x7F for c in key)
+        ):
+            raise ConfigError(
+                "{0}.projects: keys must be project paths".format(where)
+            )
+        profile_id = _parse_profile_id(
+            value, "{0}.projects[{1!r}]".format(where, key)
+        )
+        if profile_id is None:
+            raise ConfigError(
+                "{0}.projects[{1!r}]: must be a profile id".format(where, key)
+            )
+        projects[key] = profile_id
+    if (default is not None or projects) and root is None:
+        raise ConfigError(
+            "{0}.root: required when a default profile or project mapping "
+            "is set".format(where)
+        )
+    return ProfilesConfig(root=root, default=default, projects=projects)
+
+
 def _parse_tls(raw: object) -> ServiceTlsConfig:
     where = "tls"
     if raw is None:
@@ -762,15 +1279,35 @@ def parse_config(raw: object, *, source: str) -> Config:
         raise ConfigError("config.models: must be a non-empty object")
     models = {alias: _parse_model(alias, entry) for alias, entry in raw_models.items()}
     knowledge = _parse_knowledge(raw.get("knowledge"))
+    skills = _parse_skills(raw.get("skills"))
     tls = _parse_tls(raw.get("tls"))
     repository = _parse_repository(raw.get("repository"))
+    review = _parse_review(raw.get("review"))
+    profiles = _parse_profiles(raw.get("profiles"))
+    publication = _parse_publication(raw.get("publication"))
+    if review.default_profile is not None and profiles.root is None:
+        raise ConfigError(
+            "profiles.root: required when review.default_profile is set"
+        )
+    if (
+        review.default_profile is not None
+        and profiles.default is not None
+        and review.default_profile != profiles.default
+    ):
+        raise ConfigError(
+            "review.default_profile and profiles.default conflict"
+        )
     _cross_validate_unified_budgets(models, knowledge)
     return Config(
         models=models,
         default_model=default_model,
         knowledge=knowledge,
+        skills=skills,
         tls=tls,
         repository=repository,
+        review=review,
+        profiles=profiles,
+        publication=publication,
         source=source,
     )
 
@@ -868,18 +1405,61 @@ def _reject_json_constant(name: str) -> object:
     raise ConfigError(f"nonstandard JSON constant {name} is not allowed")
 
 
+def config_directory(config):
+    # type: (Config) -> Optional[Path]
+    """Directory of the loaded config.json, or None for built-in defaults."""
+    source = config.source
+    if not source or source == "built-in defaults":
+        return None
+    return Path(source).parent
+
+
+def resolve_configured_capability_evidence_path(config, alias):
+    # type: (Config, str) -> Optional[Path]
+    """Resolve the configured evidence path for one alias.
+
+    Relative paths resolve against the config.json directory, not cwd.
+    Absolute paths are returned unchanged. There is no directory scan
+    and no fallback to another alias.
+    """
+    model = config.models.get(alias)
+    if model is None:
+        return None
+    raw = model.capability_evidence
+    if raw is None:
+        return None
+    path = Path(raw)
+    if path.is_absolute():
+        return path
+    base = config_directory(config)
+    if base is None:
+        raise ConfigError(
+            "models.{0}.capability_evidence: relative path requires a "
+            "config file directory".format(alias)
+        )
+    return base / path
+
+
 def resolve_model(
     config: Config,
     *,
     explicit: Optional[str] = None,
     environ: Optional[Mapping[str, str]] = None,
+    profile_default: Optional[str] = None,
 ) -> SelectedModel:
-    """Resolve alias by precedence; unknown/disabled never falls back."""
+    """Resolve alias by precedence; unknown/disabled never falls back.
+
+    Precedence: explicit CLI > OAR_MODEL > profile default > config
+    default_model > built-in default. Architecture also names a project
+    default; that is expressed by the selected project profile.
+    """
     env = os.environ if environ is None else environ
     if explicit is not None:
         alias, source = explicit, "explicit"
     elif ENV_MODEL in env:
         alias, source = env[ENV_MODEL], "environment"
+    elif profile_default is not None:
+        alias, source = profile_default, "profile-default"
     elif config.default_model is not None:
         alias, source = config.default_model, "config-default"
     else:

@@ -1,6 +1,6 @@
 # Review presentation design
 
-Status: approved; #57 supersedes the V0.1.0 bilingual presentation from #36. #37 remains V0.2.0. Not a claim of implemented language configuration support.
+Status: approved; #57 supersedes the V0.1.0 bilingual presentation from #36. #37 P0 profiles and trusted instructions are implemented on this V0.2.0 package; custom templates remain deferred. Not a claim of implemented language configuration support.
 
 ## V0.1.0 (#57)
 
@@ -8,9 +8,17 @@ All human-facing reviews use Traditional Chinese only. No language configuration
 
 Synthetic example: `oar review --project group/example --pr-number 7 --publish`.
 
+## V0.2.0 (#49)
+
+Finding presentation and knowledge suggestion headings, labels and
+action display labels are fixed Traditional Chinese. Schema keys,
+action enums, IDs, paths, code and literal excerpts stay unchanged.
+There is no language configuration, CLI selector or extra LLM call.
+See [suggestions.md](suggestions.md).
+
 ## V0.2.0 (#37)
 
-Optional `review.instructions_file` and `publication.template_file` default to null; project profiles integrate with knowledge selection. Explicit trusted paths, bounded UTF-8 reads, documented deterministic precedence; PR content cannot control them. Additional instructions cannot override immutable safety/schema requirements and count toward prompt budget. Templates support only allowlisted placeholders: `{{verdict}}`, `{{summary}}`, `{{findings}}`, `{{findings_count}}`, `{{model}}`, `{{duration}}`, `{{token_usage}}`, `{{source_sha}}`, `{{target_sha}}`, `{{coverage}}`. No executable expressions, loops, includes or third-party engine. Reject unknown placeholders and invalid/oversized files. Mandatory advisory notice, attribution, coverage, omission disclosure and marker cannot be suppressed. Escape and redact report-derived values; preserve size bounds and fail-closed publication guards.
+Optional `review.instructions_file` defaults to null; project profiles integrate with the current knowledge layout. Explicit trusted paths, bounded UTF-8 reads, documented deterministic precedence; PR content cannot control them. Additional instructions cannot override immutable safety/schema requirements or the fixed Traditional Chinese locale instruction, and they count toward prompt budget. Custom templates (`publication.template_file`) remain deferred; when implemented they must keep the Traditional Chinese publication contract, allowlisted placeholders only, and mandatory advisory notice, attribution, coverage, omission disclosure and marker. See [profiles.md](profiles.md).
 
 ## Acceptance
 

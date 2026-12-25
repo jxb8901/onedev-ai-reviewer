@@ -39,7 +39,10 @@ A response is a success only when **all** of these hold:
 
 - HTTP status is 2xx (redirects are errors, never followed);
 - `finish_reason` is exactly `stop` — `length` is truncated, and
-  `content_filter`, `tool_calls` or any unknown reason is an error;
+  `content_filter`, `tool_calls` or any unknown reason is an error
+  on the single-shot path. The controller may opt in to
+  `tool_calls` only for an explicit native tool request (#54/#55);
+  default review does not opt in;
 - content is non-empty;
 - the actual model and request ID are present — they are never
   fabricated from the request;
@@ -124,7 +127,10 @@ oar doctor --debug         # trusted local traceback chains (redacted)
 The LLM check sends **one** synthetic ping and uses a bounded model-aware
 `max_tokens` budget: `min(2048, configured max_output_tokens)` (not a
 hardcoded 16). Length/`finish_reason=length` fails closed with no
-retry/fallback; review-engine budgets are unchanged. Doctor output reports
+retry/fallback in the doctor probe; the review engine's bounded #79
+recovery (transient HTTP 429/5xx and eligible validation failures,
+one shared allowance, cumulative budgets) is documented in
+[review-engine.md](review-engine.md) and does not apply to probes. Doctor output reports
 effective `request_max_tokens`, actual model, finish reason, and usage
 when supplied. Transport/parse failures include trusted local diagnostics
 (endpoint/method/status/TLS, redacted cause chain; optional `--debug`
@@ -197,3 +203,43 @@ no `/models`) together with OneDev identity, Git diff, and publisher
 (#33). Claiming enterprise completion / response fields / real PR write
 success remains **#13 manual acceptance**; synthetic HTTP/Git E2E proves
 CLI wiring only.
+
+## Tool controller adapter support (#54)
+
+The same non-streaming adapter can serialize optional `tools` /
+`tool_choice` and assistant/`tool` continuation messages when the
+controller requests them. Default `complete()` still omits tools and
+still treats `finish_reason=tool_calls` as failure. Default review
+does not send tools. Explicit json/native review may. See
+[tools.md](tools.md).
+
+## Non-streaming observability (#56)
+
+The adapter remains non-streaming (`stream: false`). Usage is optional.
+When present, prompt/completion/total fields must be valid; missing
+fields stay unknown. Optional `reasoning_tokens` and `cached_tokens`
+subsets are recorded separately and are not added to totals.
+
+Review CLI:
+
+```sh
+oar review --mode mock ... --diff-complete
+oar review --mode mock ... --diff-complete --debug
+oar review --mode mock ... --diff-complete --debug --show-reasoning
+oar review ... --capability-evidence /path/to/sanitized-capability.json
+oar review --config /etc/oar/config.json ...
+```
+
+Default progress and usage go to stderr. `--show-reasoning` requires
+`--debug` and a trusted interactive terminal. Capability evidence is
+operator-supplied #30 output for the resolved model alias. After alias
+resolution, review uses CLI `--capability-evidence` if given, otherwise
+`models.<alias>.capability_evidence` from trusted config, otherwise
+absent. Relative configured paths resolve against the config file
+directory. An invalid CLI override does not fall back to config.
+Review never probes the gateway and never mutates configuration. A
+report whose alias does not match that resolved alias fails closed.
+Live `json` / `native` still require verified evidence for that
+protocol. Live alias usage, reasoning and continuation remain
+unverified until a human records probe results. See
+[configuration.md](configuration.md).

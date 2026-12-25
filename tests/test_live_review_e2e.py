@@ -214,6 +214,9 @@ def _write_config(
     max_output_tokens=16000,
     allow_fetch=True,
     repository_root=None,
+    inline_enabled=False,
+    inline_max_comments=20,
+    verified_contract=None,
 ):
     raw = {
         "version": 1,
@@ -247,6 +250,13 @@ def _write_config(
                 "safety_margin_ratio": 0.15,
                 "timeout_seconds": 30,
             },
+        },
+        "publication": {
+            "inline_comments": {
+                "enabled": bool(inline_enabled),
+                "max_comments": inline_max_comments,
+                "verified_contract": verified_contract,
+            }
         },
     }
     path.write_text(json.dumps(raw), encoding="utf-8")
@@ -497,7 +507,7 @@ class LiveReviewCliE2ETests(unittest.TestCase):
             "review_text: zh-TW Chinese only",
             err,
         )
-        self.assertEqual(len(me_calls), 1)
+        self.assertGreaterEqual(len(me_calls), 2)
         self.assertEqual(len(comment_bodies), 1)
         self.assertEqual(len(llm_calls), 1)
         self.assertEqual(comment_bodies[0]["requestId"], 77)
@@ -522,12 +532,17 @@ class LiveReviewCliE2ETests(unittest.TestCase):
                     (req.get_method().upper(), full[idx + len(marker) :])
                 )
         me_idx = paths.index(("GET", "/users/me"))
+        last_me_idx = max(
+            i for i, item in enumerate(paths) if item == ("GET", "/users/me")
+        )
         final_pr_idx = max(
             i for i, item in enumerate(paths) if item == ("GET", "/pulls/77")
         )
         post_idx = paths.index(("POST", "/pull-request-comments"))
         self.assertLess(me_idx, final_pr_idx)
         self.assertLess(final_pr_idx, post_idx)
+        self.assertLess(last_me_idx, post_idx)
+        self.assertEqual(paths[post_idx - 1][0], "GET")
         content = comment_bodies[0]["content"]
         # Markdown escaping may backslash punctuation in attribution cells.
         self.assertIn("synthetic", content)
@@ -543,6 +558,49 @@ class LiveReviewCliE2ETests(unittest.TestCase):
         self.assertIn("僅供參考", content)
         self.assertIn("諮詢結論", content)
         self.assertNotIn("| Field | Value |", content)
+
+    def test_publish_includes_verified_blob_navigation(self):
+        router = _onedev_router(self.fixture)
+        comment_bodies = []
+
+        def comment_handler(request, timeout=None):
+            raw = request.data
+            if isinstance(raw, bytes):
+                body = json.loads(raw.decode("utf-8"))
+            else:
+                body = json.loads(raw)
+            comment_bodies.append(body)
+            return FakeResponse(json.dumps(556).encode("utf-8"))
+
+        router.add("POST", "/pull-request-comments", comment_handler)
+        finding = {
+            "severity": "major",
+            "path": "app.py",
+            "line": 1,
+            "message": "Synthetic defect.",
+            "evidence": "print('feature')",
+        }
+        adapters, llm_calls, _ = self._adapters(
+            router,
+            lambda request: _llm_payload(
+                content=_review_json(findings=[finding])
+            ),
+        )
+        code, out, err = self._run_cli(
+            self._base_args() + ["--publish"], adapters
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len(llm_calls), 1)
+        self.assertEqual(len(comment_bodies), 1)
+        content = comment_bodies[0]["content"]
+        self.assertIn(
+            "/group/name/~files/" + self.fixture.source + "/app.py",
+            content,
+        )
+        self.assertIn("https://onedev.example.invalid/", content)
+        self.assertIn("position=source-1.", content)
+        self.assertIn("來源推導連結，尚未實機驗證", content)
+        self.assertNotIn("javascript:", content)
 
     def test_users_me_before_stale_check_advances_source_zero_post(self):
         # Identity lookup must precede final freshness; advancing the
@@ -866,6 +924,8 @@ class LiveReviewCliE2ETests(unittest.TestCase):
         self.assertEqual(code, 2, err)
         self.assertIn("status: FAILED", out)
         self.assertIn("published: false", out)
+        self.assertIn("verdict: NO_FINDINGS", out)
+        self.assertIn("publication_outcome: ambiguous", out)
         self.assertEqual(len(attempts), 1)
 
     def test_redaction_keeps_secrets_out(self):
@@ -1044,6 +1104,352 @@ class LiveReviewCliE2ETests(unittest.TestCase):
         self.assertIn("published: false", out)
         self.assertIn("stale_check", err)
         self.assertEqual(comment_calls, [])
+
+    def test_configured_capability_evidence_auto_selected_for_live_aliases(self):
+        raw = json.loads(self.config_path.read_text(encoding="utf-8"))
+        for alias in ("qwen", "deepseek"):
+            evidence = Path(self._tmpdir.name) / (alias + "-capability.json")
+            evidence.write_text(
+                json.dumps(
+                    {
+                        "kind": "capability_probe",
+                        "alias": alias,
+                        "selected_protocol": "none",
+                        "matrix": {
+                            "short_completion": "verified_supported",
+                            "native_tools": "unknown",
+                            "json_fallback": "verified_supported",
+                            "reasoning_field": "present",
+                            "reasoning_continuation": "unknown",
+                            "reasoning_continuation_native": "unknown",
+                            "reasoning_continuation_json": "unknown",
+                            "usage": "verified_supported",
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            raw["models"][alias]["capability_evidence"] = evidence.name
+        self.config_path.write_text(json.dumps(raw), encoding="utf-8")
+        for alias in ("qwen", "deepseek"):
+            with self.subTest(alias=alias):
+                router = _onedev_router(self.fixture)
+                adapters, llm_calls, _ = self._adapters(
+                    router, lambda request: _llm_payload()
+                )
+                code, out, err = self._run_cli(
+                    self._base_args(alias) + ["--debug"], adapters
+                )
+                self.assertEqual(code, 0, err)
+                self.assertIn("status: COMPLETED", out)
+                self.assertIn("review_capability:", err)
+                self.assertIn("alias={0}".format(alias), err)
+                self.assertIn("source=probe", err)
+                self.assertEqual(len(llm_calls), 1)
+
+    def _write_json_profile_config(self, *, with_evidence):
+        profiles = Path(self._tmpdir.name) / "profiles"
+        profiles.mkdir(exist_ok=True)
+        (profiles / "java-service.json").write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "id": "java-service",
+                    "tool_protocol": "json",
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        skill_root = REPO_ROOT / "samples" / "skills"
+        raw = json.loads(self.config_path.read_text(encoding="utf-8"))
+        raw["skills"] = {
+            "roots": [str(skill_root)],
+            "mandatory": ["always-on"],
+            "optional": ["python-style"],
+            "match_optional": True,
+        }
+        raw["profiles"] = {
+            "root": str(profiles),
+            "default": "java-service",
+        }
+        if with_evidence:
+            for alias in ("qwen", "deepseek"):
+                evidence = Path(self._tmpdir.name) / (alias + "-json-capability.json")
+                evidence.write_text(
+                    json.dumps(
+                        {
+                            "kind": "capability_probe",
+                            "alias": alias,
+                            "selected_protocol": "json_fallback",
+                            "matrix": {
+                                "short_completion": "verified_supported",
+                                "native_tools": "unknown",
+                                "json_fallback": "verified_supported",
+                                "reasoning_field": "present",
+                                "reasoning_continuation": "unknown",
+                                "reasoning_continuation_native": "unknown",
+                                "reasoning_continuation_json": "unknown",
+                                "usage": "verified_supported",
+                            },
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                raw["models"][alias]["capability_evidence"] = evidence.name
+        else:
+            for alias in ("qwen", "deepseek"):
+                raw["models"][alias].pop("capability_evidence", None)
+        self.config_path.write_text(json.dumps(raw), encoding="utf-8")
+
+    def test_configured_evidence_enables_live_json_retrieval_for_both_aliases(self):
+        self._write_json_profile_config(with_evidence=True)
+        tool_request = json.dumps(
+            {"name": "get_skill", "arguments": {"skill_id": "python-style"}}
+        )
+        for alias in ("qwen", "deepseek"):
+            with self.subTest(alias=alias):
+                comment_calls = []
+
+                def comment_handler(request, timeout=None):
+                    comment_calls.append(request)
+                    return FakeResponse(json.dumps(901).encode("utf-8"))
+
+                router = _onedev_router(self.fixture)
+                router.add("POST", "/pull-request-comments", comment_handler)
+                llm_calls_holder = []
+
+                def payload_factory(request):
+                    if len(llm_calls_holder) == 1:
+                        return _llm_payload(tool_request)
+                    body = json.loads(request.data.decode("utf-8"))
+                    serialized = json.dumps(body)
+                    if "python-style" not in serialized:
+                        raise AssertionError(
+                            "second live JSON call missing tool result"
+                        )
+                    if '"tools"' in serialized:
+                        raise AssertionError(
+                            "JSON protocol must not send native tools"
+                        )
+                    return _llm_payload()
+
+                adapters, llm_calls, _ = self._adapters(router, payload_factory)
+                llm_calls_holder = llm_calls
+                args = self._base_args(alias) + ["--debug"]
+                self.assertNotIn("--capability-evidence", args)
+                code, out, err = self._run_cli(args, adapters)
+                self.assertEqual(code, 0, err)
+                self.assertIn("status: COMPLETED", out)
+                self.assertIn("published: false", out)
+                self.assertIn("dry_run: true", err)
+                self.assertIn("review_capability:", err)
+                self.assertIn("alias={0}".format(alias), err)
+                self.assertIn("source=probe", err)
+                self.assertIn("protocol=json", err)
+                self.assertEqual(len(llm_calls), 2)
+                self.assertEqual(comment_calls, [])
+
+    def test_live_json_without_verified_evidence_makes_no_adapter_calls(self):
+        self._write_json_profile_config(with_evidence=False)
+        comment_calls = []
+        onedev_calls = []
+
+        def comment_handler(request, timeout=None):
+            comment_calls.append(request)
+            return FakeResponse(json.dumps(901).encode("utf-8"))
+
+        router = _onedev_router(self.fixture)
+        router.add("POST", "/pull-request-comments", comment_handler)
+        original_open = router.open
+
+        def counting_open(request, timeout=None):
+            onedev_calls.append(request)
+            return original_open(request, timeout=timeout)
+
+        router.open = counting_open
+        adapters, llm_calls, _ = self._adapters(
+            router, lambda request: _llm_payload()
+        )
+        code, out, err = self._run_cli(
+            self._base_args("qwen") + ["--debug"], adapters
+        )
+        self.assertEqual(code, 2, err)
+        self.assertIn("requires verified #30 capability evidence", err)
+        self.assertEqual(llm_calls, [])
+        self.assertEqual(onedev_calls, [])
+        self.assertEqual(comment_calls, [])
+        self.assertNotIn("status: COMPLETED", out)
+
+    def test_inline_enabled_on_16_5_stays_summary_only(self):
+        _write_config(
+            self.config_path,
+            inline_enabled=True,
+            verified_contract={
+                "server": "https://onedev.example.invalid",
+                "version": "16.8.0",
+            },
+        )
+        router = _onedev_router(self.fixture)
+        router.add("GET", "/version/server", json_response("16.5.8"))
+        code_posts = []
+
+        def code_handler(request, timeout=None):
+            code_posts.append(request)
+            return FakeResponse(json.dumps(701).encode("utf-8"))
+
+        router.add("POST", "/code-comments", code_handler)
+        adapters, llm_calls, _ = self._adapters(
+            router,
+            lambda request: _llm_payload(
+                _review_json(
+                    findings=[
+                        {
+                            "severity": "major",
+                            "path": "app.py",
+                            "line": 1,
+                            "message": "問題：合成缺陷。",
+                            "evidence": "print('feature')",
+                        }
+                    ]
+                )
+            ),
+        )
+        code, out, err = self._run_cli(
+            self._base_args() + ["--publish"], adapters
+        )
+        self.assertEqual(code, 0, err)
+        self.assertIn("published: true", out)
+        self.assertIn("publication_outcome: summary_only", out)
+        self.assertIn("inline_comments_unsupported", err)
+        self.assertEqual(code_posts, [])
+        self.assertEqual(len(llm_calls), 1)
+
+    def test_inline_enabled_dry_run_zero_writes(self):
+        _write_config(
+            self.config_path,
+            inline_enabled=True,
+        )
+        router = _onedev_router(self.fixture)
+        code_posts = []
+
+        def code_handler(request, timeout=None):
+            code_posts.append(request)
+            return FakeResponse(json.dumps(702).encode("utf-8"))
+
+        router.add("POST", "/code-comments", code_handler)
+        adapters, llm_calls, _ = self._adapters(
+            router, lambda request: _llm_payload()
+        )
+        code, out, err = self._run_cli(self._base_args(), adapters)
+        self.assertEqual(code, 0, err)
+        self.assertIn("published: false", out)
+        self.assertEqual(code_posts, [])
+        self.assertNotIn(
+            ("POST", "/pull-request-comments"),
+            [
+                (
+                    c.get_method().upper(),
+                    c.full_url.split("/~api", 1)[-1].split("?", 1)[0],
+                )
+                for c in router.calls
+            ],
+        )
+        self.assertEqual(len(llm_calls), 1)
+
+    def test_inline_enabled_without_contract_stays_summary_only(self):
+        _write_config(
+            self.config_path,
+            inline_enabled=True,
+        )
+        router = _onedev_router(self.fixture)
+        router.add("GET", "/version/server", json_response("16.8.0"))
+        router.add("GET", "/pulls/77/code-comments", json_response([]))
+        code_posts = []
+
+        def code_handler(request, timeout=None):
+            code_posts.append(request)
+            return FakeResponse(json.dumps(704).encode("utf-8"))
+
+        router.add("POST", "/code-comments", code_handler)
+        adapters, llm_calls, _ = self._adapters(
+            router,
+            lambda request: _llm_payload(
+                _review_json(
+                    findings=[
+                        {
+                            "severity": "major",
+                            "path": "app.py",
+                            "line": 1,
+                            "message": "問題：合成缺陷。",
+                            "evidence": "print('feature')",
+                        }
+                    ]
+                )
+            ),
+        )
+        code, out, err = self._run_cli(
+            self._base_args() + ["--publish"], adapters
+        )
+        self.assertEqual(code, 0, err)
+        self.assertIn("publication_outcome: summary_only", out)
+        self.assertIn("operator-verified", out)
+        self.assertEqual(code_posts, [])
+        self.assertEqual(len(llm_calls), 1)
+
+    def test_inline_enabled_16_8_posts_code_comment(self):
+        _write_config(
+            self.config_path,
+            inline_enabled=True,
+            verified_contract={
+                "server": "https://onedev.example.invalid",
+                "version": "16.8.0",
+            },
+        )
+        router = _onedev_router(self.fixture)
+        router.add("GET", "/version/server", json_response("16.8.0"))
+        router.add("GET", "/pulls/77/code-comments", json_response([]))
+        code_bodies = []
+
+        def code_handler(request, timeout=None):
+            raw = request.data
+            body = json.loads(
+                raw.decode("utf-8") if isinstance(raw, bytes) else raw
+            )
+            code_bodies.append(body)
+            return FakeResponse(json.dumps(703).encode("utf-8"))
+
+        router.add("POST", "/code-comments", code_handler)
+        adapters, llm_calls, _ = self._adapters(
+            router,
+            lambda request: _llm_payload(
+                _review_json(
+                    findings=[
+                        {
+                            "severity": "major",
+                            "path": "app.py",
+                            "line": 1,
+                            "message": "問題：合成缺陷。",
+                            "evidence": "print('feature')",
+                        }
+                    ]
+                )
+            ),
+        )
+        code, out, err = self._run_cli(
+            self._base_args() + ["--publish"], adapters
+        )
+        self.assertEqual(code, 0, err + out)
+        self.assertIn("publication_outcome: complete", out)
+        self.assertIn("inline_created: 1", out)
+        self.assertIn("inline_receipt:", out)
+        self.assertEqual(len(code_bodies), 1)
+        self.assertEqual(code_bodies[0]["mark"]["path"], "app.py")
+        self.assertEqual(
+            code_bodies[0]["mark"]["commitHash"], self.fixture.source
+        )
+        self.assertNotIn("userId", code_bodies[0])
+        self.assertEqual(len(llm_calls), 1)
 
 
 class MockPublishRefusalTests(unittest.TestCase):

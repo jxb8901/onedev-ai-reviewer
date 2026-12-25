@@ -1,9 +1,10 @@
 """Fixed Traditional Chinese review text (#57).
 
 Every review uses one trusted Chinese system instruction and one
-built-in Traditional Chinese Markdown catalog. There is no language
-configuration, CLI flag, locale selection, bilingual mode, or other
-language. Canonical JSON schema keys/enums, paths, SHAs, evidence
+built-in Traditional Chinese Markdown catalog for findings. There is
+no language configuration, CLI flag, locale selection, or other
+language. Knowledge suggestion headings and labels (#49) are also
+Traditional Chinese. Canonical JSON schema keys/enums, paths, SHAs, evidence
 structure and the publication marker stay English/unchanged. Summary
 and finding string fields are Traditional Chinese in one LLM request
 (one finding per issue; no translation call). Reviewer-authored
@@ -21,8 +22,12 @@ CHINESE_LOCALE_INSTRUCTION = (
     "recommendation, using this shape in the same message string: "
     "問題：… then a blank line then 建議：…. If no reliable fix can "
     "be inferred, say so honestly in Traditional Chinese and do not "
-    "invent a change. Write every reviewer-authored evidence "
-    "explanation in Traditional Chinese. Keep original code snippets, "
+    "invent a change. Evidence must be verbatim contiguous whole "
+    "lines copied exactly from the supplied diff (#76); explanation "
+    "belongs in the message, never paraphrased into evidence. "
+    "coverage_limitations are Traditional Chinese; the coverage "
+    "and coverage_reason enum values stay English (#75). "
+    "Keep original code snippets, "
     "identifiers, paths and literal source excerpts unchanged; do not "
     "translate code or rewrite identifiers. Do not add English "
     "translations of reviewer prose, duplicated English headings, a "
@@ -73,8 +78,12 @@ _MARKDOWN = {
     "summary_heading": "### 摘要",
     "findings_heading": "### 發現項（{count}）",
     "finding_heading": "#### {index}.",
+    "finding_id_label": "**發現項識別碼：** {id}",
     "severity_label": "**嚴重程度：** {label}",
     "location_label": "**位置：** {location}",
+    "location_unlinked": "{location}（無法建立已驗證連結：{reason}）",
+    "location_unverified_link": "{link}（來源推導連結，尚未實機驗證）",
+    "rule_refs_label": "**規則引用：** {rules}",
     "recommendation_label": "**問題及建議：**",
     "no_summary": "（未記錄摘要）",
     "no_findings": "針對所審閱的差異未報告發現項。",
@@ -83,8 +92,15 @@ _MARKDOWN = {
     "unknown_severity": "未知",
     "unknown_path": "未知路徑",
     "not_recorded": "未記錄",
-    "coverage_complete": "完整",
+    # #75: "complete" is diff coverage only, never a claim of full
+    # external-context confidence. Limitation text is never
+    # published; only a bounded count indication is shown.
+    "coverage_complete": "完整（所提供差異）",
     "coverage_incomplete": "不完整",
+    "coverage_limitations_note": (
+        "；另有 {count} 項涵蓋限制"
+        "（完整上下文信心受限，詳情不公開）"
+    ),
     "field_truncated_marker": "[已截斷]",
     "section_summary": "摘要",
     "section_usage": "用量",
@@ -114,6 +130,26 @@ _MARKDOWN = {
         "suggestion": "建議",
         "warning": "警告",
         "required": "必須",
+    },
+    "suggestions_heading": "### 知識建議（{count}）",
+    "suggestions_notice": (
+        "僅供參考：以下建議須由人工審閱後自行修改知識庫；"
+        "OAR 不會寫入技能或知識。"
+    ),
+    "suggestion_heading": "**{index}. {id}**",
+    "suggestion_action_label": "**動作：** {label}",
+    "suggestion_target_label": "**目標：** {target}",
+    "suggestion_related_label": "**相關發現：** {findings}",
+    "suggestion_rules_label": "**規則引用：** {rules}",
+    "suggestion_title_label": "**標題：** {title}",
+    "suggestion_content_label": "**建議內容：**",
+    "suggestion_rationale_label": "**理由：**",
+    "suggestion_none": "（未提出知識建議）",
+    "section_suggestions": "知識建議",
+    "suggestion_actions": {
+        "add": "新增",
+        "update": "更新",
+        "remove": "移除",
     },
 }  # type: Dict[str, object]
 

@@ -27,7 +27,9 @@ Safety contract:
   neutralised, and Markdown/HTML constructs (headings, tables, links,
   images, code fences, mentions, autolinks) are escaped. Evidence is
   placed in a renderer-owned code fence so original code stays intact
-  while fence breakout is prevented.
+  while fence breakout is prevented. Finding locations may include a
+  renderer-owned same-origin navigation link only after the path/line
+  is verified against the review diff; model-supplied URLs are ignored.
 - The comment is size-bounded with an explicit truncation marker;
   omitted optional rows/sections and findings counts are listed;
   truncation is never silent.
@@ -51,7 +53,13 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from oar.diagnostics import ExecutionStatus, redact_secrets
 from oar.llm import RESPONSE_MODES, SUCCESS_FINISH_REASONS
-from oar.result import Coverage, Severity, ValidationError, parse_severity
+from oar.result import (
+    MAX_COVERAGE_LIMITATIONS,
+    Coverage,
+    Severity,
+    ValidationError,
+    parse_severity,
+)
 from oar.reviewer import PublishReceipt, ReviewReport, Verdict
 
 __all__ = [
@@ -64,12 +72,14 @@ __all__ = [
     "PublishError",
     "PublishRefusedError",
     "TransportError",
+    "PartialPublishError",
     "escape_bilingual_markdown",
     "escape_markdown",
     "escape_review_prose",
     "render_evidence_markdown",
     "idempotency_marker",
     "render_markdown",
+    "render_finding_location",
 ]
 
 # OneDev's real comment size limit is unverified; stay well below
@@ -77,6 +87,7 @@ __all__ = [
 DEFAULT_MAX_CHARS = 12000
 MIN_MAX_CHARS = 1000
 DEFAULT_MAX_FINDINGS = 50
+DEFAULT_MAX_SUGGESTIONS = 20
 MAX_SUMMARY_CHARS = 2000
 MAX_FINDING_TEXT_CHARS = 1000
 MAX_FIELD_CHARS = 256
@@ -147,6 +158,31 @@ class AmbiguousPublishError(PublishError):
     blindly; search for the idempotency marker first."""
 
     ambiguous = True
+
+
+class PartialPublishError(PublishError):
+    """Summary and/or some inline comments were written; stop and reconcile.
+
+    Already-created comments are never deleted or retried blindly.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        marker: str = "",
+        summary_receipt_id: str = "",
+        inline_receipts: Sequence[Any] = (),
+        inline_counts: Any = None,
+        stale: bool = False,
+        ambiguous: bool = False,
+    ) -> None:
+        super().__init__(message, marker=marker)
+        self.summary_receipt_id = summary_receipt_id
+        self.inline_receipts = tuple(inline_receipts)
+        self.inline_counts = inline_counts
+        self.stale = stale
+        self.ambiguous = ambiguous
 
 
 class TransportError(Exception):
@@ -538,6 +574,153 @@ def _elapsed_display(report: ReviewReport, catalog: Mapping[str, object]) -> str
     return str(catalog["elapsed_seconds"]).format(seconds=seconds)
 
 
+def _coverage_limitation_count(report: ReviewReport) -> int:
+    """Bounded count of coverage limitations, never their text (#75).
+
+    Limitations may arrive on the report (``coverage_limitations``)
+    or on a canonical ``Coverage`` object (``coverage.limitations``);
+    both describe the same set, so take the larger valid count
+    rather than double-counting. Only non-empty strings in a
+    tuple/list count, and the result is capped at the schema bound
+    so a malformed report cannot inflate the published indication.
+    """
+    counts = []
+    for raw in (
+        getattr(report, "coverage_limitations", ()),
+        getattr(getattr(report, "coverage", None), "limitations", ()),
+    ):
+        if isinstance(raw, (tuple, list)):
+            counts.append(
+                sum(
+                    1
+                    for item in raw
+                    if isinstance(item, str) and item.strip()
+                )
+            )
+    if not counts:
+        return 0
+    return min(max(counts), MAX_COVERAGE_LIMITATIONS)
+
+
+def render_finding_location(
+    finding: object,
+    report: ReviewReport,
+    *,
+    known_secrets: Sequence[str] = (),
+    navigation_base_url: str = "",
+    allow_http: bool = False,
+) -> str:
+    """Render one finding location from verified diff evidence.
+
+    Model-supplied URLs are ignored. A clickable link is emitted only
+    when the finding maps onto actual hunk lines and a trusted OneDev
+    base URL can form a same-origin blob URL from encoded values.
+    Otherwise the finding is kept with a plain path/line and a reason.
+    """
+    from oar.anchors import (
+        build_blob_url,
+        locate_finding,
+        navigation_reason_label,
+        parse_unified_diff,
+    )
+    from oar.locale import markdown_catalog
+
+    catalog = markdown_catalog()
+    secrets = tuple(s for s in known_secrets if isinstance(s, str) and s)
+    raw_path = getattr(finding, "path", "")
+    path_text = raw_path if isinstance(raw_path, str) else ""
+    line_no = getattr(finding, "line", None)
+    start_line = getattr(finding, "start_line", None)
+    end_line = getattr(finding, "end_line", None)
+    if start_line is None:
+        start_line = line_no
+    diff_text = getattr(report, "diff", "")
+    diff_text = diff_text if isinstance(diff_text, str) else ""
+    files = parse_unified_diff(diff_text)
+    anchor = locate_finding(
+        path=path_text,
+        line=line_no if isinstance(line_no, int) and not isinstance(line_no, bool) else None,
+        start_line=(
+            start_line
+            if isinstance(start_line, int) and not isinstance(start_line, bool)
+            else None
+        ),
+        end_line=(
+            end_line
+            if isinstance(end_line, int) and not isinstance(end_line, bool)
+            else None
+        ),
+        # Production evidence as supplied: empty/whitespace is
+        # invalid supplied evidence (file-only fallback), and a
+        # missing/non-string value becomes "" -- never None, which
+        # locate_finding reserves for legacy internal callers.
+        evidence=(
+            getattr(finding, "evidence", "")
+            if isinstance(getattr(finding, "evidence", ""), str)
+            else ""
+        ),
+        diff_text=diff_text,
+        source_sha=getattr(report, "source_sha", "") or "",
+        merge_base_sha=getattr(report, "merge_base_sha", "") or "",
+        diff_files=files,
+    )
+    display_path = anchor.display_path or path_text
+    plain_path = escape_markdown(
+        display_path, known_secrets=secrets, max_chars=MAX_PATH_CHARS
+    ) or str(catalog["unknown_path"])
+    # Keep the historical ``path:line`` presentation: escape the path,
+    # then append the verified line/range without treating ':' as prose.
+    if (
+        isinstance(anchor.start_line, int)
+        and not isinstance(anchor.start_line, bool)
+        and anchor.start_line > 0
+    ):
+        if (
+            isinstance(anchor.end_line, int)
+            and not isinstance(anchor.end_line, bool)
+            and anchor.end_line > anchor.start_line
+        ):
+            plain = "{0}:{1}-{2}".format(
+                plain_path, anchor.start_line, anchor.end_line
+            )
+        else:
+            plain = "{0}:{1}".format(plain_path, anchor.start_line)
+    else:
+        # #76: never re-display an unverified model line. File-only
+        # and unanchored findings show the verified path only.
+        plain = plain_path
+    url, reason = build_blob_url(
+        base_url=navigation_base_url,
+        project=getattr(report, "project", "") or "",
+        anchor=anchor,
+        diff_files=files,
+        allow_http=allow_http,
+    )
+    if url:
+        # Renderer-owned destination: never interpolate model text into
+        # the URL. Link text is the escaped verified path/line. The
+        # live OneDev host contract is unverified, so the summary
+        # labels the source-derived link rather than presenting it as
+        # a confirmed navigation contract.
+        link = "[{0}]({1})".format(plain, url)
+        rendered = str(catalog["location_unverified_link"]).format(link=link)
+        if anchor.reason:
+            # File-only fallback: state why no line could be verified.
+            label = navigation_reason_label(anchor.reason)
+            if label:
+                rendered += "（{0}）".format(
+                    escape_markdown(label, known_secrets=(), max_chars=64)
+                )
+        return rendered
+    label = navigation_reason_label(reason or anchor.reason)
+    if not label:
+        return plain
+    return str(catalog["location_unlinked"]).format(
+        location=plain,
+        reason=escape_markdown(label, known_secrets=(), max_chars=64),
+    )
+
+
 def render_markdown(
     report: ReviewReport,
     *,
@@ -545,6 +728,8 @@ def render_markdown(
     max_chars: int = DEFAULT_MAX_CHARS,
     max_findings: int = DEFAULT_MAX_FINDINGS,
     allow_noncurrent: bool = False,
+    navigation_base_url: str = "",
+    allow_http: bool = False,
 ) -> str:
     """Render the advisory comment body for ``report``.
 
@@ -613,6 +798,7 @@ def render_markdown(
         isinstance(report.coverage, str) and report.coverage == "complete"
     )
     if coverage_complete:
+        # Diff coverage only; the label says so explicitly (#75).
         coverage_display = str(catalog["coverage_complete"])
     elif isinstance(report.coverage, str) and report.coverage:
         coverage_display = (
@@ -622,6 +808,14 @@ def render_markdown(
         )
     else:
         coverage_display = str(catalog["coverage_incomplete"])
+    limitation_count = _coverage_limitation_count(report)
+    if limitation_count:
+        # Bounded safe indication only: a count, never limitation
+        # text (which may name sensitive missing context). The
+        # coverage line is mandatory, so truncation cannot drop it.
+        coverage_display += str(
+            catalog["coverage_limitations_note"]
+        ).format(count=limitation_count)
 
     usage = getattr(report, "usage", None)
     metrics_line = str(catalog["metrics_line"]).format(
@@ -692,19 +886,12 @@ def render_markdown(
             if sev is not None
             else str(catalog["unknown_severity"])
         )
-        path = (
-            esc(getattr(finding, "path", ""), MAX_PATH_CHARS)
-            or str(catalog["unknown_path"])
-        )
-        line_no = getattr(finding, "line", None)
-        if line_no is None:
-            line_no = getattr(finding, "start_line", None)
-        location = path + (
-            f":{line_no}"
-            if isinstance(line_no, int)
-            and not isinstance(line_no, bool)
-            and line_no > 0
-            else ""
+        location = render_finding_location(
+            finding,
+            report,
+            known_secrets=secrets,
+            navigation_base_url=navigation_base_url,
+            allow_http=allow_http,
         )
         message = esc_prose(
             getattr(finding, "message", "") or getattr(finding, "summary", ""),
@@ -719,13 +906,45 @@ def render_markdown(
             "",
             str(catalog["finding_heading"]).format(index=index),
             "",
-            str(catalog["severity_label"]).format(label=severity),
-            "",
-            str(catalog["location_label"]).format(location=location),
-            "",
-            str(catalog["evidence_label"]),
-            "",
         ]
+        finding_id = getattr(finding, "id", "") or ""
+        if finding_id:
+            block.extend(
+                [
+                    str(catalog["finding_id_label"]).format(
+                        id=esc(finding_id, 128)
+                    ),
+                    "",
+                ]
+            )
+        block.extend(
+            [
+                str(catalog["severity_label"]).format(label=severity),
+                "",
+                str(catalog["location_label"]).format(location=location),
+                "",
+            ]
+        )
+        cited = tuple(getattr(finding, "rule_ids", ()) or ())
+        if cited:
+            rendered_rules = ", ".join(
+                esc(rule_id, 64) for rule_id in cited if isinstance(rule_id, str)
+            )
+            if rendered_rules:
+                block.extend(
+                    [
+                        str(catalog["rule_refs_label"]).format(
+                            rules=rendered_rules
+                        ),
+                        "",
+                    ]
+                )
+        block.extend(
+            [
+                str(catalog["evidence_label"]),
+                "",
+            ]
+        )
         if evidence:
             block.extend(evidence.split("\n"))
         else:
@@ -743,6 +962,98 @@ def render_markdown(
     if not findings:
         blocks = [[str(catalog["no_findings"])]]
 
+    suggestions = tuple(getattr(report, "knowledge_suggestions", ()) or ())
+    suggestion_blocks: List[List[str]] = []
+    suggestions_header: List[str] = []
+    if suggestions:
+        suggestions_header = [
+            "",
+            str(catalog["suggestions_heading"]).format(count=len(suggestions)),
+            "",
+            str(catalog["suggestions_notice"]),
+            "",
+        ]
+        action_labels = catalog.get("suggestion_actions") or {}
+        for index, suggestion in enumerate(
+            suggestions[:DEFAULT_MAX_SUGGESTIONS], start=1
+        ):
+            action = getattr(suggestion, "action", "")
+            action_label = action
+            if isinstance(action_labels, dict):
+                action_label = str(action_labels.get(action, action))
+            related = tuple(getattr(suggestion, "related_findings", ()) or ())
+            related_text = (
+                ", ".join(esc(item, 128) for item in related if isinstance(item, str))
+                or str(catalog["findings_none"])
+            )
+            block = [
+                "",
+                str(catalog["suggestion_heading"]).format(
+                    index=index,
+                    id=esc(getattr(suggestion, "id", ""), 128) or not_recorded,
+                ),
+                "",
+                str(catalog["suggestion_action_label"]).format(
+                    label=esc(action_label, 64)
+                ),
+                "",
+                str(catalog["suggestion_target_label"]).format(
+                    target=esc(getattr(suggestion, "target", ""), 129)
+                    or not_recorded
+                ),
+                "",
+                str(catalog["suggestion_related_label"]).format(
+                    findings=related_text
+                ),
+                "",
+            ]
+            cited = tuple(getattr(suggestion, "rule_ids", ()) or ())
+            rendered_rules = ", ".join(
+                esc(rule_id, 64) for rule_id in cited if isinstance(rule_id, str)
+            )
+            if rendered_rules:
+                block.extend(
+                    [
+                        str(catalog["suggestion_rules_label"]).format(
+                            rules=rendered_rules
+                        ),
+                        "",
+                    ]
+                )
+            block.extend(
+                [
+                    str(catalog["suggestion_title_label"]).format(
+                        title=esc_prose(
+                            getattr(suggestion, "title", ""), 256
+                        )
+                        or not_recorded
+                    ),
+                    "",
+                    str(catalog["suggestion_content_label"]),
+                    "",
+                ]
+            )
+            content = render_evidence_markdown(
+                getattr(suggestion, "proposed_content", ""),
+                known_secrets=secrets,
+                max_chars=8000,
+            )
+            if content:
+                block.extend(content.split("\n"))
+            else:
+                block.append(not_recorded)
+            block.extend(
+                [
+                    "",
+                    str(catalog["suggestion_rationale_label"]),
+                    "",
+                    esc_prose(getattr(suggestion, "rationale", ""), 2000)
+                    or not_recorded,
+                    "",
+                ]
+            )
+            suggestion_blocks.append(block)
+
     footer = [
         "",
         "---",
@@ -751,15 +1062,22 @@ def render_markdown(
         f"<!-- {marker} -->",
     ]
 
-    def omitted_names(*, has_summary: bool) -> List[str]:
+    def omitted_names(
+        *, has_summary: bool, suggestions_shown: int = 0
+    ) -> List[str]:
         names = []  # type: List[str]
         if not has_summary:
             names.append(summary_label)
+        if suggestions and suggestions_shown < len(suggestions):
+            names.append(str(catalog["section_suggestions"]))
         return names
 
-    def truncation_lines(shown: int, omitted: List[str]) -> List[str]:
+    def truncation_lines(
+        shown: int, omitted: List[str], suggestions_shown: int = 0
+    ) -> List[str]:
         findings_cut = shown < len(findings)
-        if not omitted and not findings_cut:
+        suggestions_cut = bool(suggestions) and suggestions_shown < len(suggestions)
+        if not omitted and not findings_cut and not suggestions_cut:
             return []
         bits: List[str] = []
         if findings_cut:
@@ -787,22 +1105,32 @@ def render_markdown(
         omitted: List[str],
         *,
         reserve_note: bool = False,
+        suggestions_shown: int = 0,
     ) -> str:
         parts = list(mandatory_lines)
         for section in sections:
             parts = parts + section
-        note = truncation_lines(shown, omitted)
+        note = truncation_lines(shown, omitted, suggestions_shown)
         if reserve_note and not note:
             note = truncation_lines(
                 min(shown, max(0, len(findings) - 1)) if findings else 0,
                 omitted or [summary_label],
+                suggestions_shown,
             )
         parts = parts + note
         return "\n".join(parts + footer) + "\n"
 
     blocks_shown = len(findings[:max_findings]) if findings else 0
+    suggestions_shown_full = min(len(suggestions), DEFAULT_MAX_SUGGESTIONS)
     full_sections = [summary_section, findings_header] + blocks
-    full = assemble(full_sections, blocks_shown, [])
+    if suggestion_blocks:
+        full_sections = full_sections + [suggestions_header] + suggestion_blocks
+    full = assemble(
+        full_sections,
+        blocks_shown,
+        [],
+        suggestions_shown=suggestions_shown_full,
+    )
     if len(full) <= max_chars:
         return full
 
@@ -840,8 +1168,38 @@ def render_markdown(
         sections.append(block)
         if is_finding:
             shown += 1
-    omitted = omitted_names(has_summary=has_summary)
-    text = assemble(sections, shown, omitted)
+    suggestions_shown = 0
+    if suggestion_blocks and shown >= (len(findings[:max_findings]) if findings else 0):
+        trial = assemble(
+            sections + [suggestions_header],
+            shown,
+            omitted_names(has_summary=has_summary, suggestions_shown=0),
+            reserve_note=True,
+            suggestions_shown=0,
+        )
+        if len(trial) <= max_chars:
+            sections.append(suggestions_header)
+            for block in suggestion_blocks:
+                next_shown = suggestions_shown + 1
+                trial = assemble(
+                    sections + [block],
+                    shown,
+                    omitted_names(
+                        has_summary=has_summary, suggestions_shown=next_shown
+                    ),
+                    reserve_note=True,
+                    suggestions_shown=next_shown,
+                )
+                if len(trial) > max_chars:
+                    break
+                sections.append(block)
+                suggestions_shown = next_shown
+    omitted = omitted_names(
+        has_summary=has_summary, suggestions_shown=suggestions_shown
+    )
+    text = assemble(
+        sections, shown, omitted, suggestions_shown=suggestions_shown
+    )
     assert len(text) <= max_chars
     # Truncation is never silent once phase 2 runs.
     assert "[已截斷：" in text
@@ -896,6 +1254,17 @@ class CommentPublisher:
         known_secrets: Sequence[str] = (),
         max_chars: int = DEFAULT_MAX_CHARS,
         max_findings: int = DEFAULT_MAX_FINDINGS,
+        navigation_base_url: str = "",
+        allow_http: bool = False,
+        inline_enabled: bool = False,
+        inline_max_comments: int = 20,
+        onedev_client: Any = None,
+        request_id: Optional[int] = None,
+        project_id: Optional[int] = None,
+        freshness_check: Optional[Callable[[ReviewReport], None]] = None,
+        identity_check: Optional[Callable[[], Any]] = None,
+        verified_contract: Any = None,
+        inline_server: str = "",
     ) -> None:
         if not dry_run and transport is None:
             raise ValueError(
@@ -909,7 +1278,31 @@ class CommentPublisher:
         )
         self._max_chars = max_chars
         self._max_findings = max_findings
+        self._navigation_base_url = (
+            navigation_base_url if isinstance(navigation_base_url, str) else ""
+        )
+        self._allow_http = bool(allow_http)
+        self._inline_enabled = bool(inline_enabled)
+        self._inline_max_comments = (
+            inline_max_comments
+            if isinstance(inline_max_comments, int)
+            and not isinstance(inline_max_comments, bool)
+            and inline_max_comments > 0
+            else 20
+        )
+        self._onedev_client = onedev_client
+        self._request_id = request_id
+        self._project_id = project_id
+        self._freshness_check = freshness_check
+        self._identity_check = identity_check
+        self._verified_contract = verified_contract
+        self._inline_server = (
+            inline_server if isinstance(inline_server, str) else ""
+        )
         self.last_preview: str = ""
+        self.last_inline_diagnostic: str = ""
+        self.last_inline_receipts: Tuple[Any, ...] = ()
+        self.last_inline_counts: Any = None
 
     @property
     def dry_run(self) -> bool:
@@ -922,6 +1315,8 @@ class CommentPublisher:
             known_secrets=self._known_secrets,
             max_chars=self._max_chars,
             max_findings=self._max_findings,
+            navigation_base_url=self._navigation_base_url,
+            allow_http=self._allow_http,
         )
         self.last_preview = body
         return body
@@ -946,9 +1341,16 @@ class CommentPublisher:
         if self._dry_run:
             # Preview only: explicit published=False so the engine
             # reports published=False despite the nonempty receipt id.
+            # Inline comments stay unwritten even when enabled.
+            self.last_inline_diagnostic = (
+                "inline_comments_dry_run: zero writes"
+                if self._inline_enabled
+                else ""
+            )
             return PublishReceipt(
                 receipt_id=f"dry-run:{marker.rsplit('digest=', 1)[-1]}",
                 published=False,
+                publication_outcome="dry_run",
             )
         assert self._transport is not None
         # Never publish mock/simulated results through the OneDev adapter
@@ -962,6 +1364,31 @@ class CommentPublisher:
                 "synthetic reviews cannot write to a real pull request",
                 marker=marker,
             )
+        inline_assessment = None
+        inline_plan = None
+        if self._inline_enabled:
+            from oar.inline_comments import assess_inline_api, build_inline_plan
+
+            if self._freshness_check is None or self._identity_check is None:
+                raise PublishRefusedError(
+                    "inline publication requires identity and freshness "
+                    "rechecks immediately before every write",
+                    marker=marker,
+                )
+            inline_assessment = assess_inline_api(
+                self._onedev_client,
+                self._request_id or 0,
+                verified_contract=self._verified_contract,
+                actual_server=self._inline_server,
+            )
+            self.last_inline_diagnostic = inline_assessment.reason
+            if inline_assessment.status == "supported":
+                inline_plan = build_inline_plan(
+                    report,
+                    max_comments=self._inline_max_comments,
+                    known_secrets=self._known_secrets,
+                )
+        self._recheck_before_write(report, user_id, marker=marker)
         try:
             receipt = self._transport.post_comment(
                 project=report.project,
@@ -1005,4 +1432,225 @@ class CommentPublisher:
                 "marker before any manual re-publish",
                 marker=marker,
             )
-        return PublishReceipt(receipt_id=receipt_id)
+        if not self._inline_enabled:
+            return PublishReceipt(
+                receipt_id=receipt_id,
+                publication_outcome="summary_only",
+                publication_marker=marker,
+            )
+        return self._publish_inline_after_summary(
+            report,
+            marker=marker,
+            summary_receipt_id=receipt_id,
+            assessment=inline_assessment,
+            plan=inline_plan,
+            user_id=user_id,
+        )
+
+    def _recheck_before_write(self, report, user_id, *, marker):
+        # type: (ReviewReport, Optional[int], str) -> None
+        """Recheck identity and SHAs immediately before a write."""
+        if self._identity_check is not None:
+            try:
+                current_id = self._identity_check()
+            except Exception as exc:
+                raise PublishRefusedError(
+                    "could not recheck authenticated publisher identity "
+                    "immediately before publication",
+                    marker=marker,
+                ) from exc
+            if (
+                isinstance(current_id, bool)
+                or not isinstance(current_id, int)
+                or current_id <= 0
+            ):
+                raise PublishRefusedError(
+                    "authenticated publisher identity is malformed",
+                    marker=marker,
+                )
+            if user_id is not None and current_id != user_id:
+                raise PublishRefusedError(
+                    "authenticated publisher identity changed before "
+                    "publication",
+                    marker=marker,
+                )
+        if self._freshness_check is not None:
+            try:
+                self._freshness_check(report)
+            except Exception as exc:
+                err = PublishRefusedError(
+                    "source or target SHA moved or could not be rechecked "
+                    "immediately before publication",
+                    marker=marker,
+                )
+                err.stale = True  # type: ignore[attr-defined]
+                raise err from exc
+
+    def _publish_inline_after_summary(
+        self,
+        report: ReviewReport,
+        *,
+        marker: str,
+        summary_receipt_id: str,
+        assessment: Any,
+        plan: Any,
+        user_id: Optional[int] = None,
+    ) -> PublishReceipt:
+        from oar.inline_comments import (
+            API_SUPPORTED,
+            OUTCOME_COMPLETE,
+            OUTCOME_SUMMARY_ONLY,
+            InlineItemReceipt,
+            count_inline_receipts,
+        )
+
+        def _item_receipt(item, outcome, receipt_id="", reason=""):
+            return InlineItemReceipt(
+                finding_index=item.finding_index,
+                finding_id=getattr(item, "finding_id", "") or "",
+                outcome=outcome,
+                receipt_id=receipt_id,
+                reason=reason,
+            )
+
+        def _finish_partial(message, receipts, *, stale=False, ambiguous=False):
+            counts = count_inline_receipts(plan, receipts)
+            self.last_inline_receipts = tuple(receipts)
+            self.last_inline_counts = counts
+            raise PartialPublishError(
+                message,
+                marker=marker,
+                summary_receipt_id=summary_receipt_id,
+                inline_receipts=receipts,
+                inline_counts=counts,
+                stale=stale,
+                ambiguous=ambiguous,
+            )
+
+        def _receipt(outcome, detail):
+            counts = count_inline_receipts(plan, self.last_inline_receipts)
+            self.last_inline_counts = counts
+            return PublishReceipt(
+                receipt_id=summary_receipt_id,
+                published=True,
+                publication_outcome=outcome,
+                publication_detail=detail,
+                publication_marker=marker,
+                inline_receipts=tuple(self.last_inline_receipts),
+                inline_planned=counts.planned,
+                inline_created=counts.created,
+                inline_skipped=counts.skipped,
+                inline_capped=counts.capped,
+                inline_failed=counts.failed,
+                inline_unknown=counts.unknown,
+                inline_not_attempted=counts.not_attempted,
+            )
+
+        if assessment is None or assessment.status != API_SUPPORTED or plan is None:
+            detail = (
+                assessment.reason
+                if assessment is not None
+                else "inline_comments_unverified: API was not assessed"
+            )
+            self.last_inline_diagnostic = detail
+            return _receipt(OUTCOME_SUMMARY_ONLY, detail)
+        if (
+            isinstance(self._project_id, bool)
+            or not isinstance(self._project_id, int)
+            or self._project_id <= 0
+            or isinstance(self._request_id, bool)
+            or not isinstance(self._request_id, int)
+            or self._request_id <= 0
+        ):
+            self.last_inline_diagnostic = (
+                "inline_comments_unverified: missing project or request id"
+            )
+            return _receipt(OUTCOME_SUMMARY_ONLY, self.last_inline_diagnostic)
+        receipts = []  # type: List[Any]
+        merge_base = getattr(report, "merge_base_sha", "") or ""
+        source_sha = getattr(report, "source_sha", "") or ""
+        for index, item in enumerate(plan.items):
+            try:
+                self._recheck_before_write(report, user_id, marker=marker)
+            except Exception as exc:
+                receipts.append(
+                    _item_receipt(
+                        item,
+                        "not_attempted",
+                        reason="stale_or_freshness_check_failed",
+                    )
+                )
+                for remaining in plan.items[index + 1 :]:
+                    receipts.append(
+                        _item_receipt(
+                            remaining,
+                            "not_attempted",
+                            reason="stopped_after_stale_check",
+                        )
+                    )
+                _finish_partial(
+                    "inline publication stopped: identity or source/target "
+                    "SHA moved or could not be rechecked; already-created "
+                    "comments were not deleted",
+                    receipts,
+                    stale=True,
+                )
+            try:
+                created = self._onedev_client.create_code_comment(
+                    project_id=self._project_id,
+                    content=item.content,
+                    commit_hash=item.commit_hash,
+                    path=item.path,
+                    from_row=item.from_row,
+                    to_row=item.to_row,
+                    old_commit_hash=merge_base,
+                    new_commit_hash=source_sha,
+                    pull_request_id=self._request_id,
+                )
+            except Exception as exc:
+                outcome = "unknown" if _classify(exc) else "failed"
+                receipts.append(
+                    _item_receipt(item, outcome, reason=type(exc).__name__)
+                )
+                for remaining in plan.items[index + 1 :]:
+                    receipts.append(
+                        _item_receipt(
+                            remaining,
+                            "not_attempted",
+                            reason="stopped_after_failure",
+                        )
+                    )
+                _finish_partial(
+                    "inline publication stopped after a {0} write; "
+                    "already-created comments were not deleted and "
+                    "must be reconciled manually using the marker".format(
+                        outcome
+                    ),
+                    receipts,
+                    ambiguous=_classify(exc),
+                )
+            if isinstance(created, bool) or not isinstance(created, int) or created <= 0:
+                receipts.append(
+                    _item_receipt(item, "unknown", reason="malformed_receipt")
+                )
+                for remaining in plan.items[index + 1 :]:
+                    receipts.append(
+                        _item_receipt(
+                            remaining,
+                            "not_attempted",
+                            reason="stopped_after_malformed_receipt",
+                        )
+                    )
+                _finish_partial(
+                    "inline publication returned a malformed receipt; "
+                    "outcome unknown -- search for the marker before "
+                    "any manual re-publish",
+                    receipts,
+                    ambiguous=True,
+                )
+            receipts.append(
+                _item_receipt(item, "created", receipt_id=str(created))
+            )
+        self.last_inline_receipts = tuple(receipts)
+        return _receipt(OUTCOME_COMPLETE, assessment.reason)
+

@@ -10,6 +10,12 @@ API contracts beyond the provisional probe surfaces.
 ``--connect`` with missing credentials fails closed (does not skip).
 Selecting the ``llm`` check always resolves trusted config / model alias
 so disabled or unknown aliases cannot be bypassed.
+
+The ``git`` check (#74) is explicit opt-in only (``--check git
+--project <path>``): a read-only ``ls-remote`` against the trusted
+OneDev clone URL using the same scoped TLS policy and noninteractive
+credential-helper path as live review. It is never part of the default
+suite, makes no LLM calls and no OneDev writes.
 """
 
 
@@ -37,7 +43,9 @@ from oar.llm import MockLLMClient, build_openai_client, doctor_probe
 # Approved baseline: RHEL 8.10 / CPython 3.6.8 (OAR-29 / ADR-018).
 MIN_PYTHON = (3, 6)
 MIN_PYTHON_MICRO = 8  # 3.6.8 floor when major.minor == 3.6
-CHECK_NAMES = ("prereq", "config", "llm", "onedev")
+CHECK_NAMES = ("prereq", "config", "llm", "onedev", "git")
+# Default suite excludes the opt-in network Git probe (#74).
+DEFAULT_CHECK_NAMES = ("prereq", "config", "llm", "onedev")
 
 
 @dataclass(frozen=True)
@@ -162,9 +170,28 @@ def check_config(
         _ = environ  # reserved; CLI patches os.environ for tests
         config = load_config(config_path)
         selected = resolve_model(config, explicit=explicit_model)
+        from oar.profiles import ProfileError, validate_configured_profiles
+
+        try:
+            validate_configured_profiles(config)
+        except ProfileError as exc:
+            raise ConfigError(str(exc)) from exc
+        evidence_detail = _validate_configured_capability_evidence(
+            config, selected.alias
+        )
     except ConfigError as exc:
         return (
             CheckResult("config", False, f"invalid config: {exc}"),
+            None,
+            "",
+        )
+    except ValueError as exc:
+        return (
+            CheckResult(
+                "config",
+                False,
+                "invalid capability evidence: {0}".format(exc),
+            ),
             None,
             "",
         )
@@ -196,7 +223,61 @@ def check_config(
         detail = detail + " tls_warnings={0}".format(len(warnings))
         for message in warnings:
             detail = detail + " | WARN {0}".format(message)
+    if evidence_detail:
+        detail = detail + " " + evidence_detail
     return CheckResult("config", True, detail), config, selected.alias
+
+
+def _validate_configured_capability_evidence(config, selected_alias):
+    # type: (Config, str) -> str
+    """Offline validation of per-alias configured capability evidence.
+
+    Does not probe the gateway, switch models, or mutate configuration.
+    Diagnostics are sanitized matrix fields only.
+    """
+    from oar.config import resolve_configured_capability_evidence_path
+    from oar.telemetry import (
+        load_capability_evidence,
+        sanitized_capability_status,
+        unknown_capability,
+    )
+
+    bits = []  # type: List[str]
+    selected_reported = False
+    for alias in sorted(config.models):
+        path = resolve_configured_capability_evidence_path(config, alias)
+        if path is None:
+            if alias == selected_alias:
+                bits.append(
+                    "capability_evidence selected={0} source=absent {1}".format(
+                        alias,
+                        sanitized_capability_status(
+                            unknown_capability(alias)
+                        ),
+                    )
+                )
+                selected_reported = True
+            continue
+        try:
+            evidence = load_capability_evidence(path, expected_alias=alias)
+        except ValueError as exc:
+            raise ValueError(
+                "models.{0}.capability_evidence: {1}".format(alias, exc)
+            ) from exc
+        bits.append(
+            "capability_evidence alias={0} source=config {1}".format(
+                alias, sanitized_capability_status(evidence)
+            )
+        )
+        if alias == selected_alias:
+            selected_reported = True
+    if not selected_reported:
+        bits.append(
+            "capability_evidence selected={0} source=absent".format(
+                selected_alias
+            )
+        )
+    return " ".join(bits)
 
 
 def _llm_check_detail(report, secrets_list=None):
@@ -485,8 +566,98 @@ def check_onedev(
     return CheckResult("onedev", True, detail)
 
 
+def check_git_remote(
+    config=None,  # type: Optional[Config]
+    project=None,  # type: Optional[str]
+    ref="refs/heads/main",  # type: str
+    environ=None,  # type: Optional[Mapping[str, str]]
+    git_executable="git",  # type: str
+    timeout_s=15.0,  # type: float
+):
+    # type: (...) -> CheckResult
+    """Opt-in read-only Git remote/ref probe (#74).
+
+    Uses the identical scoped TLS policy and credential-helper path as
+    live review ``ls-remote``. No LLM calls, no OneDev writes, no
+    repository mutation. Explicit selection with missing project or
+    base URL fails closed.
+    """
+    from oar.clients.git import (
+        GitError,
+        GitTlsPolicy,
+        build_onedev_clone_url,
+        format_git_diagnostic,
+        ls_remote_ref,
+        safe_remote_display,
+    )
+    from oar.config import ServiceTlsConfig
+
+    env = environ if environ is not None else os.environ
+    base_url = (env.get(ENV_BASE_URL) or "").strip()
+    user = (env.get(ENV_USER) or "").strip()
+    token = (env.get(ENV_TOKEN) or "").strip()
+    secrets = expand_credential_secrets(username=user, token=token)
+    if not project or not str(project).strip():
+        return CheckResult(
+            "git", False, "git check requires --project <project-path>"
+        )
+    if not base_url:
+        return CheckResult(
+            "git",
+            False,
+            "git check requires {0} (trusted OneDev base URL)".format(
+                ENV_BASE_URL
+            ),
+        )
+    service_tls = config.tls if config is not None else ServiceTlsConfig()
+    try:
+        settings = service_tls.onedev_settings()
+        policy = GitTlsPolicy.for_onedev(base_url, settings)
+        url = build_onedev_clone_url(base_url, str(project).strip())
+    except (GitError, ValueError) as exc:
+        detail = (
+            format_git_diagnostic(exc, secrets_list=secrets)
+            if isinstance(exc, GitError)
+            else type(exc).__name__
+        )
+        return CheckResult(
+            "git", False, "git TLS policy invalid: {0}".format(detail)
+        )
+    warn_bits = list(policy.warning_messages())
+    try:
+        sha = ls_remote_ref(
+            url,
+            ref,
+            git_executable=git_executable,
+            timeout_s=float(timeout_s),
+            tls_policy=policy,
+        )
+    except GitError as exc:
+        detail = "ls-remote failed {0}".format(
+            format_git_diagnostic(exc, secrets_list=secrets)
+        )
+        if warn_bits:
+            detail = detail + " | WARN " + " | WARN ".join(warn_bits)
+        return CheckResult("git", False, detail)
+    detail = (
+        "ls-remote ok remote={0} ref={1} sha={2} tls_verify={3}; "
+        "read-only probe, no LLM or publication".format(
+            safe_remote_display(url), ref, sha[:12], settings.verify
+        )
+    )
+    if settings.ca_file:
+        detail = detail + " ca_file={0}".format(settings.ca_file)
+    if settings.security_level is not None:
+        detail = detail + " tls_security_level={0}".format(
+            settings.security_level
+        )
+    if warn_bits:
+        detail = detail + " | WARN " + " | WARN ".join(warn_bits)
+    return CheckResult("git", True, detail)
+
+
 def run_doctor_suite(
-    checks=CHECK_NAMES,  # type: Sequence[str]
+    checks=None,  # type: Optional[Sequence[str]]
     config_path=None,  # type: Optional[str]
     explicit_model=None,  # type: Optional[str]
     llm_mode="live",  # type: str
@@ -495,9 +666,12 @@ def run_doctor_suite(
     environ=None,  # type: Optional[Mapping[str, str]]
     llm_opener=None,  # type: Optional[Any]
     debug=False,  # type: bool
+    git_project=None,  # type: Optional[str]
+    git_ref="refs/heads/main",  # type: str
+    git_timeout_s=15.0,  # type: float
 ):
     # type: (...) -> DoctorSuiteReport
-    wanted = tuple(checks) if checks else CHECK_NAMES
+    wanted = tuple(checks) if checks else DEFAULT_CHECK_NAMES
     unknown = [name for name in wanted if name not in CHECK_NAMES]
     if unknown:
         raise ValueError(f"unknown doctor checks: {', '.join(unknown)}")
@@ -515,7 +689,10 @@ def run_doctor_suite(
     # Config resolution is mandatory whenever config, llm, or onedev is
     # selected so TLS and aliases cannot be bypassed.
     need_config = (
-        "config" in wanted or "llm" in wanted or "onedev" in wanted
+        "config" in wanted
+        or "llm" in wanted
+        or "onedev" in wanted
+        or "git" in wanted
     )
     if need_config:
         cfg_result, loaded_config, model_alias = check_config(
@@ -537,6 +714,12 @@ def run_doctor_suite(
                 report.checks.append(
                     CheckResult(
                         "onedev", False, "skipped (config failed)", skipped=True
+                    )
+                )
+            if "git" in wanted:
+                report.checks.append(
+                    CheckResult(
+                        "git", False, "skipped (config failed)", skipped=True
                     )
                 )
             return report
@@ -561,6 +744,18 @@ def run_doctor_suite(
                 environ=environ,
                 tls=tls,
                 debug=debug,
+            )
+        )
+
+    if "git" in wanted:
+        report.checks.append(
+            check_git_remote(
+                config=loaded_config,
+                project=git_project,
+                ref=git_ref,
+                environ=environ,
+                git_executable=git_executable,
+                timeout_s=git_timeout_s,
             )
         )
 

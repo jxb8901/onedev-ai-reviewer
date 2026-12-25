@@ -32,9 +32,10 @@ File bodies are read with a hard byte cap; oversized content is
 Conservative planning without a tokenizer (same assumption as the
 review engine: up to one token per byte). When a review is in scope,
 selection uses the **same serialized prompt measurement**
-(`measure_prompt_bytes`) and the same
-`output_reserve_tokens` + `safety_margin_tokens` as the engine, so
-optional items are omitted before an aggregate prompt rejection.
+(`measure_prompt_bytes`, including trusted operator instructions) and
+the same `output_reserve_tokens` + `safety_margin_tokens` as the
+engine, so optional items are omitted before an aggregate prompt
+rejection.
 
 Standalone `knowledge-load` (no review) uses:
 
@@ -103,9 +104,14 @@ selected/skipped counts on stderr.
 
 ## Limitations
 
-- No profile-based or AI-assisted selection (later roadmap).
-- No knowledge suggestions publication (structured suggestions are
-  OAR-08 schema / later publisher work).
+- Skill directories, catalog metadata and the supply manifest are
+  documented in [skills.md](skills.md) (#48). Legacy file lists remain
+  supported. Profile selection of skill roots and IDs is #37. In-review
+  retrieval by catalog ID is #55.
+- No AI-assisted selection.
+- Human-only knowledge suggestions (#49) target skill IDs and approved
+  reference IDs after selection. See [suggestions.md](suggestions.md).
+  OAR never writes knowledge.
 - Context limit and token estimates are unverified against real
   gateway tokenizers.
 - Real acceptance requires an internal knowledge root; public CI uses

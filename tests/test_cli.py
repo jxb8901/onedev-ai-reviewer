@@ -35,6 +35,8 @@ class CliTest(unittest.TestCase):
         self.assertIn("diagnostics-demo", out)
         self.assertIn("validate-result", out)
         self.assertIn("knowledge-load", out)
+        self.assertIn("skill-catalog", out)
+        self.assertIn("skill-load", out)
         self.assertIn("review", out)
 
     def test_help(self):

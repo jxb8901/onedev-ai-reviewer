@@ -141,7 +141,7 @@ class FixedChinesePromptTests(unittest.TestCase):
         system = system_prompt_for(_SYSTEM_PROMPT)
         self.assertTrue(system.startswith(_SYSTEM_PROMPT))
         self.assertIn(CHINESE_LOCALE_INSTRUCTION, system)
-        self.assertIn("reviewer-authored evidence", system)
+        self.assertIn("verbatim contiguous whole lines", system)  # #76
         self.assertIn("literal source excerpts unchanged", system)
         self.assertIn("問題：", system)
         self.assertIn("建議：", system)
@@ -373,7 +373,7 @@ class FixedChineseMarkdownTests(unittest.TestCase):
 
 
 class NoLanguageSelectionTests(unittest.TestCase):
-    def test_config_rejects_review_section(self):
+    def test_config_rejects_review_language(self):
         raw = {
             "version": 1,
             "models": {"qwen": {"enabled": True}},
@@ -387,7 +387,8 @@ class NoLanguageSelectionTests(unittest.TestCase):
             {"version": 1, "models": {"qwen": {"enabled": True}}},
             source="test",
         )
-        self.assertFalse(hasattr(cfg, "review") and getattr(cfg, "review", None))
+        self.assertIsNone(cfg.review.instructions_file)
+        self.assertIsNone(cfg.review.default_profile)
 
     def test_cli_has_no_language_flag(self):
         help_text = build_parser().format_help()

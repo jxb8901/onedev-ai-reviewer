@@ -35,7 +35,7 @@ From a clean checkout (no network required by the builder):
 
 ```sh
 SOURCE_COMMIT="$(git rev-parse HEAD)" \
-  python3 packaging/build_offline_tarball.py --version 0.1.0-ci
+  SOURCE_COMMIT=$(git rev-parse HEAD) python3 packaging/build_offline_tarball.py --ci-version
 # designated operator version: VERSION/runtime/changelog/guide must match
 SOURCE_COMMIT="$(git rev-parse HEAD)" \
   python3 packaging/build_offline_tarball.py --acceptance

@@ -1,7 +1,7 @@
 # OneDev AI Reviewer (OAR)
 Lightweight, memory-aware and knowledge-aware AI code reviewer for self-hosted OneDev.
 
-**Status:** V0.1.0 development. CLI bootstrap through offline packaging, plus live CLI review wiring (#33): `oar review --project … --pr-number … --repo …` resolves identity via OneDev+Git, uses the OpenAI-compatible adapter and adaptive budget, and publishes one advisory comment only with explicit `--publish` (dry-run default). Synthetic mock review (explicit SHAs/diff) remains separate and never publishes to OneDev. Enterprise OneDev/gateway contracts are unverified until #13. Formal `v0.1.0-rc1` waits on maintainer publication after blocking fixes (including #32) and RC packaging.
+**Status:** V0.2.0 formal release (tag `v0.2.0` (`0.2.0`)), maintainer-accepted after manual acceptance of the 0.2.0-rc2 candidate (#51, approved 2026-12-25); this release is an identity-only version bump from that accepted tree. RC2 fixes the RC1 acceptance blocker where live review failed at Git `ls-remote` on TLS while REST used the configured policy: Git HTTPS now uses the same trusted `tls.onedev` verify/CA/security-level settings, scoped per subprocess to the exact OneDev origin, with classified sanitized diagnostics and an opt-in `doctor --check git` probe. It also clarifies coverage semantics (missing external context alone is not incomplete; structured coverage reason/limitations; validated partial findings stay local-only), resolves finding anchors deterministically from verbatim evidence with verified file-only fallback, accepts uppercase Rule IDs such as `SQL-001` with exact case-sensitive identity, and adds bounded review recovery (#79: trusted `review.recovery`, enabled by default with one shared retry for eligible malformed/incomplete/output-length/transient-HTTP failures, cumulative budgets, at most one publication). RC1 remains immutable. Integrates the #54 tool controller, #48 skill registry, #37 trusted profiles, #56 LLM observability, #55 skill retrieval, #52 rule IDs with validated finding references, #67 optional per-alias configured capability evidence, #42 Phase A verified finding anchors with source-derived code navigation, #49 human-only knowledge suggestions, and optional #43 native inline comments behind `publication.inline_comments`. Live CLI review (`oar review --project … --pr-number … --repo …`) resolves identity via OneDev+Git, uses the OpenAI-compatible adapter and adaptive budget, and publishes the advisory summary only with explicit `--publish` (dry-run default). Inline writes stay off unless enabled in trusted config with an operator-verified contract for the actual server and version; otherwise publication stays summary-only. Synthetic mock review remains separate and never publishes to OneDev. Recovery makes no extra LLM call unless an eligible failure consumes the bounded allowance. Custom publication templates (#37) and the optional benchmark harness (#53) remain deferred and are not part of this release.
 
 Python CLI for native Linux, initially targeting OneDev 16.5.8 Community and configurable enterprise LLM gateways. No Docker, database or agent framework. Advisory review only; humans merge.
 
@@ -14,10 +14,15 @@ V1 goals: external knowledge, shared PR memory, bounded read-only source expansi
 - [Git repository access](docs/git-access.md)
 - [LLM gateway adapter](docs/llm-gateway.md)
 - [Configuration & model aliases](docs/configuration.md) (sample: `config.example.json`, fictional endpoint)
-- [Structured diagnostics](docs/diagnostics.md)
+- [Structured diagnostics](docs/diagnostics.md) (#56 review telemetry on stderr)
 - [Review result validation](docs/review-result.md)
 - [Knowledge loader & context budget](docs/knowledge.md) (samples: `samples/knowledge/`)
+- [Skill registry, catalog and manifest](docs/skills.md) (samples: `samples/skills/`)
+- [Knowledge suggestions](docs/suggestions.md) (#49; human edits only)
+- [Trusted profiles and review instructions](docs/profiles.md) (samples: `samples/profiles/`)
 - [Review engine](docs/review-engine.md) (live project+PR or synthetic mock; dry-run default)
+- [Bounded tool controller](docs/tools.md) (default review stays single-shot per attempt; explicit json/native may retrieve skills)
+- Skill retrieval uses catalog IDs only (`get_skill` / `get_reference`, #55)
 - [PR summary publisher](docs/publisher.md) (advisory Markdown; live CLI `--publish` wired)
 - [Offline installation](docs/install.md)
 - [Acceptance (mock vs real)](docs/acceptance.md)
@@ -42,6 +47,8 @@ PYTHONPATH=src python3 -m oar doctor --help
 PYTHONPATH=src python3 -m oar diagnostics-demo --help
 PYTHONPATH=src python3 -m oar validate-result --help
 PYTHONPATH=src python3 -m oar knowledge-load --help
+PYTHONPATH=src python3 -m oar skill-catalog --help
+PYTHONPATH=src python3 -m oar skill-load --help
 PYTHONPATH=src python3 -m oar review --help
 ```
 

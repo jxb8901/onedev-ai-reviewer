@@ -9,7 +9,7 @@ accidental secrets) are never included.
 
 Usage (from repository root)::
 
-    python3 packaging/build_offline_tarball.py --version 0.1.0-ci
+    SOURCE_COMMIT=$(git rev-parse HEAD) python3 packaging/build_offline_tarball.py --ci-version
     SOURCE_COMMIT=$(git rev-parse HEAD) python3 packaging/build_offline_tarball.py --acceptance
 """
 
@@ -79,6 +79,18 @@ def _read_runtime_version() -> str:
             if raw:
                 return raw
     raise SystemExit("could not read __version__ from src/oar/__init__.py")
+
+
+def _ci_version() -> str:
+    """Synthetic CI package version: ``<runtime>-ci.<source sha12>``.
+
+    Keeps the runtime version visible (no stale placeholder) while the
+    ``-ci.<sha>`` suffix makes clear it is not an acceptance package.
+    """
+    commit = os.environ.get("SOURCE_COMMIT", "").strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{12,40}", commit):
+        raise SystemExit("--ci-version requires SOURCE_COMMIT (hex sha)")
+    return "{}-ci.{}".format(_read_runtime_version(), commit[:12])
 
 
 def _git_tracked_files() -> List[str]:
@@ -431,11 +443,17 @@ def main(argv: Optional[List[str]]= None) -> int:
         help="output directory (default: ./dist)",
     )
     parser.add_argument(
+        "--ci-version", action="store_true",
+        help="synthetic CI package version <runtime>-ci.<SOURCE_COMMIT sha12>",
+    )
+    parser.add_argument(
         "--acceptance", action="store_true",
         help="strict versioned operator package; requires SOURCE_COMMIT and guide",
     )
     args = parser.parse_args(argv)
-    version = _read_version(args.version)
+    if args.ci_version and (args.version or args.acceptance):
+        parser.error("--ci-version cannot combine with --version/--acceptance")
+    version = _ci_version() if args.ci_version else _read_version(args.version)
     if "/" in version or "\\" in version or version in (".", ".."):
         print("error: invalid version token", file=sys.stderr)
         return 2

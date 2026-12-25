@@ -7,8 +7,11 @@ selection to ``doctor``, OAR-06 adds ``diagnostics-demo``, OAR-07 adds
 ``review`` (synthetic mock path), OAR-08 adds ``validate-result``,
 OAR-09 adds the publisher library, OAR-10 adds ``knowledge-load``,
 OAR-11 expands ``doctor`` with prerequisites, config and optional OneDev
-checks plus offline packaging, and #33 wires live ``review`` (project +
-PR number, trusted config/model, dry-run default, explicit ``--publish``).
+checks plus offline packaging, #33 wires live ``review`` (project +
+PR number, trusted config/model, dry-run default, explicit ``--publish``),
+#54 adds the shared tool controller, #48 adds
+``skill-catalog`` / ``skill-load``, and #55 adds catalog-ID skill
+retrieval on an explicit json/native protocol.
 """
 
 
@@ -42,6 +45,7 @@ from oar.config import (
     Config,
     ConfigError,
     KnowledgeConfig,
+    SkillsConfig,
     load_config,
     resolve_model,
 )
@@ -62,7 +66,15 @@ from oar.knowledge import (
     manifest_to_summary,
 )
 from oar.reviewer import MAX_DIFF_BYTES, ReviewEngine, ReviewInput
-from oar.doctor import CHECK_NAMES, run_doctor_suite
+from oar.skills import (
+    CombinedKnowledgeProvider,
+    SkillError,
+    SkillKnowledgeProvider,
+    SkillSpec,
+    build_skill_catalog,
+    manifest_to_summary as skill_manifest_to_summary,
+)
+from oar.doctor import CHECK_NAMES, DEFAULT_CHECK_NAMES, run_doctor_suite
 from oar.live_review import LiveReviewAdapters, LiveReviewError, run_live_review
 from oar.llm import MockLLMClient
 from oar.result import (
@@ -234,7 +246,9 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "limit to one check (repeatable): "
             + ", ".join(CHECK_NAMES)
-            + " (default: all)"
+            + " (default: "
+            + ", ".join(DEFAULT_CHECK_NAMES)
+            + "; git is opt-in only)"
         ),
     )
     doctor.add_argument(
@@ -274,7 +288,21 @@ def build_parser() -> argparse.ArgumentParser:
     doctor.add_argument(
         "--git",
         default="git",
-        help="trusted git executable for the prereq check (default: git)",
+        help="trusted git executable for prereq/git checks (default: git)",
+    )
+    doctor.add_argument(
+        "--project",
+        default=None,
+        help=(
+            "OneDev project path for the opt-in git check "
+            "(--check git --project group/name); read-only ls-remote "
+            "with the trusted OneDev TLS policy, no LLM or writes"
+        ),
+    )
+    doctor.add_argument(
+        "--git-ref",
+        default="refs/heads/main",
+        help="ref for the opt-in git check (default: refs/heads/main)",
     )
     doctor.add_argument(
         "--debug",
@@ -553,6 +581,117 @@ def build_parser() -> argparse.ArgumentParser:
         help="Write manifest JSON to this path",
     )
 
+    skill_catalog = subparsers.add_parser(
+        "skill-catalog",
+        help=(
+            "List trusted skill catalog metadata under operator roots "
+            "(#48). No model call; bodies are not printed."
+        ),
+        description=(
+            "Scan trusted skill roots, validate SKILL.md / skill.json / "
+            "references, and print bounded catalog metadata (IDs, "
+            "descriptions, tags, match rules). Does not load skill bodies "
+            "into a review prompt."
+        ),
+    )
+    skill_catalog.add_argument(
+        "--root",
+        action="append",
+        default=[],
+        dest="skill_roots",
+        help="trusted skill root directory (repeatable; overrides config)",
+    )
+    skill_catalog.add_argument(
+        "--config",
+        default=None,
+        help="trusted JSON config path (skills section)",
+    )
+    skill_catalog.add_argument(
+        "--json",
+        action="store_true",
+        help="Print catalog JSON on stdout",
+    )
+
+    skill_load = subparsers.add_parser(
+        "skill-load",
+        help=(
+            "Select and load trusted skills with context budget (#48). "
+            "Synthetic fixtures only; no network."
+        ),
+        description=(
+            "Build the skill catalog, load mandatory skills and required "
+            "references, apply optional ID / path / import selection, "
+            "reject oversized mandatory context (never truncate), and "
+            "print a SHA256 manifest of supplied content."
+        ),
+    )
+    skill_load.add_argument(
+        "--root",
+        action="append",
+        default=[],
+        dest="skill_roots",
+        help="trusted skill root directory (repeatable; overrides config)",
+    )
+    skill_load.add_argument(
+        "--mandatory",
+        action="append",
+        default=[],
+        dest="skill_mandatory",
+        help="mandatory skill id (repeatable)",
+    )
+    skill_load.add_argument(
+        "--optional",
+        action="append",
+        default=[],
+        dest="skill_optional",
+        help="optional skill id (repeatable)",
+    )
+    skill_load.add_argument(
+        "--changed-path",
+        action="append",
+        default=[],
+        help="changed path used for match.paths (repeatable)",
+    )
+    skill_load.add_argument(
+        "--diff-file",
+        type=Path,
+        default=None,
+        help="optional unified diff used for match.imports",
+    )
+    skill_load.add_argument(
+        "--config",
+        default=None,
+        help="trusted JSON config path (skills section + model limit)",
+    )
+    skill_load.add_argument(
+        "--model",
+        default=None,
+        help="model alias whose context_limit_tokens feeds the budget",
+    )
+    skill_load.add_argument(
+        "--context-limit-tokens",
+        type=int,
+        default=None,
+        help="override context limit for budget planning",
+    )
+    skill_load.add_argument(
+        "--already-used-bytes",
+        type=int,
+        default=0,
+        help="bytes already consumed by non-skill context (default 0)",
+    )
+    skill_load.add_argument(
+        "--json",
+        action="store_true",
+        help="Print manifest JSON on stdout (in addition to summary)",
+    )
+    skill_load.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="Write manifest JSON to this path",
+    )
+
     review = subparsers.add_parser(
         "review",
         help=(
@@ -565,8 +704,12 @@ def build_parser() -> argparse.ArgumentParser:
             "defaults to live: --project/--pr-number, repository.root "
             "or --repo, OpenAI-compatible adapter (consumes tokens even "
             "on dry-run). Dry-run means no OneDev writes. Explicit "
-            "--publish creates at most one attributed comment after a "
-            "SHA recheck. Mock/synthetic mode requires --mode mock plus "
+            "--publish creates the advisory summary comment after a "
+            "SHA recheck. Optional native inline comments require trusted "
+            "publication.inline_comments.enabled plus an operator-verified "
+            "deployment contract for the actual server and version; "
+            "otherwise publication stays summary-only. "
+            "Mock/synthetic mode requires --mode mock plus "
             "explicit SHAs/diff and never publishes to OneDev."
         ),
     )
@@ -631,6 +774,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="changed path (repeatable; synthetic mode)",
     )
     review.add_argument("--model", default=None, help="explicit model alias")
+    review.add_argument(
+        "--profile",
+        default=None,
+        help="trusted review profile id (overrides project mapping)",
+    )
+    review.add_argument(
+        "--instructions-file",
+        type=Path,
+        default=None,
+        help="trusted UTF-8 review instructions file (overrides profile/config)",
+    )
     review.add_argument("--config", default=None, help="trusted JSON config path")
     review.add_argument(
         "--mock-response-file",
@@ -656,7 +810,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--publish",
         action="store_true",
         help=(
-            "explicitly publish one advisory PR comment (live mode only; "
+            "explicitly publish the advisory summary comment and, only "
+            "when trusted config enables inline comments and the 16.8 "
+            "API is present, eligible native code comments (live mode only; "
             "dry-run is the default and performs no writes)"
         ),
     )
@@ -700,12 +856,53 @@ def build_parser() -> argparse.ArgumentParser:
         help="root-relative optional .md path (repeatable; OAR-10)",
     )
     review.add_argument(
+        "--skill-root",
+        action="append",
+        default=[],
+        dest="skill_roots",
+        help="trusted skill root (repeatable; overrides config; #48)",
+    )
+    review.add_argument(
+        "--skill-mandatory",
+        action="append",
+        default=[],
+        dest="skill_mandatory",
+        help="mandatory skill id (repeatable; #48)",
+    )
+    review.add_argument(
+        "--skill-optional",
+        action="append",
+        default=[],
+        dest="skill_optional",
+        help="optional skill id (repeatable; #48)",
+    )
+    review.add_argument(
         "--debug",
         action="store_true",
         help=(
-            "include full redacted exception traceback chains in trusted "
-            "local review diagnostics (never prints Authorization, "
-            "prompt, or response bodies)"
+            "per-call LLM telemetry on stderr plus redacted traceback "
+            "chains in trusted local review diagnostics (never prints "
+            "Authorization, prompt, or response bodies)"
+        ),
+    )
+    review.add_argument(
+        "--show-reasoning",
+        action="store_true",
+        help=(
+            "with --debug, display gateway-returned reasoning on a "
+            "trusted interactive terminal only; suppressed in CI/non-TTY "
+            "and never persisted or published"
+        ),
+    )
+    review.add_argument(
+        "--capability-evidence",
+        type=Path,
+        default=None,
+        help=(
+            "trusted sanitized #30 capability probe JSON for the selected "
+            "alias (operator path only; never PR-controlled). Overrides the "
+            "configured models.<alias>.capability_evidence path; an invalid "
+            "override does not fall back"
         ),
     )
     return parser
@@ -758,6 +955,7 @@ def _build_knowledge_provider(
     max_context_length=None,  # type: Optional[int]
     server_context_limit=None,  # type: Optional[int]
     safety_margin_ratio=None,  # type: Optional[float]
+    extra_system="",  # type: str
 ):
     # type: (...) -> Optional[FileKnowledgeProvider]
     if knowledge.root is None:
@@ -786,7 +984,116 @@ def _build_knowledge_provider(
         server_context_limit=server_context_limit,
         safety_margin_ratio=safety_margin_ratio,
     )
-    return FileKnowledgeProvider(spec=spec, budget=budget)
+    return FileKnowledgeProvider(
+        spec=spec, budget=budget, extra_system=extra_system or ""
+    )
+
+
+def _merge_skills_config(
+    config: Config,
+    *,
+    roots: List[str],
+    mandatory: List[str],
+    optional: List[str],
+    base=None,  # type: Optional[SkillsConfig]
+) -> SkillsConfig:
+    """CLI overrides layered on trusted config or profile skills."""
+    if base is None:
+        base = config.skills
+    chosen_roots = tuple(str(root) for root in roots) if roots else base.roots
+    chosen_mandatory = tuple(mandatory) if mandatory else base.mandatory
+    chosen_optional = tuple(optional) if optional else base.optional
+    if not chosen_roots and (chosen_mandatory or chosen_optional):
+        raise ConfigError(
+            "skill roots are required when mandatory or optional "
+            "skill IDs are set"
+        )
+    return SkillsConfig(
+        roots=chosen_roots,
+        mandatory=chosen_mandatory,
+        optional=chosen_optional,
+        match_optional=base.match_optional,
+        max_file_bytes=base.max_file_bytes,
+        max_total_bytes=base.max_total_bytes,
+    )
+
+
+def _build_skill_provider(
+    skills,  # type: SkillsConfig
+    context_limit_tokens,  # type: Optional[int]
+    already_used_bytes=0,  # type: int
+    output_reserve_tokens=None,  # type: Optional[int]
+    safety_margin_tokens=512,  # type: int
+    max_context_length=None,  # type: Optional[int]
+    server_context_limit=None,  # type: Optional[int]
+    safety_margin_ratio=None,  # type: Optional[float]
+    extra_system="",  # type: str
+):
+    # type: (...) -> Optional[SkillKnowledgeProvider]
+    if not skills.roots:
+        return None
+    reserve = 4096 if output_reserve_tokens is None else output_reserve_tokens
+    spec = SkillSpec(
+        roots=skills.roots,
+        mandatory=skills.mandatory,
+        optional=skills.optional,
+        match_optional=skills.match_optional,
+        max_file_bytes=skills.max_file_bytes,
+        max_total_bytes=skills.max_total_bytes,
+    )
+    budget = ContextBudget(
+        context_limit_tokens=context_limit_tokens,
+        output_reserve_tokens=reserve,
+        safety_margin_tokens=safety_margin_tokens,
+        already_used_bytes=already_used_bytes,
+        max_context_length=max_context_length,
+        server_context_limit=server_context_limit,
+        safety_margin_ratio=safety_margin_ratio,
+    )
+    return SkillKnowledgeProvider(
+        spec=spec, budget=budget, extra_system=extra_system or ""
+    )
+
+
+def _build_review_provider(
+    knowledge,  # type: KnowledgeConfig
+    skills,  # type: SkillsConfig
+    context_limit_tokens,  # type: Optional[int]
+    already_used_bytes=0,  # type: int
+    output_reserve_tokens=None,  # type: Optional[int]
+    max_context_length=None,  # type: Optional[int]
+    server_context_limit=None,  # type: Optional[int]
+    safety_margin_ratio=None,  # type: Optional[float]
+    extra_system="",  # type: str
+):
+    knowledge_provider = _build_knowledge_provider(
+        knowledge,
+        context_limit_tokens,
+        already_used_bytes=already_used_bytes,
+        output_reserve_tokens=output_reserve_tokens,
+        max_context_length=max_context_length,
+        server_context_limit=server_context_limit,
+        safety_margin_ratio=safety_margin_ratio,
+        extra_system=extra_system or "",
+    )
+    skill_provider = _build_skill_provider(
+        skills,
+        context_limit_tokens,
+        already_used_bytes=already_used_bytes,
+        output_reserve_tokens=output_reserve_tokens,
+        safety_margin_tokens=knowledge.safety_margin_tokens,
+        max_context_length=max_context_length,
+        server_context_limit=server_context_limit,
+        safety_margin_ratio=safety_margin_ratio,
+        extra_system=extra_system or "",
+    )
+    if knowledge_provider is None:
+        return skill_provider
+    if skill_provider is None:
+        return knowledge_provider
+    return CombinedKnowledgeProvider(
+        knowledge=knowledge_provider, skills=skill_provider
+    )
 
 
 def _run_onedev_probe(args: argparse.Namespace) -> int:
@@ -933,6 +1240,13 @@ def _run_doctor_probe(args: argparse.Namespace) -> int:
     if args.checks:
         print(
             "error: --check cannot be combined with --probe-capabilities "
+            "or --probe-limits",
+            file=sys.stderr,
+        )
+        return 2
+    if getattr(args, "project", None) is not None:
+        print(
+            "error: --project cannot be combined with --probe-capabilities "
             "or --probe-limits",
             file=sys.stderr,
         )
@@ -1123,7 +1437,19 @@ def _run_doctor(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 2
-    checks = tuple(args.checks) if args.checks else CHECK_NAMES
+    checks = tuple(args.checks) if args.checks else DEFAULT_CHECK_NAMES
+    if getattr(args, "project", None) is not None and "git" not in checks:
+        print(
+            "error: --project requires --check git",
+            file=sys.stderr,
+        )
+        return 2
+    if "git" in checks and not getattr(args, "project", None):
+        print(
+            "error: --check git requires --project <project-path>",
+            file=sys.stderr,
+        )
+        return 2
     try:
         report = run_doctor_suite(
             checks=checks,
@@ -1133,6 +1459,8 @@ def _run_doctor(args: argparse.Namespace) -> int:
             connect_onedev=args.connect,
             git_executable=args.git,
             debug=bool(getattr(args, "debug", False)),
+            git_project=getattr(args, "project", None),
+            git_ref=getattr(args, "git_ref", "refs/heads/main"),
         )
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -1275,9 +1603,214 @@ def _run_knowledge_load(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_skill_catalog(args: argparse.Namespace) -> int:
+    try:
+        config = load_config(args.config)
+        skills_cfg = _merge_skills_config(
+            config,
+            roots=args.skill_roots,
+            mandatory=[],
+            optional=[],
+        )
+        if not skills_cfg.roots:
+            raise ConfigError(
+                "skill roots are required (--root or config skills.roots)"
+            )
+        catalog = build_skill_catalog(
+            skills_cfg.roots, max_file_bytes=skills_cfg.max_file_bytes
+        )
+    except (ConfigError, SkillError, KnowledgeError, ValueError, OSError) as exc:
+        stage = getattr(exc, "stage", "skills")
+        sys.stderr.write("skill-catalog failed stage={0}: {1}\n".format(stage, exc))
+        return 1 if bool(getattr(exc, "incomplete", False)) else 2
+    payload = catalog.to_public_dict()
+    if args.json:
+        sys.stdout.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+    else:
+        sys.stdout.write("oar skill-catalog\n")
+        sys.stdout.write("roots={0}\n".format(",".join(catalog.roots)))
+        sys.stdout.write("skill_count={0}\n".format(len(catalog.entries)))
+        for entry in catalog.entries:
+            sys.stdout.write(
+                "skill id={0} tags={1} refs={2} desc={3}\n".format(
+                    entry.id,
+                    ",".join(entry.tags) or "-",
+                    len(entry.references),
+                    entry.description or "-",
+                )
+            )
+    return 0
+
+
+def _skill_review_stub(args):
+    # type: (argparse.Namespace) -> Optional[ReviewInput]
+    changed = tuple(getattr(args, "changed_path", []) or [])
+    diff = ""
+    diff_file = getattr(args, "diff_file", None)
+    if diff_file is not None:
+        diff = _read_bounded(diff_file, MAX_DIFF_BYTES)
+    if not changed and not diff:
+        return None
+    dummy = "a" * 40
+    return ReviewInput(
+        project="skill-load",
+        pr_number=1,
+        title="",
+        description="",
+        source_sha=dummy,
+        target_sha=dummy,
+        merge_base_sha=dummy,
+        diff=diff or "diff --git a/x b/x\n",
+        changed_paths=changed or ("x",),
+        diff_complete=True,
+        diff_truncated=False,
+        diff_empty=not bool(diff.strip()) if diff else False,
+        diff_byte_length=len((diff or "diff --git a/x b/x\n").encode("utf-8")),
+        diff_evidence_source="skill-load match fixture",
+    )
+
+
+def _run_skill_load(args: argparse.Namespace) -> int:
+    try:
+        config = load_config(args.config)
+        selected = resolve_model(config, explicit=args.model)
+        skills_cfg = _merge_skills_config(
+            config,
+            roots=args.skill_roots,
+            mandatory=args.skill_mandatory,
+            optional=args.skill_optional,
+        )
+        if not skills_cfg.roots:
+            raise ConfigError(
+                "skill roots are required (--root or config skills.roots)"
+            )
+        from oar.config import unified_reserve_for
+
+        limit = (
+            args.context_limit_tokens
+            if args.context_limit_tokens is not None
+            else selected.model.context_limit_tokens
+        )
+        if args.already_used_bytes < 0:
+            raise ConfigError("--already-used-bytes must be non-negative")
+        reserve = unified_reserve_for(selected.model, config.knowledge)
+        provider = _build_skill_provider(
+            skills_cfg,
+            context_limit_tokens=limit,
+            already_used_bytes=args.already_used_bytes,
+            output_reserve_tokens=reserve,
+            safety_margin_tokens=config.knowledge.safety_margin_tokens,
+            max_context_length=selected.model.max_context_length,
+            server_context_limit=selected.model.server_context_limit,
+            safety_margin_ratio=selected.model.safety_margin_ratio,
+        )
+        assert provider is not None
+        review = _skill_review_stub(args)
+        _items, manifest = provider.load_with_manifest(review)
+    except (ConfigError, SkillError, KnowledgeError, ValueError, OSError) as exc:
+        stage = getattr(exc, "stage", "skills")
+        incomplete = bool(getattr(exc, "incomplete", False))
+        sys.stderr.write("skill-load failed stage={0}: {1}\n".format(stage, exc))
+        return 1 if incomplete else 2
+
+    sys.stdout.write(skill_manifest_to_summary(manifest))
+    payload = manifest.to_public_dict()
+    if args.json:
+        sys.stdout.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+    if args.output is not None:
+        try:
+            args.output.write_text(
+                json.dumps(payload, indent=2, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+        except OSError as exc:
+            path_s = safe_message(str(args.output), limit=200)
+            reason = safe_message(exc, limit=160)
+            sys.stderr.write(
+                "skill-load failed to write output "
+                "path={0} error={1}: {2}\n".format(
+                    path_s, type(exc).__name__, reason
+                )
+            )
+            return 2
+        sys.stdout.write("wrote_manifest={0}\n".format(args.output))
+    return 0
+
+
 # Test-only injection for synthetic HTTP/Git CLI E2E (#33). Production
 # CLI leaves this None; never set from untrusted PR content.
 _LIVE_ADAPTERS_FOR_TESTS = None  # type: Optional[LiveReviewAdapters]
+
+
+def _review_cli_guard(args):
+    # type: (argparse.Namespace) -> Optional[int]
+    if getattr(args, "show_reasoning", False) and not getattr(args, "debug", False):
+        print("error: --show-reasoning requires --debug", file=sys.stderr)
+        return 2
+    return None
+
+
+def _load_review_capability(args, alias, config=None):
+    # type: (argparse.Namespace, str, Any) -> Any
+    from oar.config import resolve_configured_capability_evidence_path
+    from oar.telemetry import load_selected_capability_evidence
+
+    cli_path = getattr(args, "capability_evidence", None)
+    configured_path = None
+    if config is not None:
+        configured_path = resolve_configured_capability_evidence_path(
+            config, alias
+        )
+    return load_selected_capability_evidence(
+        cli_path, configured_path, expected_alias=alias
+    )
+
+
+def _make_cli_telemetry(args, alias, capability, secrets, protocol="none"):
+    # type: (argparse.Namespace, str, Any, Sequence[str], str) -> Any
+    from oar.telemetry import TelemetrySession
+
+    def _emit(line):
+        # type: (str) -> None
+        sys.stderr.write(line)
+
+    return TelemetrySession(
+        alias=alias,
+        protocol=protocol if protocol in ("none", "json", "native") else "none",
+        debug=bool(getattr(args, "debug", False)),
+        emit=_emit,
+        secrets_list=secrets,
+        capability=capability,
+    )
+
+
+def _reasoning_display_callback(args, secrets):
+    # type: (argparse.Namespace, Sequence[str]) -> Optional[Any]
+    from oar.telemetry import reasoning_display_allowed, sanitize_reasoning_text
+
+    if not getattr(args, "show_reasoning", False):
+        return None
+
+    def _show(text):
+        # type: (str) -> None
+        allowed = reasoning_display_allowed(
+            bool(getattr(args, "debug", False)),
+            True,
+            stream=sys.stderr,
+        )
+        if not allowed:
+            sys.stderr.write(
+                "review_reasoning: suppressed "
+                "(trusted interactive terminal required; CI/non-TTY)\n"
+            )
+            return
+        cleaned = sanitize_reasoning_text(text, secrets_list=secrets)
+        sys.stderr.write("review_reasoning:\n")
+        sys.stderr.write(cleaned)
+        if not cleaned.endswith("\n"):
+            sys.stderr.write("\n")
+
+    return _show
 
 
 def _emit_review_side_channel(
@@ -1290,6 +1823,10 @@ def _emit_review_side_channel(
     diff_evidence,  # type: str
     provider=None,  # type: Any
     debug=False,  # type: bool
+    profile_id=None,  # type: Optional[str]
+    profile_source="none",  # type: str
+    instructions_source="none",  # type: str
+    telemetry=None,  # type: Any
 ):
     # type: (...) -> None
     sys.stderr.write(
@@ -1304,6 +1841,17 @@ def _emit_review_side_channel(
         )
     )
     sys.stderr.write(
+        "review_profile: {0} (selection: {1})\n".format(
+            display_identifier(profile_id or "none"),
+            display_identifier(profile_source),
+        )
+    )
+    sys.stderr.write(
+        "review_instructions: {0}\n".format(
+            display_identifier(instructions_source)
+        )
+    )
+    sys.stderr.write(
         "review_mode: {0}\n".format(display_identifier(mode_label))
     )
     # Fixed Traditional Chinese (#57); no language selector.
@@ -1311,6 +1859,60 @@ def _emit_review_side_channel(
     sys.stderr.write(
         "dry_run: {0}\n".format("false" if publish else "true")
     )
+    publication_outcome = getattr(report, "publication_outcome", "") or ""
+    publication_detail = getattr(report, "publication_detail", "") or ""
+    if publication_outcome:
+        sys.stderr.write(
+            "publication_outcome: {0}\n".format(
+                display_identifier(publication_outcome, limit=64)
+            )
+        )
+    if publication_detail:
+        sys.stderr.write(
+            "publication_detail: {0}\n".format(
+                display_identifier(publication_detail, limit=240)
+            )
+        )
+    publication_marker = getattr(report, "publication_marker", "") or ""
+    if publication_marker:
+        sys.stderr.write(
+            "publication_marker: {0}\n".format(
+                display_identifier(publication_marker, limit=240)
+            )
+        )
+    if getattr(report, "inline_receipts", ()) or publication_outcome in (
+        "complete",
+        "partial",
+        "summary_only",
+    ):
+        sys.stderr.write(
+            "inline_planned: {0}\ninline_created: {1}\n"
+            "inline_skipped: {2}\ninline_capped: {3}\n"
+            "inline_failed: {4}\ninline_unknown: {5}\n"
+            "inline_not_attempted: {6}\n".format(
+                int(getattr(report, "inline_planned", 0) or 0),
+                int(getattr(report, "inline_created", 0) or 0),
+                int(getattr(report, "inline_skipped", 0) or 0),
+                int(getattr(report, "inline_capped", 0) or 0),
+                int(getattr(report, "inline_failed", 0) or 0),
+                int(getattr(report, "inline_unknown", 0) or 0),
+                int(getattr(report, "inline_not_attempted", 0) or 0),
+            )
+        )
+        for item in tuple(getattr(report, "inline_receipts", ()) or ())[:100]:
+            sys.stderr.write(
+                "inline_receipt: {0} {1} {2}\n".format(
+                    display_identifier(
+                        getattr(item, "finding_id", "") or "", limit=64
+                    ),
+                    display_identifier(
+                        getattr(item, "outcome", "") or "", limit=32
+                    ),
+                    display_identifier(
+                        getattr(item, "receipt_id", "") or "", limit=64
+                    ),
+                )
+            )
     # Diff evidence labels are operator-facing provenance strings from
     # trusted CLI/engine code (not free-form PR text). Keep spaces/punct
     # readable; still bound length for log safety.
@@ -1328,6 +1930,13 @@ def _emit_review_side_channel(
                 manifest.content_digest,
             )
         )
+        if report.rule_digest:
+            sys.stderr.write(
+                "supplied_rules={0} rule_digest={1}\n".format(
+                    len(report.supplied_rule_ids),
+                    report.rule_digest,
+                )
+            )
         for skip in manifest.skipped:
             est = (
                 str(skip.estimated_bytes)
@@ -1346,6 +1955,25 @@ def _emit_review_side_channel(
     else:
         sys.stderr.write("knowledge: none configured\n")
     sys.stderr.write(report.render_diagnostics())
+    session = telemetry
+    if session is None:
+        session = getattr(report, "_telemetry_session", None)
+    if session is not None and hasattr(session, "render_summary"):
+        sys.stderr.write(session.render_summary())
+    elif getattr(report, "telemetry", None) is not None:
+        snap = report.telemetry
+        sys.stderr.write(
+            "review_usage: alias={0} protocol={1} calls={2} tools={3} "
+            "reported_total={4}\n".format(
+                getattr(snap, "alias", "") or "-",
+                getattr(snap, "protocol", "none"),
+                getattr(snap, "llm_calls", 0),
+                getattr(snap, "tool_calls", 0),
+                getattr(snap, "reported_total_tokens", None)
+                if getattr(snap, "reported_total_tokens", None) is not None
+                else "unknown",
+            )
+        )
     # Trusted local detail for engine failures only via the session-aware
     # path built into the report — never format_cause_chain here without
     # known secrets / prompt redaction context.
@@ -1357,6 +1985,9 @@ def _emit_review_side_channel(
 
 
 def _run_synthetic_review(args: argparse.Namespace) -> int:
+    guarded = _review_cli_guard(args)
+    if guarded is not None:
+        return guarded
     required = {
         "source_sha": args.source_sha,
         "target_sha": args.target_sha,
@@ -1388,7 +2019,19 @@ def _run_synthetic_review(args: argparse.Namespace) -> int:
         return 2
     try:
         config = load_config(args.config)
-        selected = resolve_model(config, explicit=args.model)
+        from oar.profiles import resolve_review_settings
+
+        settings = resolve_review_settings(
+            config,
+            project=args.project,
+            explicit_profile=args.profile,
+            explicit_instructions=args.instructions_file,
+            explicit_model=args.model,
+            knowledge_root=args.knowledge_root,
+            knowledge_mandatory=args.knowledge_mandatory,
+            knowledge_optional=args.knowledge_optional,
+        )
+        selected = settings.selected
         diff = _read_bounded(args.diff_file, MAX_DIFF_BYTES)
         mock_content = (
             _read_bounded(args.mock_response_file, 1024 * 1024)
@@ -1415,27 +2058,34 @@ def _run_synthetic_review(args: argparse.Namespace) -> int:
                 "caller-supplied synthetic CLI evidence (unverified)"
             ),
         )
-        knowledge_cfg = _merge_knowledge_config(
-            config,
-            root=args.knowledge_root,
-            mandatory=args.knowledge_mandatory,
-            optional=args.knowledge_optional,
-        )
+        knowledge_cfg = settings.knowledge
+        skills_cfg = settings.skills
+        if args.skill_roots or args.skill_mandatory or args.skill_optional:
+            skills_cfg = _merge_skills_config(
+                config,
+                roots=args.skill_roots,
+                mandatory=args.skill_mandatory,
+                optional=args.skill_optional,
+                base=skills_cfg,
+            )
         from oar.config import unified_reserve_for
 
         reserve = unified_reserve_for(selected.model, knowledge_cfg)
-        provider = _build_knowledge_provider(
+        provider = _build_review_provider(
             knowledge_cfg,
+            skills_cfg,
             context_limit_tokens=selected.model.context_limit_tokens,
             already_used_bytes=0,
             output_reserve_tokens=reserve,
             max_context_length=selected.model.max_context_length,
             server_context_limit=selected.model.server_context_limit,
             safety_margin_ratio=selected.model.safety_margin_ratio,
+            extra_system=settings.extra_system,
         )
     except (
         ConfigError,
         KnowledgeError,
+        SkillError,
         ValueError,
         OSError,
         UnicodeDecodeError,
@@ -1447,6 +2097,18 @@ def _run_synthetic_review(args: argparse.Namespace) -> int:
         value = os.environ.get(selected.model.api_key_env, "")
         if value:
             known_secrets = (value,)
+    try:
+        capability = _load_review_capability(args, selected.alias, config)
+    except (OSError, ValueError) as exc:
+        print("error: {0}".format(exc), file=sys.stderr)
+        return 2
+    telemetry = _make_cli_telemetry(
+        args,
+        selected.alias,
+        capability,
+        known_secrets,
+        protocol=settings.tool_protocol,
+    )
     engine = ReviewEngine(
         MockLLMClient(content=mock_content),
         knowledge=provider,
@@ -1458,6 +2120,15 @@ def _run_synthetic_review(args: argparse.Namespace) -> int:
         safety_margin_ratio=selected.model.safety_margin_ratio,
         known_secrets=known_secrets,
         debug=bool(getattr(args, "debug", False)),
+        extra_system=settings.extra_system,
+        telemetry=telemetry,
+        capability=capability,
+        on_reasoning=_reasoning_display_callback(args, known_secrets),
+        tool_protocol=settings.tool_protocol,
+        max_output_tokens=selected.model.max_output_tokens,
+        recovery=getattr(
+            getattr(config, "review", None), "recovery", None
+        ),
     )
     report = engine.run(review, model=selected.alias, publish=False)
     _emit_review_side_channel(
@@ -1472,11 +2143,18 @@ def _run_synthetic_review(args: argparse.Namespace) -> int:
         ),
         provider=provider,
         debug=bool(getattr(args, "debug", False)),
+        profile_id=settings.profile_id,
+        profile_source=settings.profile_source,
+        instructions_source=settings.instructions_source,
+        telemetry=telemetry,
     )
     return exit_code_for(report.status)
 
 
 def _run_live_review(args: argparse.Namespace) -> int:
+    guarded = _review_cli_guard(args)
+    if guarded is not None:
+        return guarded
     if any(
         getattr(args, name) is not None
         for name in ("source_sha", "target_sha", "merge_base_sha", "diff_file")
@@ -1503,12 +2181,52 @@ def _run_live_review(args: argparse.Namespace) -> int:
         return 2
     try:
         config = load_config(args.config)
-        selected = resolve_model(config, explicit=args.model)
-        knowledge_cfg = _merge_knowledge_config(
+        from oar.profiles import resolve_review_settings
+
+        settings = resolve_review_settings(
             config,
-            root=args.knowledge_root,
-            mandatory=args.knowledge_mandatory,
-            optional=args.knowledge_optional,
+            project=args.project,
+            explicit_profile=args.profile,
+            explicit_instructions=args.instructions_file,
+            explicit_model=args.model,
+            knowledge_root=args.knowledge_root,
+            knowledge_mandatory=args.knowledge_mandatory,
+            knowledge_optional=args.knowledge_optional,
+        )
+        selected = settings.selected
+        knowledge_cfg = settings.knowledge
+        skills_cfg = settings.skills
+        if args.skill_roots or args.skill_mandatory or args.skill_optional:
+            skills_cfg = _merge_skills_config(
+                config,
+                roots=args.skill_roots,
+                mandatory=args.skill_mandatory,
+                optional=args.skill_optional,
+                base=skills_cfg,
+            )
+        capability = _load_review_capability(args, selected.alias, config)
+        from oar.profiles import live_protocol_allowed
+
+        if not live_protocol_allowed(settings.tool_protocol, capability):
+            print(
+                "error: live tool protocol {0!r} requires verified #30 "
+                "capability evidence for alias {1}".format(
+                    settings.tool_protocol, selected.alias
+                ),
+                file=sys.stderr,
+            )
+            return 2
+        known_secrets = ()  # type: Tuple[str, ...]
+        if selected.model.api_key_env:
+            value = os.environ.get(selected.model.api_key_env, "")
+            if value:
+                known_secrets = (value,)
+        telemetry = _make_cli_telemetry(
+            args,
+            selected.alias,
+            capability,
+            known_secrets,
+            protocol=settings.tool_protocol,
         )
         report = run_live_review(
             project=args.project,
@@ -1516,6 +2234,7 @@ def _run_live_review(args: argparse.Namespace) -> int:
             config=config,
             selected=selected,
             knowledge=knowledge_cfg,
+            skills=skills_cfg,
             repo_override=args.repo,
             publish=bool(args.publish),
             allow_http=bool(args.allow_http),
@@ -1524,6 +2243,11 @@ def _run_live_review(args: argparse.Namespace) -> int:
             timeout_s=float(args.timeout),
             adapters=_LIVE_ADAPTERS_FOR_TESTS,
             debug=bool(getattr(args, "debug", False)),
+            extra_system=settings.extra_system,
+            telemetry=telemetry,
+            capability=capability,
+            on_reasoning=_reasoning_display_callback(args, known_secrets),
+            tool_protocol=settings.tool_protocol,
         )
     except LiveReviewError as exc:
         stage = getattr(exc, "stage", "live_review")
@@ -1558,7 +2282,7 @@ def _run_live_review(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 2
-    except (ConfigError, KnowledgeError, ValueError, OSError) as exc:
+    except (ConfigError, KnowledgeError, SkillError, ValueError, OSError) as exc:
         print("error: {0}".format(exc), file=sys.stderr)
         return 2
     _emit_review_side_channel(
@@ -1569,6 +2293,10 @@ def _run_live_review(args: argparse.Namespace) -> int:
         mode_label="live",
         diff_evidence=report.diff_evidence_source or "oar-04-git-diff",
         debug=bool(getattr(args, "debug", False)),
+        profile_id=settings.profile_id,
+        profile_source=settings.profile_source,
+        instructions_source=settings.instructions_source,
+        telemetry=telemetry,
     )
     return exit_code_for(report.status)
 
@@ -1652,6 +2380,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return _run_validate_result(args)
     if args.command == "knowledge-load":
         return _run_knowledge_load(args)
+    if args.command == "skill-catalog":
+        return _run_skill_catalog(args)
+    if args.command == "skill-load":
+        return _run_skill_load(args)
     if args.command == "review":
         return _run_review(args)
     parser.error(f"unknown command: {args.command}")

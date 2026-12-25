@@ -47,7 +47,10 @@ MAX_RESPONSE_BYTES = 1000000
 # and request ID is a success. Usage is optional (OAR-29). Every other
 # finish reason (length, content_filter, tool_calls, unknown values) is an
 # error; truncated/empty/malformed results are never success.
+# ``tool_calls`` is accepted only when the caller opts in (controller #54).
 SUCCESS_FINISH_REASONS = frozenset({"stop"})
+TOOL_CALL_FINISH_REASONS = frozenset({"tool_calls"})
+_REASONING_FIELDS = frozenset({"reasoning_content", "reasoning"})
 
 # "live" labels the OpenAI-compatible transport path only — not verified
 # enterprise contract evidence (#13).
@@ -75,16 +78,50 @@ def _display_identifier(value: object) -> str:
 
 
 @dataclass(frozen=True)
+class ToolCall:
+    """One native tool call. Arguments stay out of reprs/logs."""
+
+    id: str
+    name: str
+    arguments: str = field(repr=False)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.id, str) or not self.id.strip():
+            raise ValueError("tool call id must not be empty")
+        if not isinstance(self.name, str) or not self.name.strip():
+            raise ValueError("tool call name must not be empty")
+        if not isinstance(self.arguments, str):
+            raise ValueError("tool call arguments must be a string")
+
+
+@dataclass(frozen=True)
 class Message:
     role: str
     # Prompt content must never appear in reprs/logs.
     content: str = field(repr=False)
+    tool_call_id: Optional[str] = None
+    tool_calls: Tuple[ToolCall, ...] = ()
+    # Transient continuation only; never persisted or published (#54/#56).
+    reasoning: Optional[str] = field(default=None, repr=False)
+    reasoning_field: Optional[str] = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.role, str) or not self.role.strip():
             raise ValueError("message role must not be empty")
         if not isinstance(self.content, str):
             raise ValueError("message content must be a string")
+        if self.tool_call_id is not None and (
+            not isinstance(self.tool_call_id, str) or not self.tool_call_id.strip()
+        ):
+            raise ValueError("tool_call_id must be a non-empty string or null")
+        if not isinstance(self.tool_calls, tuple) or not all(
+            isinstance(item, ToolCall) for item in self.tool_calls
+        ):
+            raise ValueError("tool_calls must be a tuple of ToolCall")
+        if self.reasoning is not None and not isinstance(self.reasoning, str):
+            raise ValueError("reasoning must be a string or null")
+        if self.reasoning_field is not None and self.reasoning_field not in _REASONING_FIELDS:
+            raise ValueError("reasoning_field must be reasoning_content or reasoning")
 
 
 @dataclass(frozen=True)
@@ -96,6 +133,10 @@ class ChatRequest:
     run_id: str = ""
     max_tokens: Optional[int] = None
     temperature: Optional[float] = None
+    tools: Tuple[Mapping[str, object], ...] = field(default=(), repr=False)
+    tool_choice: Optional[str] = None
+    accept_tool_calls: bool = False
+    timeout_seconds: Optional[float] = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.model, str) or not self.model.strip():
@@ -116,6 +157,23 @@ class ChatRequest:
             or not math.isfinite(self.temperature)
         ):
             raise ValueError("temperature must be a finite number")
+        if not isinstance(self.tools, tuple) or not all(
+            isinstance(item, Mapping) for item in self.tools
+        ):
+            raise ValueError("tools must be a tuple of mappings")
+        if self.tool_choice is not None and (
+            not isinstance(self.tool_choice, str) or not self.tool_choice.strip()
+        ):
+            raise ValueError("tool_choice must be a non-empty string or null")
+        if not isinstance(self.accept_tool_calls, bool):
+            raise ValueError("accept_tool_calls must be a boolean")
+        if self.timeout_seconds is not None and (
+            isinstance(self.timeout_seconds, bool)
+            or not isinstance(self.timeout_seconds, (int, float))
+            or not math.isfinite(float(self.timeout_seconds))
+            or float(self.timeout_seconds) <= 0
+        ):
+            raise ValueError("timeout_seconds must be a finite positive number")
 
 
 @dataclass(frozen=True)
@@ -123,6 +181,9 @@ class Usage:
     prompt_tokens: Optional[int] = None
     completion_tokens: Optional[int] = None
     total_tokens: Optional[int] = None
+    # Gateway-reported subsets. Display/accounting only; never added to totals.
+    reasoning_tokens: Optional[int] = None
+    cached_tokens: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -139,10 +200,16 @@ class ChatResponse:
     mode: str = "simulated"
     # Provider reasoning text when present; never mixed into content.
     reasoning: Optional[str] = field(default=None, repr=False)
+    tool_calls: Tuple[ToolCall, ...] = ()
+    reasoning_field: Optional[str] = None
 
     def __post_init__(self) -> None:
         if self.mode not in RESPONSE_MODES:
             raise ValueError("unsupported response mode: {0!r}".format(self.mode))
+        if not isinstance(self.tool_calls, tuple) or not all(
+            isinstance(item, ToolCall) for item in self.tool_calls
+        ):
+            raise ValueError("tool_calls must be a tuple of ToolCall")
 
 
 class LLMError(Exception):
@@ -324,10 +391,12 @@ class MockLLMClient:
         *,
         finish_reason: str = "stop",
         error: Optional[LLMError] = None,
+        reasoning: Optional[str] = None,
     ) -> None:
         self._content = content
         self._finish_reason = finish_reason
         self._error = error
+        self._reasoning = reasoning
         self.requests: List[ChatRequest] = []
 
     def complete(self, request: ChatRequest) -> ChatResponse:
@@ -363,7 +432,41 @@ class MockLLMClient:
             request_id=f"mock-{digest}",
             latency_ms=0,
             mode="mock",
+            reasoning=self._reasoning,
+            reasoning_field=(
+                "reasoning_content"
+                if isinstance(self._reasoning, str) and self._reasoning.strip()
+                else None
+            ),
         )
+
+
+def _optional_nonneg_int(value):
+    # type: (object) -> Optional[int]
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return value
+
+
+def _optional_usage_subsets(usage_raw):
+    # type: (Mapping[str, object]) -> Tuple[Optional[int], Optional[int]]
+    """Capture reasoning/cache subsets. Invalid subsets stay unknown."""
+    reasoning = None  # type: Optional[int]
+    cached = None  # type: Optional[int]
+    details = usage_raw.get("completion_tokens_details")
+    if isinstance(details, Mapping) and "reasoning_tokens" in details:
+        reasoning = _optional_nonneg_int(details.get("reasoning_tokens"))
+    prompt_details = usage_raw.get("prompt_tokens_details")
+    cached_raw = None  # type: object
+    if isinstance(prompt_details, Mapping) and "cached_tokens" in prompt_details:
+        cached_raw = prompt_details.get("cached_tokens")
+    elif "cached_tokens" in usage_raw:
+        cached_raw = usage_raw.get("cached_tokens")
+    elif "cache_read_input_tokens" in usage_raw:
+        cached_raw = usage_raw.get("cache_read_input_tokens")
+    if cached_raw is not None:
+        cached = _optional_nonneg_int(cached_raw)
+    return reasoning, cached
 
 
 def _optional_usage(usage_raw: object, ctx: Mapping[str, object]) -> Usage:
@@ -371,6 +474,8 @@ def _optional_usage(usage_raw: object, ctx: Mapping[str, object]) -> Usage:
 
     When the object is present, fields that appear must be non-negative
     ints; incomplete/invalid values are rejected rather than fabricated.
+    Reasoning and cache subsets are recorded separately and are not
+    added to prompt/completion/total.
     """
     if usage_raw is None:
         return Usage()
@@ -391,16 +496,108 @@ def _optional_usage(usage_raw: object, ctx: Mapping[str, object]) -> Usage:
                 "gateway usage metadata is incomplete or invalid", **ctx
             )
         values[name] = value
+    reasoning, cached = _optional_usage_subsets(usage_raw)
+    values["reasoning_tokens"] = reasoning
+    values["cached_tokens"] = cached
     return Usage(**values)
 
 
 def _extract_reasoning(message: Mapping[str, object]) -> Optional[str]:
     """Separate provider reasoning from assistant content when present."""
+    _field, text = _extract_reasoning_field(message)
+    return text
+
+
+def _extract_reasoning_field(message: Mapping[str, object]):
+    # type: (Mapping[str, object]) -> Tuple[Optional[str], Optional[str]]
     for key in ("reasoning_content", "reasoning"):
         value = message.get(key)
         if isinstance(value, str) and value.strip():
-            return value
-    return None
+            return key, value
+    return None, None
+
+
+def serialize_message(message):
+    # type: (Message) -> Dict[str, object]
+    """Serialize one chat message. Default role/content shape is unchanged."""
+    body = {"role": message.role, "content": message.content}  # type: Dict[str, object]
+    if message.tool_call_id:
+        body["tool_call_id"] = message.tool_call_id
+    if message.tool_calls:
+        body["tool_calls"] = [
+            {
+                "id": call.id,
+                "type": "function",
+                "function": {"name": call.name, "arguments": call.arguments},
+            }
+            for call in message.tool_calls
+        ]
+    if message.reasoning and message.reasoning_field in _REASONING_FIELDS:
+        body[message.reasoning_field] = message.reasoning
+    return body
+
+
+def serialize_chat_request(request, model_name=None, default_max_tokens=None):
+    # type: (ChatRequest, Optional[str], Optional[int]) -> Dict[str, object]
+    """Build a non-streaming chat/completions body. Tools only when requested."""
+    body = {
+        "model": model_name or request.model,
+        "messages": [serialize_message(item) for item in request.messages],
+    }  # type: Dict[str, object]
+    max_tokens = request.max_tokens
+    if max_tokens is None:
+        max_tokens = default_max_tokens
+    if max_tokens is not None:
+        body["max_tokens"] = max_tokens
+    if request.temperature is not None:
+        body["temperature"] = request.temperature
+    if request.tools:
+        body["tools"] = [dict(item) for item in request.tools]
+        body["tool_choice"] = request.tool_choice or "auto"
+    return body
+
+
+def parse_native_tool_calls(message, ctx):
+    # type: (object, Mapping[str, object]) -> Tuple[ToolCall, ...]
+    """Parse native tool_calls. Fail closed on any defect."""
+    if not isinstance(message, Mapping):
+        raise MalformedResponseError("gateway choice has no message", **ctx)
+    raw_calls = message.get("tool_calls")
+    if raw_calls is None or raw_calls == []:
+        raise MalformedResponseError("gateway tool_calls are missing", **ctx)
+    if not isinstance(raw_calls, Sequence) or isinstance(raw_calls, (str, bytes)):
+        raise MalformedResponseError("gateway tool_calls are malformed", **ctx)
+    parsed = []  # type: List[ToolCall]
+    seen = set()
+    for item in raw_calls:
+        if not isinstance(item, Mapping):
+            raise MalformedResponseError("gateway tool_calls are malformed", **ctx)
+        call_id = item.get("id")
+        if not isinstance(call_id, str) or not call_id.strip():
+            raise MalformedResponseError("gateway tool call id is missing", **ctx)
+        if call_id in seen:
+            raise MalformedResponseError("gateway tool call id is duplicated", **ctx)
+        seen.add(call_id)
+        call_type = item.get("type")
+        if call_type not in (None, "function"):
+            raise MalformedResponseError("gateway tool call type is unsupported", **ctx)
+        function = item.get("function")
+        if isinstance(function, Mapping):
+            name = function.get("name")
+            arguments = function.get("arguments")
+        else:
+            name = item.get("name")
+            arguments = item.get("arguments")
+        if not isinstance(name, str) or not name.strip():
+            raise MalformedResponseError("gateway tool call name is missing", **ctx)
+        if isinstance(arguments, Mapping):
+            arguments = json.dumps(arguments, ensure_ascii=False, sort_keys=True)
+        if not isinstance(arguments, str):
+            raise MalformedResponseError(
+                "gateway tool call arguments are malformed", **ctx
+            )
+        parsed.append(ToolCall(id=call_id.strip(), name=name.strip(), arguments=arguments))
+    return tuple(parsed)
 
 
 def parse_chat_response(
@@ -411,6 +608,7 @@ def parse_chat_response(
     mode: str = "simulated",
     latency_ms: Optional[int] = None,
     http_status: Optional[int] = None,
+    accept_tool_calls: bool = False,
 ) -> ChatResponse:
     """Parse an OpenAI-compatible-shaped chat completion payload.
 
@@ -421,6 +619,10 @@ def parse_chat_response(
     Malformed, empty, truncated or otherwise unfinished results raise
     instead of being treated as success (ADR-006). Attribution metadata is
     never fabricated from the request.
+
+    ``accept_tool_calls`` is opt-in for the bounded controller (#54).
+    Single-shot review and doctor probes keep the default fail-closed
+    policy: ``finish_reason=tool_calls`` is not success.
     """
     if mode not in RESPONSE_MODES:
         raise ValueError("unsupported response mode: {0!r}".format(mode))
@@ -468,18 +670,37 @@ def parse_chat_response(
         raise TruncatedResponseError(
             "gateway response truncated (finish_reason=length)", **ctx
         )
-    if finish_reason not in SUCCESS_FINISH_REASONS:
-        raise UnexpectedFinishReasonError(
-            "gateway response did not finish normally", **ctx
-        )
     message = choice.get("message")
-    content = message.get("content") if isinstance(message, Mapping) else None
-    if not isinstance(content, str):
-        raise MalformedResponseError("gateway choice has no message content", **ctx)
-    if not content.strip():
-        raise EmptyResponseError("gateway response content is empty", **ctx)
-    reasoning = (
-        _extract_reasoning(message) if isinstance(message, Mapping) else None
+    tool_calls = ()  # type: Tuple[ToolCall, ...]
+    if accept_tool_calls and finish_reason in TOOL_CALL_FINISH_REASONS:
+        tool_calls = parse_native_tool_calls(message, ctx)
+        content = message.get("content") if isinstance(message, Mapping) else None
+        if content is None:
+            content = ""
+        if not isinstance(content, str):
+            raise MalformedResponseError(
+                "gateway choice has no message content", **ctx
+            )
+    else:
+        if finish_reason not in SUCCESS_FINISH_REASONS:
+            raise UnexpectedFinishReasonError(
+                "gateway response did not finish normally", **ctx
+            )
+        content = message.get("content") if isinstance(message, Mapping) else None
+        if not isinstance(content, str):
+            raise MalformedResponseError(
+                "gateway choice has no message content", **ctx
+            )
+        if not content.strip():
+            raise EmptyResponseError("gateway response content is empty", **ctx)
+        if accept_tool_calls and isinstance(message, Mapping) and message.get("tool_calls"):
+            raise MalformedResponseError(
+                "gateway returned tool_calls with a non-tool finish reason", **ctx
+            )
+    reasoning_field, reasoning = (
+        _extract_reasoning_field(message)
+        if isinstance(message, Mapping)
+        else (None, None)
     )
     usage = _optional_usage(payload.get("usage"), ctx)
     return ChatResponse(
@@ -492,6 +713,8 @@ def parse_chat_response(
         latency_ms=latency_ms,
         mode=mode,
         reasoning=reasoning,
+        tool_calls=tool_calls,
+        reasoning_field=reasoning_field,
     )
 
 
@@ -540,19 +763,15 @@ class SimulatedGatewayClient:
 
     def complete(self, request: ChatRequest) -> ChatResponse:
         ctx = {"run_id": request.run_id, "model": request.model}
-        body_obj: Dict[str, object] = {
-            "model": request.model,
-            "messages": [{"role": m.role, "content": m.content} for m in request.messages],
-        }
-        if request.max_tokens is not None:
-            body_obj["max_tokens"] = request.max_tokens
-        if request.temperature is not None:
-            body_obj["temperature"] = request.temperature
+        body_obj = serialize_chat_request(request)
         started = time.monotonic()
+        timeout = self._timeout
+        if request.timeout_seconds is not None:
+            timeout = min(timeout, float(request.timeout_seconds))
         try:
             # Single attempt only — no automatic retries on timeout/transport.
             result = self._transport(
-                json.dumps(body_obj).encode(), self._timeout
+                json.dumps(body_obj).encode(), timeout
             )
         except Exception as exc:
             # Normalize to a fixed public message (never echo raw exception
@@ -563,7 +782,7 @@ class SimulatedGatewayClient:
 
                 raise LLMTimeoutError(
                     "gateway request timed out",
-                    timeout_seconds=self._timeout,
+                    timeout_seconds=timeout,
                     elapsed_ms=int((time.monotonic() - started) * 1000),
                     timeout_kind=classify_timeout_kind(exc),
                     retries=0,
@@ -603,6 +822,7 @@ class SimulatedGatewayClient:
             mode="simulated",
             latency_ms=latency_ms,
             http_status=status,
+            accept_tool_calls=bool(request.accept_tool_calls or request.tools),
         )
 
 
@@ -733,19 +953,12 @@ class OpenAICompatibleClient(object):
 
         ctx = {"run_id": request.run_id, "model": request.model}
         model_name = self._config.model_id or request.model
-        max_tokens = request.max_tokens
-        if max_tokens is None:
-            max_tokens = self._config.max_output_tokens
-        body_obj = {
-            "model": model_name,
-            "messages": [
-                {"role": m.role, "content": m.content} for m in request.messages
-            ],
-            "max_tokens": max_tokens,
-            "stream": False,
-        }  # type: Dict[str, object]
-        if request.temperature is not None:
-            body_obj["temperature"] = request.temperature
+        body_obj = serialize_chat_request(
+            request,
+            model_name=model_name,
+            default_max_tokens=self._config.max_output_tokens,
+        )
+        body_obj["stream"] = False
         if self._config.reasoning_params:
             # Only operator-approved keys after verification; still data.
             for key, value in self._config.reasoning_params.items():
@@ -753,7 +966,10 @@ class OpenAICompatibleClient(object):
                     continue
                 body_obj[key] = value
         status, raw, latency_ms = self._post_chat_raw(
-            body_obj, run_id=request.run_id, requested_model=request.model
+            body_obj,
+            run_id=request.run_id,
+            requested_model=request.model,
+            timeout_seconds=request.timeout_seconds,
         )
         return parse_chat_response(
             raw,
@@ -762,6 +978,7 @@ class OpenAICompatibleClient(object):
             mode="live",
             latency_ms=latency_ms,
             http_status=status,
+            accept_tool_calls=bool(request.accept_tool_calls or request.tools),
         )
 
     def post_chat_json(

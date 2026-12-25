@@ -24,10 +24,22 @@ CLI subcommand yet (see Limitations), and no built-in live transport.
   digest and other machine identity stay in diagnostics and the
   idempotency marker. Severities/coverage use canonical OAR-08
   (`oar.result`) values; legacy engine severity names map onto them.
+- Optional Traditional Chinese knowledge suggestions (#49) after
+  findings. Headings, labels and action display labels are Traditional
+  Chinese. A human-edit notice states that OAR never writes skills.
+  Suggestion Markdown is escaped.
+  Findings remain the review content; suggestions never change the
+  verdict or publication guards.
 - Summary and numbered findings. Each finding is an independent
   Markdown block with blank lines before/after, separating severity,
   file/line, evidence and a neutral **問題及建議** section that
   preserves the issue description and any suggested correction.
+  When a finding maps onto verified diff hunks and a trusted OneDev
+  base URL is available, the location is a renderer-owned same-origin
+  blob link built from encoded verified values (#42), labelled as a
+  source-derived unverified link until a human host probe. Otherwise
+  the finding remains with a plain path/line and a reason.
+  Model-supplied URLs are never used.
 - An idempotency marker (visible line plus an HTML comment):
   `oar-review:v1 source=<sha> target=<sha> digest=<…>` — the run ID
   itself is never embedded (only its digest), so a secret-bearing run
@@ -132,12 +144,21 @@ classification by HTTP status / timeout type.
 - Escaping is conservative (e.g. `-`, `.`, `:` are escaped and render
   literally); OneDev's exact Markdown flavour is unverified, so
   rendering should be eyeballed on the internal instance.
-- Publish ordering on the live path: authenticated identity → final
-  stale/freshness check → single POST. The publisher itself refuses
-  non-completed reports but does not perform identity or SHA reads.
+- Publish ordering on the live path: authenticated identity →
+  stale/freshness check → identity and SHA recheck immediately before
+  the summary POST. When inline publication is enabled and the
+  operator-verified contract matches, each inline write is preceded by
+  another identity and SHA recheck. Missing freshness fails closed for
+  inline publication. The publisher itself refuses non-completed reports.
 
 ## Planned localization and custom templates
 #57 uses one fixed Traditional Chinese Markdown format with numbered separated findings. No language selection or other languages. #37 adds trusted external Markdown templates using finite placeholders. Canonical results, marker, escaping, bounds and publication guards remain unchanged. See [review presentation design](review-presentation.md). Template options are planned, not implemented by this documentation change.
 
-## Planned V0.2.0 inline comments (#42/#43)
-Phase A adds verified code navigation while preserving one summary POST. Phase B adds native inline writes only after the target API is verified, with explicit opt-in, bounded plan, per-write freshness and receipt tracking, stop-on-failure/stale/ambiguity, and manual reconciliation. The existing summary remains authoritative and retains unanchorable findings. No automatic resolve/reopen or blind retries. See [inline review design](inline-review.md). This is planned, not current implementation.
+## V0.2.0 inline comments (#42/#43)
+Phase A (`0.2.0.dev9`) adds verified code navigation in the existing Chinese summary while preserving one summary POST. The URL shape is derived from upstream OneDev 16.5.8 source; the live host contract remains unverified until a human probe. Phase B (`0.2.0.dev11`) adds optional native inline writes behind `publication.inline_comments`. Writes stay off until trusted config records an operator-verified contract for the actual server and version. Version family plus a GET list is not that verification. Unsupported or unverified API stays summary-only. Bounded plan, per-write identity/freshness and receipt tracking, stop-on-failure/stale/ambiguity, and manual reconciliation. Publication failures keep the review verdict and report publication outcome separately. The existing summary remains authoritative and retains unanchorable findings. No automatic resolve/reopen or blind retries. The live 16.8 contract is unverified. See [inline review design](inline-review.md).
+
+Finding locations (#76) use the verified anchor only: a resolved line
+link, a verified file-only link with the fallback reason, or a plain
+path. Unverified model lines are not re-displayed. Incomplete
+results and their partial findings/limitations (#75) are never
+published.
