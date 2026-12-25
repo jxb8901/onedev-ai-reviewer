@@ -11,6 +11,6 @@ doctor / automated acceptance (OAR-11), and live CLI PR review wiring
 (#33) with dry-run default and explicit publish.
 """
 
-__version__ = "0.1.0.dev2"
+__version__ = "0.1.0"
 
 __all__ = ["__version__"]

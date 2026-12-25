@@ -4,6 +4,17 @@ All notable changes to OneDev AI Reviewer (OAR) are documented here.
 Public entries describe synthetic/mock capabilities only; live OneDev and
 gateway contracts remain unverified until internal probes succeed.
 
+## [0.1.0] — formal release
+
+Formal V0.1.0 release, approved by the maintainer after manual
+acceptance of the 0.1.0.dev2 candidate (#13). This release commit is
+an identity-only bump from the accepted 0.1.0.dev2 tree (merge commit
+06722f538c803b613db543dda524f8be12fddc67): VERSION, runtime
+__version__, changelog, README status and the matching
+[0.1.0 acceptance guide](docs/acceptance/0.1.0.md) are aligned to
+0.1.0; no runtime behavior changes. See the 0.1.0.dev2 and
+0.1.0.dev1 entries below for the accepted feature scope.
+
 ## [0.1.0.dev2] — development acceptance candidate
 
 Issue #57: human-facing review Markdown is Traditional Chinese only
