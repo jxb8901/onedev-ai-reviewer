@@ -40,5 +40,10 @@ evidence may resolve a missing/invalid line only on a unique exact
 match within the verified file and eligible side. Ambiguous,
 paraphrased, truncated, conflicting or wrong-side evidence falls back
 to a verified file-only summary link with a bounded reason; such
-findings are skipped for inline comments. Inline eligibility and API
-gates are unchanged, and inline comments print the resolved anchor.
+findings are skipped for inline comments. Empty/whitespace (or
+missing/non-string) production evidence is invalid supplied evidence
+(`evidence_missing`) with the same file-only fallback -- only an
+internal `evidence=None` call keeps legacy line-only anchoring, and
+production publication/inline paths never synthesize it. Inline
+eligibility and API gates are unchanged, and inline comments print
+the resolved anchor.

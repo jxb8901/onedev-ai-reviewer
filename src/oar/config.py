@@ -96,7 +96,13 @@ _INLINE_SERVER_MAX_CHARS = 512
 _INLINE_VERSION_RE = re.compile(
     r"^[0-9]+(\.[0-9]+){1,3}([.-][A-Za-z0-9._+-]+)?$"
 )
-_REVIEW_KEYS = frozenset({"instructions_file", "default_profile"})
+_REVIEW_KEYS = frozenset({"instructions_file", "default_profile", "recovery"})
+_RECOVERY_KEYS = frozenset({"enabled", "max_retries"})
+# #79 hard bound: trusted config may lower the allowance, never raise it
+# past this ceiling. One allowance is shared across transport and
+# validation failures; there is no per-layer multiplication.
+MAX_RECOVERY_RETRIES = 3
+DEFAULT_RECOVERY_MAX_RETRIES = 1
 _PROFILES_KEYS = frozenset({"root", "default", "projects"})
 _PROFILE_ID_RE = re.compile(r"^[a-z][a-z0-9_-]{0,63}$")
 _MAX_PROFILE_PROJECTS = 256
@@ -358,16 +364,54 @@ class RepositoryConfig:
 
 
 @dataclass(frozen=True)
+class RecoveryConfig:
+    """Trusted bounded review recovery settings (#79).
+
+    Enabled by default with one extra attempt. ``max_retries`` counts
+    extra attempts (not total attempts) and is hard-bounded by
+    :data:`MAX_RECOVERY_RETRIES` however it is constructed, so PR
+    content, profiles and model output can never widen it. Disabled
+    (or ``max_retries=0``) preserves the single-attempt behaviour.
+    """
+
+    enabled: bool = True
+    max_retries: int = DEFAULT_RECOVERY_MAX_RETRIES
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.enabled, bool):
+            raise ConfigError("review.recovery.enabled: must be a boolean")
+        if (
+            isinstance(self.max_retries, bool)
+            or not isinstance(self.max_retries, int)
+            or not 0 <= self.max_retries <= MAX_RECOVERY_RETRIES
+        ):
+            raise ConfigError(
+                "review.recovery.max_retries: must be an integer in "
+                "0..{0}".format(MAX_RECOVERY_RETRIES)
+            )
+
+    @property
+    def allowance(self) -> int:
+        """Extra attempts actually permitted (0 when disabled)."""
+        return self.max_retries if self.enabled else 0
+
+    def redacted_summary(self) -> Dict[str, object]:
+        return {"enabled": self.enabled, "max_retries": self.max_retries}
+
+
+@dataclass(frozen=True)
 class ReviewConfig:
     """Trusted review instruction settings (#37). No language selector."""
 
     instructions_file: Optional[str] = None
     default_profile: Optional[str] = None
+    recovery: RecoveryConfig = field(default_factory=RecoveryConfig)
 
     def redacted_summary(self) -> Dict[str, object]:
         return {
             "instructions_file": self.instructions_file,
             "default_profile": self.default_profile,
+            "recovery": self.recovery.redacted_summary(),
         }
 
 
@@ -1096,6 +1140,30 @@ def _parse_verified_inline_contract(
     return VerifiedInlineContract(server=origin, version=version.strip())
 
 
+def _parse_recovery(raw: object) -> RecoveryConfig:
+    where = "review.recovery"
+    if raw is None:
+        return RecoveryConfig()
+    if not isinstance(raw, dict):
+        raise ConfigError("{0}: must be an object or null".format(where))
+    _check_unknown(set(raw), _RECOVERY_KEYS, where)
+    enabled = raw.get("enabled", True)
+    if not isinstance(enabled, bool):
+        raise ConfigError("{0}.enabled: must be a boolean".format(where))
+    max_retries = raw.get("max_retries", DEFAULT_RECOVERY_MAX_RETRIES)
+    if (
+        isinstance(max_retries, bool)
+        or not isinstance(max_retries, int)
+        or not 0 <= max_retries <= MAX_RECOVERY_RETRIES
+    ):
+        raise ConfigError(
+            "{0}.max_retries: must be an integer in 0..{1}".format(
+                where, MAX_RECOVERY_RETRIES
+            )
+        )
+    return RecoveryConfig(enabled=enabled, max_retries=max_retries)
+
+
 def _parse_review(raw: object) -> ReviewConfig:
     where = "review"
     if raw is None:
@@ -1110,6 +1178,7 @@ def _parse_review(raw: object) -> ReviewConfig:
         default_profile=_parse_profile_id(
             raw.get("default_profile"), "{0}.default_profile".format(where)
         ),
+        recovery=_parse_recovery(raw.get("recovery")),
     )
 
 

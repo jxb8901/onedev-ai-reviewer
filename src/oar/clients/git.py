@@ -18,14 +18,22 @@ stale local remote-tracking refs alone).
 
 Network Git TLS (#74): when a :class:`GitTlsPolicy` is supplied, the
 trusted OneDev TLS settings (verify / CA file / security level) are
-applied to that exact HTTPS origin only, per subprocess, via
-URL-scoped ``git -c http.<origin>.*`` overrides. Redirects are refused
-for the scoped origin so the policy cannot leak to another origin, and
-submodule recursion is disabled. Global/system/repository Git config
-and OS crypto policy are never mutated; the operator credential helper
-still applies and REST tokens are never injected. Failures carry a
-bounded, sanitized stderr excerpt plus a TLS/auth/authorization/DNS/
-connectivity/timeout/missing-ref classification.
+applied to that exact HTTPS URL only, per subprocess, via URL-scoped
+``git -c http.<url>.*`` overrides (with the origin scope retained as a
+fallback). Exact-URL specificity is required because Git's urlmatch
+selection prefers the longest matching URL, so an origin-only override
+loses to path-specific user/repository config. Before any network
+subprocess, the effective config for the exact URL is verified with
+``git config --get-urlmatch`` and any ``url.*.insteadOf`` rewrite that
+would redirect the trusted URL is rejected; conflicting CA/cipher
+config that the policy does not set (other than system-scope OS
+policy) also fails closed. Redirects are refused so the policy cannot
+leak to another origin, and submodule recursion is disabled.
+Global/system/repository Git config and OS crypto policy are never
+mutated; the operator credential helper still applies and REST tokens
+are never injected. Failures carry a bounded, sanitized stderr excerpt
+plus a TLS/auth/authorization/DNS/connectivity/timeout/missing-ref
+classification.
 """
 
 
@@ -224,6 +232,21 @@ class GitTlsPolicy:
         Non-HTTPS targets (local path / file / SSH synthetic remotes)
         get no TLS overrides. An HTTPS target on any other origin is
         refused rather than silently inheriting or dropping the policy.
+
+        Overrides are pinned at the exact URL as well as the origin:
+        Git urlmatch picks the longest matching URL regardless of
+        config source, so origin-only pins lose to path-specific
+        ``http.<origin>/<path>.sslVerify`` style user/repository
+        config. An identity ``url.<url>.insteadOf`` (and
+        ``pushInsteadOf``) rewrite likewise outranks any shorter
+        rewrite prefix. Neither mechanism can outrank an equally
+        specific conflicting entry that Git read earlier (ties keep
+        the first entry), and a URL containing ``=`` cannot appear in
+        a ``-c`` key at all, so network callers additionally verify
+        the effective config before connecting (see
+        :func:`_verify_effective_tls_policy`) and fail closed on any
+        conflict. These are per-subprocess ``-c`` values only; no
+        config file is mutated and ``credential.helper`` is untouched.
         """
         if not isinstance(url, str) or "://" not in url:
             return []
@@ -254,28 +277,319 @@ class GitTlsPolicy:
                 "configured TLS ca_file does not exist or is not a file",
                 stage="tls_config",
             )
-        prefix = "http.{0}.".format(self.origin)
-        args = [
-            "-c",
-            prefix + "sslVerify=" + ("true" if self.verify else "false"),
-            # A redirect must not carry this origin's TLS settings to
-            # another origin; configure the final origin instead.
-            "-c",
-            prefix + "followRedirects=false",
-        ]
-        if self.ca_file is not None:
-            args.extend(["-c", prefix + "sslCAInfo=" + self.ca_file])
-        if self.security_level is not None:
+        text = url.strip()
+        scopes = [self.origin]
+        # Exact-URL scope is the longest urlmatch Git can select for
+        # this target. ``=`` cannot appear in a ``-c`` key (Git splits
+        # key/value there), so such URLs keep origin pins only and
+        # rely on the effective-config verification to reject any
+        # more-specific conflicting config or rewrite.
+        if text != self.origin and "=" not in text:
+            scopes.append(text)
+        args = []  # type: List[str]
+        for scope in scopes:
+            prefix = "http.{0}.".format(scope)
             args.extend(
                 [
                     "-c",
                     prefix
-                    + "sslCipherList=DEFAULT:@SECLEVEL={0}".format(
-                        self.security_level
-                    ),
+                    + "sslVerify="
+                    + ("true" if self.verify else "false"),
+                    # A redirect must not carry this origin's TLS
+                    # settings to another origin; configure the final
+                    # origin instead.
+                    "-c",
+                    prefix + "followRedirects=false",
+                ]
+            )
+            if self.ca_file is not None:
+                args.extend(["-c", prefix + "sslCAInfo=" + self.ca_file])
+            if self.security_level is not None:
+                args.extend(
+                    [
+                        "-c",
+                        prefix
+                        + "sslCipherList=DEFAULT:@SECLEVEL={0}".format(
+                            self.security_level
+                        ),
+                    ]
+                )
+        if "=" not in text:
+            # Identity rewrites: the longest insteadOf prefix wins, so
+            # this neutralizes shorter-prefix rewrites of the trusted
+            # URL for this subprocess only. An equally specific
+            # rewrite read earlier still wins in Git, which the
+            # effective-config verification detects and rejects.
+            args.extend(
+                [
+                    "-c",
+                    "url.{0}.insteadOf={0}".format(text),
+                    "-c",
+                    "url.{0}.pushInsteadOf={0}".format(text),
                 ]
             )
         return args
+
+
+def _git_config_bool(value):
+    # type: (str) -> Optional[bool]
+    """Git boolean config value, or None when not a boolean spelling."""
+    text = value.strip().lower()
+    if text in ("true", "yes", "on", "1", ""):
+        return True
+    if text in ("false", "no", "off", "0"):
+        return False
+    return None
+
+
+def _tls_config_query(
+    git_executable,  # type: str
+    tls_args,  # type: Sequence[str]
+    query_args,  # type: Sequence[str]
+    *,
+    timeout_s,  # type: float
+    cwd,  # type: Optional[Path]
+    network_env,  # type: Optional[Mapping[str, str]]
+    command,  # type: Optional[str]
+    remote,  # type: Optional[str]
+    ref,  # type: Optional[str]
+):
+    # type: (...) -> Optional[bytes]
+    """Run a read-only ``git config`` query; None when no value matches.
+
+    Uses the same executable, cwd and scrubbed network env as the
+    network subprocess it guards, so it sees exactly the system /
+    global / repository config that subprocess would. Exit 1 is
+    Git's "no match"; anything else fails closed.
+    """
+    result = _run_git_process(
+        git_executable,
+        list(tls_args) + ["config"] + list(query_args),
+        stage="tls_config",
+        timeout_s=timeout_s,
+        cwd=cwd,
+        network_env=network_env,
+        check=False,
+        max_stdout_bytes=256 * 1024,
+        command=command,
+        remote=remote,
+        ref=ref,
+    )
+    if result.returncode == 1 and not result.stdout_bytes.strip():
+        return None
+    if result.returncode != 0:
+        raise GitError(
+            "could not verify the effective Git TLS configuration "
+            "(git config failed); refusing to connect",
+            stage="tls_config",
+            git_exit_code=result.returncode,
+            stderr=result.stderr_bytes,
+            command=command,
+            remote=remote,
+            ref=ref,
+        )
+    return result.stdout_bytes
+
+
+def _effective_urlmatch_value(
+    git_executable, tls_args, key, url, **query_kwargs
+):
+    # type: (...) -> Optional[Tuple[str, str]]
+    """``(scope, value)`` Git urlmatch selects for ``key`` at ``url``."""
+    try:
+        raw = _tls_config_query(
+            git_executable,
+            tls_args,
+            ["--null", "--show-scope", "--get-urlmatch", key, url],
+            **query_kwargs
+        )
+    except GitError as exc:
+        # ``--show-scope`` needs Git >= 2.26 (target is 2.43, but the
+        # Python 3.6 CI image ships older Git). Retry without it and
+        # report scope "unknown": pinned values still verify exactly,
+        # and unset CA/cipher config then fails closed instead of
+        # being allowed as system-scope OS policy.
+        stderr = (exc.stderr or b"").lower()
+        if exc.git_exit_code != 129 or b"show-scope" not in stderr:
+            raise
+        raw = _tls_config_query(
+            git_executable,
+            tls_args,
+            ["--null", "--get-urlmatch", key, url],
+            **query_kwargs
+        )
+        if raw is None:
+            return None
+        value = raw.split(b"\0")[0].decode(
+            "utf-8", errors="surrogateescape"
+        )
+        return "unknown", value
+    if raw is None:
+        return None
+    parts = raw.split(b"\0")
+    if len(parts) < 2:
+        raise GitError(
+            "could not verify the effective Git TLS configuration "
+            "(malformed git config output); refusing to connect",
+            stage="tls_config",
+            command=query_kwargs.get("command"),
+            remote=query_kwargs.get("remote"),
+            ref=query_kwargs.get("ref"),
+        )
+    scope = parts[0].decode("utf-8", errors="replace").strip()
+    value = parts[1].decode("utf-8", errors="surrogateescape")
+    return scope, value
+
+
+def _verify_effective_tls_policy(
+    git_executable,  # type: str
+    policy,  # type: GitTlsPolicy
+    url,  # type: str
+    tls_args,  # type: Sequence[str]
+    *,
+    timeout_s=DEFAULT_TIMEOUT_S,  # type: float
+    cwd=None,  # type: Optional[Path]
+    network_env=None,  # type: Optional[Mapping[str, str]]
+    command=None,  # type: Optional[str]
+    remote=None,  # type: Optional[str]
+    ref=None,  # type: Optional[str]
+):
+    # type: (...) -> None
+    """Fail closed unless the trusted TLS policy is effective for ``url``.
+
+    Exact-URL ``-c`` pins (see :meth:`GitTlsPolicy.config_args_for`)
+    outrank shorter path/origin config, but they cannot outrank an
+    equally specific ``url.*.insteadOf`` rewrite read earlier, cannot
+    be expressed at all for URLs containing ``=``, and do not cover
+    CA/cipher settings the policy leaves unset (an empty
+    ``sslCAInfo`` pin would break verification instead of resetting
+    it). So before connecting, ask Git itself what it would use:
+
+    - the effective ``insteadOf`` rewrite (longest prefix, first on
+      ties, exactly as Git selects it) must leave ``url`` unchanged;
+    - effective ``http.sslVerify`` / ``http.followRedirects`` must
+      match the policy;
+    - effective ``http.sslCAInfo`` / ``http.sslCAPath`` /
+      ``http.sslCipherList`` must match the policy when it sets them,
+      and must otherwise come only from system-scope OS policy (for
+      example an RHEL ``/etc/gitconfig`` CA bundle) — user/repository
+      config silently substituting a CA or cipher list is rejected
+      with guidance to configure ``tls.onedev`` instead.
+
+    Read-only: no config is mutated and ``credential.helper`` (any
+    scope) is left exactly as the operator configured it. Config
+    values are never copied into error messages, since a rewrite base
+    or header value could carry credentials.
+    """
+    text = url.strip()
+    query_kwargs = {
+        "timeout_s": timeout_s,
+        "cwd": cwd,
+        "network_env": network_env,
+        "command": command,
+        "remote": remote,
+        "ref": ref,
+    }
+
+    def conflict(message, stage="tls_config"):
+        return GitError(
+            message, stage=stage, command=command, remote=remote, ref=ref
+        )
+
+    # --- url.*.insteadOf rewrites -------------------------------------
+    raw = _tls_config_query(
+        git_executable,
+        tls_args,
+        ["--null", "--get-regexp", r"^url\..*\.insteadof$"],
+        **query_kwargs
+    )
+    if raw:
+        best_prefix = None  # type: Optional[str]
+        best_base = ""
+        for entry in raw.split(b"\0"):
+            if not entry or b"\n" not in entry:
+                continue
+            key_b, prefix_b = entry.split(b"\n", 1)
+            key = key_b.decode("utf-8", errors="surrogateescape")
+            prefix = prefix_b.decode("utf-8", errors="surrogateescape")
+            # Key is url.<base>.insteadof (section/name lower-cased by
+            # Git, subsection verbatim). Prefix matching is a literal,
+            # case-sensitive string prefix, empty prefix included.
+            if not key.lower().endswith(".insteadof"):
+                continue
+            base = key[4 : -len(".insteadof")]
+            if not text.startswith(prefix):
+                continue
+            if best_prefix is None or len(prefix) > len(best_prefix):
+                best_prefix = prefix
+                best_base = base
+        if best_prefix is not None:
+            effective = best_base + text[len(best_prefix) :]
+            if effective != text:
+                raise conflict(
+                    "a url.*.insteadOf Git config rewrite would "
+                    "redirect the trusted OneDev Git URL; refusing to "
+                    "connect (remove the rewrite for this URL)",
+                    stage="tls_scope",
+                )
+
+    # --- effective http.* values for the exact URL --------------------
+    def effective(key):
+        return _effective_urlmatch_value(
+            git_executable, tls_args, key, text, **query_kwargs
+        )
+
+    found = effective("http.sslVerify")
+    if found is None or _git_config_bool(found[1]) is not policy.verify:
+        raise conflict(
+            "effective http.sslVerify for the trusted OneDev Git URL "
+            "does not match the configured TLS policy; refusing to "
+            "connect (remove conflicting Git config for this URL)"
+        )
+    found = effective("http.followRedirects")
+    if found is None or _git_config_bool(found[1]) is not False:
+        raise conflict(
+            "effective http.followRedirects for the trusted OneDev "
+            "Git URL does not match the configured TLS policy; "
+            "refusing to connect (remove conflicting Git config for "
+            "this URL)"
+        )
+    # (key, policy value or None, guidance when unset-but-present)
+    unset_guidance = {
+        "http.sslCAInfo": "configure tls.onedev.ca_file instead",
+        "http.sslCAPath": "configure tls.onedev.ca_file instead",
+        "http.sslCipherList": (
+            "configure tls.onedev.security_level instead"
+        ),
+    }
+    expected = {
+        "http.sslCAInfo": policy.ca_file,
+        "http.sslCAPath": None,
+        "http.sslCipherList": (
+            "DEFAULT:@SECLEVEL={0}".format(policy.security_level)
+            if policy.security_level is not None
+            else None
+        ),
+    }
+    for key in ("http.sslCAInfo", "http.sslCAPath", "http.sslCipherList"):
+        found = effective(key)
+        want = expected[key]
+        if want is not None:
+            if found is None or found[1] != want:
+                raise conflict(
+                    "effective {0} for the trusted OneDev Git URL "
+                    "does not match the configured TLS policy; "
+                    "refusing to connect (remove conflicting Git "
+                    "config for this URL)".format(key)
+                )
+        elif found is not None and found[0] != "system":
+            raise conflict(
+                "Git config sets {0} for the trusted OneDev Git URL "
+                "but the TLS policy does not; refusing to connect "
+                "({1}, or remove the Git config)".format(
+                    key, unset_guidance[key]
+                )
+            )
 
 
 def safe_remote_display(url):
@@ -647,6 +961,19 @@ def ls_remote_ref(
                 ref=ref,
             )
         tls_args = tls_policy.config_args_for(target)
+        if tls_args:
+            _verify_effective_tls_policy(
+                git_executable,
+                tls_policy,
+                target,
+                tls_args,
+                timeout_s=timeout_s,
+                cwd=cwd,
+                network_env=network_env,
+                command="ls-remote",
+                remote=safe_remote_display(target),
+                ref=ref,
+            )
     result = _run_git_process(
         git_executable,
         tls_args + ["ls-remote", "--refs", target, ref],
@@ -753,6 +1080,20 @@ def clone_bare(
         )
         if partial.exists():
             _rm_tree(partial)
+        if tls_args:
+            # Same cwd/env as the clone subprocess below; only when a
+            # clone will actually run (existing cache returns above).
+            _verify_effective_tls_policy(
+                git_executable,
+                tls_policy,
+                url,
+                tls_args,
+                timeout_s=timeout_s,
+                cwd=parent,
+                network_env=network_env,
+                command="clone",
+                remote=safe_remote_display(url),
+            )
         try:
             _run_git_process(
                 git_executable,
@@ -1478,6 +1819,21 @@ class GitRepository:
             if "://" not in remote and not remote.startswith("/"):
                 target = self.remote_url(remote)
             tls_args = tls_policy.config_args_for(target)
+            if tls_args:
+                # cwd is the repository, so repository-local config
+                # is verified exactly as the fetch would see it.
+                _verify_effective_tls_policy(
+                    self._config.git_executable,
+                    tls_policy,
+                    target,
+                    tls_args,
+                    timeout_s=float(self._config.timeout_s),
+                    cwd=self._path,
+                    network_env=network_env,
+                    command="fetch",
+                    remote=safe_remote_display(target),
+                    ref=specs[0] if specs else None,
+                )
         argv = tls_args + ["fetch", "--no-tags", "--no-recurse-submodules", target]
         if specs:
             argv.extend(specs)

@@ -115,9 +115,32 @@ class EvidenceAnchorTests(unittest.TestCase):
         self.assertEqual(anchor.commit_sha, BASE)
 
     def test_legacy_no_evidence_line_still_anchors(self):
+        # Only evidence=None (omitted) is legacy internal absence.
         anchor = locate(line=2)
         self.assertEqual(anchor.start_line, 2)
         self.assertEqual(anchor.provenance, "model_line")
+        anchor = locate(line=2, evidence=None)
+        self.assertEqual(anchor.start_line, 2)
+        self.assertEqual(anchor.provenance, "model_line")
+
+    def test_supplied_empty_evidence_demotes_to_file_only(self):
+        # Production-supplied empty/whitespace/non-string evidence is
+        # invalid, never legacy absence: a valid model line alone
+        # must not anchor.
+        for evidence in ("", "   ", "\n \t\n", 123, ["new_call()"]):
+            anchor = locate(line=2, evidence=evidence)
+            self.assertTrue(anchor.anchored, repr(evidence))
+            self.assertIsNone(anchor.start_line, repr(evidence))
+            self.assertEqual(anchor.reason, "evidence_missing")
+            self.assertEqual(anchor.provenance, "file_only")
+            self.assertEqual(anchor.plain_location(), "app.py")
+
+    def test_supplied_empty_evidence_without_valid_line_file_only(self):
+        for line in (None, 99):
+            anchor = locate(line=line, evidence="")
+            self.assertTrue(anchor.anchored)
+            self.assertIsNone(anchor.start_line)
+            self.assertEqual(anchor.reason, "evidence_missing")
 
     def test_range_invalid_file_only(self):
         anchor = locate(start_line=3, end_line=1)

@@ -121,7 +121,8 @@ Validate-stage failures similarly expose `validation_kind=`
 (`schema` / `coverage` / `finding_evidence`), `rule=`, `field_path=`,
 `expected=`, and safe `actual_type` / `actual_count` / `actual_shape`
 (never raw model JSON or enterprise diffs); validation stays
-fail-closed with no automatic repair or retry.
+fail-closed with no automatic repair; bounded restart of the whole
+attempt is the #79 recovery policy below, not validator repair.
 Engine LLM/OneDev failures also emit a redacted trusted failure block
 (endpoint/method/TLS/cause via the existing formatters); `review
 --debug` adds the redacted traceback chain. Known secrets include
@@ -207,7 +208,11 @@ is reported as unknown. See [diagnostics.md](diagnostics.md).
 evidence-gated diff was reviewed. Missing external context alone
 (unchanged files, callers, tests, linked issues, requirements detail,
 optional knowledge/skills not supplied) is not incomplete: the model
-reports `complete` with bounded `coverage_limitations`. Incomplete
+reports `complete` with bounded `coverage_limitations`. The
+published summary labels this as supplied-diff completeness
+（完整（所提供差異）) and, when limitations exist, shows only a
+bounded limitation count with a full-context-confidence caveat;
+limitation text itself is never published. Incomplete
 requires a structured `model_*` `coverage_reason`; engine-detected
 sources use distinct codes (`diff_truncated`,
 `diff_evidence_incomplete`, `input_budget`,
@@ -215,6 +220,51 @@ sources use distinct codes (`diff_truncated`,
 `unspecified` for legacy payloads). Independently validated partial
 findings from an incomplete result are preserved for local viewing
 only, marked incomplete/unverified, never published and never a
-passing verdict. No automatic retries or extra LLM calls are made.
+passing verdict. Bounded recovery (#79, below) may restart the
+attempt for model-declared incomplete coverage of the fully supplied
+diff; it never publishes a partial result.
 Evidence must be verbatim contiguous whole lines from the supplied
 diff (#76), and rule citations copy the exact declared case (#77).
+
+## Bounded review recovery (#79)
+
+Trusted `review.recovery` (`enabled` default `true`, `max_retries`
+default `1`, hard-bounded to `0..3`) permits a bounded restart of the
+whole review attempt. `max_retries` counts extra attempts; one shared
+allowance covers transport and validation failures together, and the
+adapter/tool controller never retry internally, so there is no nested
+amplification. Disabled (or `max_retries=0` for retries) preserves
+single-attempt behaviour; no profile, PR content or model output can
+change the setting.
+
+Before validation, one unambiguous single JSON fenced object
+(```` ```json ```` or untagged, nothing outside the fence) is
+deterministically unwrapped; ambiguous fences, prose, arrays and
+other tags are not, and the strict schema still applies to the inner
+object. This is not repair.
+
+Eligible failures only: malformed/empty model JSON, model-declared
+incomplete coverage of the fully supplied diff, output-length
+truncation when the cumulative budget permits another attempt, and
+transient HTTP 429/5xx (bounded exponential backoff 0.5s doubling,
+capped at 8s). No retry for missing/truncated input, invalid config,
+Git/auth or other 4xx, timeouts, schema/finding-evidence violations,
+exhausted budget, or publication (publication is never retried and
+runs at most once, after the final validated complete result and the
+stale-SHA recheck; dry-run still writes nothing).
+
+A restarted attempt reuses the same immutable diff, model, profile,
+knowledge, prompt and protocol verbatim; knowledge is not reloaded.
+Attempt-local tool supplies and rule citations are rolled back to the
+pre-attempt baseline, while cumulative call/token/time accounting is
+preserved and checked before every LLM call (tool-loop calls
+included). Tool protocols keep their existing cumulative controller
+caps across attempts instead of refreshing them; protocol `none` is
+capped at the per-call bounds times the attempt allowance. Unknown
+usage is accounted conservatively (estimated input, sent output cap)
+and cumulative reported usage stays unknown if any call is unknown.
+Only the final validated complete result can complete or publish.
+Sanitized per-attempt telemetry (`review_recovery:` lines and the
+snapshot `recovery_attempts`) records attempt, outcome, reason,
+retry decision, HTTP/finish/validation labels, backoff and cumulative
+counters only — never prompts, bodies or tool payloads.

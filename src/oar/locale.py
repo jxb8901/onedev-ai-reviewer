@@ -92,8 +92,15 @@ _MARKDOWN = {
     "unknown_severity": "未知",
     "unknown_path": "未知路徑",
     "not_recorded": "未記錄",
-    "coverage_complete": "完整",
+    # #75: "complete" is diff coverage only, never a claim of full
+    # external-context confidence. Limitation text is never
+    # published; only a bounded count indication is shown.
+    "coverage_complete": "完整（所提供差異）",
     "coverage_incomplete": "不完整",
+    "coverage_limitations_note": (
+        "；另有 {count} 項涵蓋限制"
+        "（完整上下文信心受限，詳情不公開）"
+    ),
     "field_truncated_marker": "[已截斷]",
     "section_summary": "摘要",
     "section_usage": "用量",

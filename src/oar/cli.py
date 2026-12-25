@@ -2126,6 +2126,9 @@ def _run_synthetic_review(args: argparse.Namespace) -> int:
         on_reasoning=_reasoning_display_callback(args, known_secrets),
         tool_protocol=settings.tool_protocol,
         max_output_tokens=selected.model.max_output_tokens,
+        recovery=getattr(
+            getattr(config, "review", None), "recovery", None
+        ),
     )
     report = engine.run(review, model=selected.alias, publish=False)
     _emit_review_side_channel(

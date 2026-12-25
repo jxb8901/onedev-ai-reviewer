@@ -53,7 +53,13 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from oar.diagnostics import ExecutionStatus, redact_secrets
 from oar.llm import RESPONSE_MODES, SUCCESS_FINISH_REASONS
-from oar.result import Coverage, Severity, ValidationError, parse_severity
+from oar.result import (
+    MAX_COVERAGE_LIMITATIONS,
+    Coverage,
+    Severity,
+    ValidationError,
+    parse_severity,
+)
 from oar.reviewer import PublishReceipt, ReviewReport, Verdict
 
 __all__ = [
@@ -568,6 +574,34 @@ def _elapsed_display(report: ReviewReport, catalog: Mapping[str, object]) -> str
     return str(catalog["elapsed_seconds"]).format(seconds=seconds)
 
 
+def _coverage_limitation_count(report: ReviewReport) -> int:
+    """Bounded count of coverage limitations, never their text (#75).
+
+    Limitations may arrive on the report (``coverage_limitations``)
+    or on a canonical ``Coverage`` object (``coverage.limitations``);
+    both describe the same set, so take the larger valid count
+    rather than double-counting. Only non-empty strings in a
+    tuple/list count, and the result is capped at the schema bound
+    so a malformed report cannot inflate the published indication.
+    """
+    counts = []
+    for raw in (
+        getattr(report, "coverage_limitations", ()),
+        getattr(getattr(report, "coverage", None), "limitations", ()),
+    ):
+        if isinstance(raw, (tuple, list)):
+            counts.append(
+                sum(
+                    1
+                    for item in raw
+                    if isinstance(item, str) and item.strip()
+                )
+            )
+    if not counts:
+        return 0
+    return min(max(counts), MAX_COVERAGE_LIMITATIONS)
+
+
 def render_finding_location(
     finding: object,
     report: ReviewReport,
@@ -616,10 +650,14 @@ def render_finding_location(
             if isinstance(end_line, int) and not isinstance(end_line, bool)
             else None
         ),
+        # Production evidence as supplied: empty/whitespace is
+        # invalid supplied evidence (file-only fallback), and a
+        # missing/non-string value becomes "" -- never None, which
+        # locate_finding reserves for legacy internal callers.
         evidence=(
             getattr(finding, "evidence", "")
             if isinstance(getattr(finding, "evidence", ""), str)
-            else None
+            else ""
         ),
         diff_text=diff_text,
         source_sha=getattr(report, "source_sha", "") or "",
@@ -760,6 +798,7 @@ def render_markdown(
         isinstance(report.coverage, str) and report.coverage == "complete"
     )
     if coverage_complete:
+        # Diff coverage only; the label says so explicitly (#75).
         coverage_display = str(catalog["coverage_complete"])
     elif isinstance(report.coverage, str) and report.coverage:
         coverage_display = (
@@ -769,6 +808,14 @@ def render_markdown(
         )
     else:
         coverage_display = str(catalog["coverage_incomplete"])
+    limitation_count = _coverage_limitation_count(report)
+    if limitation_count:
+        # Bounded safe indication only: a count, never limitation
+        # text (which may name sensitive missing context). The
+        # coverage line is mandatory, so truncation cannot drop it.
+        coverage_display += str(
+            catalog["coverage_limitations_note"]
+        ).format(count=limitation_count)
 
     usage = getattr(report, "usage", None)
     metrics_line = str(catalog["metrics_line"]).format(

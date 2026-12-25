@@ -51,7 +51,10 @@ and SSH agent apply; REST tokens are never injected as `GIT_ASKPASS`.
 
 Git HTTPS TLS (#74) follows the trusted `tls.onedev` policy, scoped to
 the exact configured OneDev origin per subprocess
-(`git -c http.<origin>.sslVerify/sslCAInfo/sslCipherList`): verification
+(`git -c http.<origin>.*` plus exact-URL `http.<url>.*` pins for
+sslVerify/sslCAInfo/sslCipherList/followRedirects, identity
+`url.<url>.insteadOf` rewrites, and a read-only effective-config
+preflight via `git config --get-urlmatch`): verification
 on by default, custom CA supported, explicit approved `verify=false`
 or security level only with warnings, never an automatic downgrade or
 insecure retry, and no HTTP fallback. The same policy applies to
@@ -61,7 +64,12 @@ unchanged. Redirects from the scoped origin are refused and submodule
 recursion is disabled so the policy cannot leak to other remotes,
 redirects or submodules; an HTTPS remote on any other origin fails
 closed. Global/system/repository Git config and OS crypto policy are
-never mutated. Failures report stage, exit status, command, safe
+never mutated. The preflight fails closed when path/user-specific
+config or an `insteadOf` rewrite would change the effective policy
+or transport URL, or when user/repository CA/cipher settings would
+substitute for an unset `tls.onedev` value (system-scope OS policy
+is allowed); set `tls.onedev.ca_file`/`security_level` explicitly
+instead. Failures report stage, exit status, command, safe
 remote/ref and a bounded sanitized stderr excerpt classified as TLS /
 authentication / authorization / DNS / connectivity / timeout /
 missing-ref / unknown; credentials and URL userinfo never appear.

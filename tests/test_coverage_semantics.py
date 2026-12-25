@@ -68,7 +68,7 @@ class CoverageSemanticsTests(unittest.TestCase):
         self.assertIn("model_unable_to_review_all_supplied_diff", _SYSTEM_PROMPT)
         self.assertIn("verbatim contiguous whole lines", _SYSTEM_PROMPT)
 
-    def test_complete_with_limitations_publishes_without_them(self):
+    def test_complete_with_limitations_publishes_count_only(self):
         client = MockLLMClient(
             content=payload(coverage_limitations=["未提供呼叫端上下文"])
         )
@@ -79,7 +79,34 @@ class CoverageSemanticsTests(unittest.TestCase):
         self.assertIn("coverage_limitation: 未提供呼叫端上下文", text)
         self.assertIn("diff_bytes=", text)
         markdown = render_markdown(report)
+        # Limitation text never published, but the summary must not
+        # claim unqualified completeness: diff coverage is labelled
+        # as such and a bounded limitation count is shown (#75).
         self.assertNotIn("未提供呼叫端上下文", markdown)
+        self.assertIn(
+            "**涵蓋範圍：** 完整（所提供差異）；另有 1 項涵蓋限制"
+            "（完整上下文信心受限，詳情不公開）",
+            markdown,
+        )
+
+    def test_complete_with_multiple_limitations_count(self):
+        client = MockLLMClient(
+            content=payload(
+                coverage_limitations=["敏感限制甲", "敏感限制乙"]
+            )
+        )
+        report = ReviewEngine(client).run(make_input(), model="mock")
+        markdown = render_markdown(report)
+        self.assertIn("另有 2 項涵蓋限制", markdown)
+        self.assertNotIn("敏感限制甲", markdown)
+        self.assertNotIn("敏感限制乙", markdown)
+
+    def test_complete_without_limitations_no_note(self):
+        client = MockLLMClient(content=payload())
+        report = ReviewEngine(client).run(make_input(), model="mock")
+        markdown = render_markdown(report)
+        self.assertIn("**涵蓋範圍：** 完整（所提供差異）", markdown)
+        self.assertNotIn("涵蓋限制", markdown)
 
     def test_incomplete_partial_findings_preserved_local_only(self):
         client = MockLLMClient(
@@ -106,6 +133,9 @@ class CoverageSemanticsTests(unittest.TestCase):
         self.assertIn("coverage_reason=model_unable", report.render_diagnostics())
         with self.assertRaises(Exception):
             render_markdown(report)
+        noncurrent = render_markdown(report, allow_noncurrent=True)
+        self.assertIn("另有 1 項涵蓋限制", noncurrent)
+        self.assertNotIn("部分差異未能審閱", noncurrent)
 
     def test_legacy_incomplete_reason_unspecified(self):
         client = MockLLMClient(content=payload(coverage="incomplete"))

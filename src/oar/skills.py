@@ -17,6 +17,7 @@ Stdlib only; Python 3.6.8 compatible.
 
 from __future__ import print_function
 
+import copy
 import errno
 import fnmatch
 import hashlib
@@ -75,6 +76,8 @@ __all__ = [
     "supplied_rules_item",
     "finalize_skill_supplies",
     "reconcile_fitted_knowledge",
+    "restore_skill_attempt_state",
+    "snapshot_skill_attempt_state",
     "validate_rule_id",
     "validate_skill_id",
 ]
@@ -1885,6 +1888,40 @@ class SkillKnowledgeProvider:
         if self._last_manifest is not None:
             self._last_manifest.tool_results = tuple(self._tool_results)
 
+    def snapshot_attempt_state(self):
+        """Deep-copy attempt-local supply state for #79 recovery.
+
+        The catalog/content snapshot and the initially supplied items
+        are the immutable attempt baseline; dynamic retrievals, tool
+        results and manifest mutations during one attempt must not
+        leak citations or supplies into a restarted attempt.
+        """
+        return {
+            "items": copy.deepcopy(self._items),
+            "manifest": copy.deepcopy(self._last_manifest),
+            "tool_results": copy.deepcopy(self._tool_results),
+            "pending": copy.deepcopy(self._pending),
+            "prior_items": copy.deepcopy(self._prior_items),
+        }
+
+    def restore_attempt_state(self, snapshot):
+        """Restore the baseline captured by :meth:`snapshot_attempt_state`.
+
+        The snapshot itself is deep-copied again so it stays pristine
+        if a further retry needs the same baseline.
+        """
+        if not isinstance(snapshot, dict):
+            return
+        self._items = copy.deepcopy(snapshot.get("items") or ())
+        self._last_manifest = copy.deepcopy(snapshot.get("manifest"))
+        self._tool_results = copy.deepcopy(
+            snapshot.get("tool_results") or []
+        )
+        self._pending = copy.deepcopy(snapshot.get("pending") or [])
+        self._prior_items = copy.deepcopy(
+            snapshot.get("prior_items") or ()
+        )
+
     def _would_fit_optional(self, extra_items, nbytes):
         # type: (Sequence[KnowledgeItem], int) -> bool
         used = 0
@@ -2357,6 +2394,33 @@ def finalize_skill_supplies(provider, delivered):
         abort()
 
 
+def snapshot_skill_attempt_state(provider):
+    # type: (Any) -> Any
+    """Capture attempt-local skill supply state, or None if unsupported."""
+    snapshot = getattr(provider, "snapshot_attempt_state", None)
+    if callable(snapshot):
+        return snapshot()
+    skill_provider = skill_provider_from(provider)
+    if skill_provider is not None:
+        return {"skills_only": skill_provider.snapshot_attempt_state()}
+    return None
+
+
+def restore_skill_attempt_state(provider, snapshot):
+    # type: (Any, Any) -> None
+    """Restore a snapshot from :func:`snapshot_skill_attempt_state`."""
+    if snapshot is None:
+        return
+    restore = getattr(provider, "restore_attempt_state", None)
+    if callable(restore):
+        restore(snapshot)
+        return
+    if isinstance(snapshot, dict) and "skills_only" in snapshot:
+        skill_provider = skill_provider_from(provider)
+        if skill_provider is not None:
+            skill_provider.restore_attempt_state(snapshot["skills_only"])
+
+
 def build_skill_tool_registry(provider, max_result_bytes=None):
     # type: (SkillKnowledgeProvider, Optional[int]) -> Any
     from oar.diagnostics import ExecutionStatus
@@ -2680,6 +2744,32 @@ class CombinedKnowledgeProvider:
         # type: () -> None
         if self.skills is not None:
             self.skills.abort_pending_supplies()
+            self.sync_from_skills()
+
+    def snapshot_attempt_state(self):
+        """Baseline for #79 recovery (see SkillKnowledgeProvider)."""
+        return {
+            "skills": (
+                self.skills.snapshot_attempt_state()
+                if self.skills is not None
+                else None
+            ),
+            "manifest": copy.deepcopy(self._last_manifest),
+            "knowledge_items": copy.deepcopy(self._knowledge_items),
+        }
+
+    def restore_attempt_state(self, snapshot):
+        if not isinstance(snapshot, dict):
+            return
+        if self.skills is not None and snapshot.get("skills") is not None:
+            self.skills.restore_attempt_state(snapshot["skills"])
+        self._knowledge_items = copy.deepcopy(
+            snapshot.get("knowledge_items") or ()
+        )
+        self._last_manifest = copy.deepcopy(snapshot.get("manifest"))
+        # Re-align the combined manifest with the restored skill
+        # manifest so digests/citations describe the baseline only.
+        if self.skills is not None and self._last_manifest is not None:
             self.sync_from_skills()
 
 

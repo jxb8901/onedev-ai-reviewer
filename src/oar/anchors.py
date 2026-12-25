@@ -43,6 +43,7 @@ REASON_UNSAFE_PATH = "unsafe_path"
 REASON_LINK_CONTRACT = "link_contract_unverified"
 REASON_MALFORMED = "malformed_diff_hunk"
 # #76 evidence-resolution reasons (bounded codes; never raw source).
+REASON_EVIDENCE_MISSING = "evidence_missing"
 REASON_EVIDENCE_NOT_EXACT = "evidence_not_exact"
 REASON_EVIDENCE_AMBIGUOUS = "evidence_ambiguous"
 REASON_EVIDENCE_CONFLICT = "evidence_conflict"
@@ -263,8 +264,10 @@ def locate_finding(
     invalid line with a unique exact evidence match resolves to that
     range. Ambiguous, paraphrased, truncated or wrong-side evidence
     never guesses a line. ``evidence=None`` keeps the legacy
-    line-only behaviour for internal callers; production paths pass
-    the finding evidence.
+    line-only behaviour for internal callers only; production paths
+    pass the finding evidence as supplied, so an empty, whitespace-
+    only or non-string value is invalid supplied evidence (never
+    legacy absence) and demotes to a verified file-only anchor.
     """
     display = path if isinstance(path, str) else ""
     range_invalid = (
@@ -378,6 +381,8 @@ def locate_finding(
             )
 
     def evidence_failure_reason():
+        if evidence_state == "invalid":
+            return REASON_EVIDENCE_MISSING
         if evidence_state == "truncated":
             return REASON_EVIDENCE_TRUNCATED
         if wrong_side_matches:
@@ -406,8 +411,8 @@ def locate_finding(
         if len(evidence_matches) > 1:
             return file_only(REASON_EVIDENCE_AMBIGUOUS)
         return file_only(evidence_failure_reason())
-    if evidence_state == "truncated":
-        return file_only(REASON_EVIDENCE_TRUNCATED)
+    if evidence_state in ("invalid", "truncated"):
+        return file_only(evidence_failure_reason())
     if range_invalid:
         return file_only(REASON_RANGE_INVALID)
     if start is None:
@@ -419,15 +424,21 @@ def locate_finding(
 
 def _normalize_evidence(evidence):
     # type: (Optional[str]) -> Tuple[Tuple[str, ...], str]
-    """Return (lines, state): absent | present | truncated.
+    """Return (lines, state): absent | invalid | present | truncated.
 
-    Exact whole-line matching: leading whitespace is significant,
-    trailing whitespace is not. No prefix stripping, substring or
-    fuzzy matching. Oversize evidence and explicit ellipsis markers
-    are reported as truncated rather than searched.
+    Only ``None`` is absent (legacy internal callers). Any other
+    supplied value that is not usable evidence text -- empty,
+    whitespace-only or non-string -- is ``invalid`` and must not
+    fall back to legacy line-only anchoring. Exact whole-line
+    matching: leading whitespace is significant, trailing
+    whitespace is not. No prefix stripping, substring or fuzzy
+    matching. Oversize evidence and explicit ellipsis markers are
+    reported as truncated rather than searched.
     """
-    if not isinstance(evidence, str) or not evidence.strip():
+    if evidence is None:
         return (), "absent"
+    if not isinstance(evidence, str) or not evidence.strip():
+        return (), "invalid"
     if len(evidence) > MAX_EVIDENCE_CHARS:
         return (), "truncated"
     lines = tuple(
@@ -438,7 +449,7 @@ def _normalize_evidence(evidence):
     while lines and not lines[0].strip():
         lines = lines[1:]
     if not lines:
-        return (), "absent"
+        return (), "invalid"
     if len(lines) > MAX_EVIDENCE_LINES:
         return (), "truncated"
     for text in lines:
@@ -523,6 +534,7 @@ def navigation_reason_label(reason: str) -> str:
         REASON_UNSAFE_PATH: "路徑未通過安全檢查",
         REASON_LINK_CONTRACT: "連結格式尚未經實機驗證",
         REASON_MALFORMED: "差異區塊不完整或格式無效",
+        REASON_EVIDENCE_MISSING: "未提供可驗證證據",
         REASON_EVIDENCE_NOT_EXACT: "證據與差異原文不完全一致",
         REASON_EVIDENCE_AMBIGUOUS: "證據在差異中出現多次，位置不明確",
         REASON_EVIDENCE_CONFLICT: "證據與所報行號不一致",
@@ -813,6 +825,7 @@ __all__ = [
     "REASON_AMBIGUOUS",
     "REASON_EVIDENCE_AMBIGUOUS",
     "REASON_EVIDENCE_CONFLICT",
+    "REASON_EVIDENCE_MISSING",
     "REASON_EVIDENCE_NOT_EXACT",
     "REASON_EVIDENCE_TRUNCATED",
     "REASON_EVIDENCE_WRONG_SIDE",

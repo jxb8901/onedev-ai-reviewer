@@ -81,7 +81,9 @@ The `onedev` object also governs Git HTTPS subprocesses (#74):
 `ls-remote`, bare clone, controlled fetch and publish freshness checks
 apply the same `verify` / `ca_file` / `security_level` to the exact
 configured OneDev origin (from `OAR_ONEDEV_URL`) only, per subprocess,
-via URL-scoped `git -c http.<origin>.*` overrides. There is no separate
+via URL-scoped `git -c http.<origin>.*` plus exact-URL pins, identity
+`insteadOf` rewrites and an effective-config preflight that fails
+closed on conflicting path/user config or URL rewriting. There is no separate
 `tls.git` object and PR content cannot set any of this. Verification
 is on by default and overrides a host `http.sslVerify=false` for that
 origin; `verify=false` applies only when explicitly configured here,
@@ -135,6 +137,21 @@ roots and IDs):
 `roots` is required when any skill ID list is non-empty. Unknown keys
 are rejected. PR content cannot set skill roots.
 
+Optional `review.recovery` object (#79, bounded review recovery):
+
+```json
+{"review":{"recovery":{"enabled":true,"max_retries":1}}}
+```
+
+- `enabled` defaults to `true`; `max_retries` defaults to `1` and
+  must be an integer in `0..3` (hard bound; extra attempts, not total
+  attempts). Unknown keys and out-of-bound values are hard errors.
+- One shared allowance covers transport and validation failures;
+  eligible failures, cumulative budget rules and publication guards
+  are documented in [review-engine.md](review-engine.md). Disabled
+  preserves single-attempt behaviour. No CLI flag or profile override;
+  PR content and model output cannot change it.
+
 ### Review text language (#57)
 
 There is **no** `review.language` setting and **no** `--language` flag.
@@ -146,7 +163,7 @@ for the issue and, where supported, a concise correction. Reviewer-
 authored evidence explanations are Traditional Chinese. Original code,
 identifiers, literal source excerpts and model names stay as supplied.
 Existing configs need no new keys. An omitted `review` object keeps
-previous behaviour. `review.language` is rejected. Stderr discloses
+previous behaviour apart from the #79 recovery defaults above. `review.language` is rejected. Stderr discloses
 `review_text: zh-TW Chinese only`. Bounds and safety guards are
 unchanged. Canonical JSON enums, paths, SHAs, publication marker and
 CLI machine-readable status stay English. Optional trusted

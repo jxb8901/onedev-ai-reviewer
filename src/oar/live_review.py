@@ -1179,6 +1179,9 @@ def _run_live_review_body(
         on_reasoning=on_reasoning,
         tool_protocol=tool_protocol or "none",
         max_output_tokens=selected.model.max_output_tokens,
+        recovery=getattr(
+            getattr(config, "review", None), "recovery", None
+        ),
     )
     return engine.run(
         review,

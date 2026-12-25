@@ -721,6 +721,18 @@ class ReviewFixTests(unittest.TestCase):
         self.assertIn(r"app\.py", text)  # #76 unverified line suppressed
         self.assertNotIn(r"app\.py:3", text)
         self.assertIn("**涵蓋範圍：** 完整", text)
+        # #75: canonical Coverage limitations publish as a bounded
+        # count only -- never the limitation text.
+        limited = make_report(
+            findings=(finding,),
+            coverage=Coverage(
+                mandatory_complete=True,
+                limitations=("敏感的缺失上下文",),
+            ),
+        )
+        limited_text = render_markdown(limited)
+        self.assertIn("完整（所提供差異）；另有 1 項涵蓋限制", limited_text)
+        self.assertNotIn("敏感的缺失上下文", limited_text)
         incomplete = make_report(
             findings=(finding,),
             coverage=Coverage(mandatory_complete=True, truncated=True),

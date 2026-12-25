@@ -159,6 +159,10 @@ EXTRA_PUBLIC_KEYS = frozenset(
         "actual_shape",
         "extra_key_count",
         "missing_key_count",
+        # Bounded recovery (#79) attempt counters/labels only.
+        "recovery_attempts",
+        "recovery_retries",
+        "recovery_reason",
     }
 )
 EXTRA_TRUSTED_KEYS = EXTRA_PUBLIC_KEYS | frozenset(

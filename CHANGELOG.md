@@ -6,7 +6,7 @@ gateway contracts remain unverified until internal probes succeed.
 
 ## [0.2.0-rc2] — V0.2.0 release candidate 2
 
-Issues #74/#75/#76/#77 in one PR (RC1 acceptance blockers under #51;
+Issues #74/#75/#76/#77/#79 in one PR (RC1 acceptance blockers under #51;
 related #40): align OneDev Git TLS policy and improve Git diagnostics /
 doctor (#74); clarify diff coverage semantics and diagnose incomplete
 reviews (#75); deterministic diff anchor resolution (#76); uppercase
@@ -48,21 +48,26 @@ previously failed before diff/LLM/publication at `ls-remote` (Git exit
 - Coverage semantics (#75): `complete` means every supplied changed
   path/hunk in the evidence-gated diff was reviewed; missing external
   context alone is not incomplete and is recorded as bounded
-  `coverage_limitations` (never published). Model-declared incomplete
+  `coverage_limitations` (limitation text never published; the
+  summary labels coverage as supplied-diff completeness and shows
+  only a bounded limitation count, so full-context confidence is
+  not overstated). Model-declared incomplete
   carries a structured `model_*` `coverage_reason`; engine sources are
   distinguished (`diff_truncated`, `input_budget`, `tool_budget`,
   `output_length`, …). Independently validated partial findings are
   preserved for local viewing only, marked incomplete/unverified,
   never published and never a passing verdict. Reports/diagnostics
   expose coverage reason/limitation count, finish reason, reported
-  usage and bounded diff/prompt/context/output limit evidence. No
-  automatic retries or extra LLM calls.
+  usage and bounded diff/prompt/context/output limit evidence.
 - Anchor resolution (#76): evidence must be verbatim contiguous whole
   lines from the verified diff. A missing/invalid line with a unique
   exact evidence match resolves deterministically; a valid line whose
   evidence does not match exactly at that range, and ambiguous /
   paraphrased / truncated / wrong-side evidence, fall back to a
   verified file-only link with a bounded reason and provenance.
+  Empty/whitespace (or missing/non-string) production evidence is
+  invalid supplied evidence (`evidence_missing`), not legacy
+  absence; only internal `evidence=None` keeps line-only anchoring.
   Unverified model lines are no longer re-displayed. Inline
   eligibility/API gates are not weakened; inline comments print the
   resolved anchor.
@@ -75,6 +80,24 @@ previously failed before diff/LLM/publication at `ls-remote` (Git exit
   uppercase IDs (`GEN-001`, `SQL-001`, `JAVA-001`, …) and are
   validated through the actual loader in tests. Deployed knowledge is
   not rewritten automatically; older builds reject uppercase IDs.
+- Bounded review recovery (#79): trusted `review.recovery`
+  (`enabled` default true, `max_retries` default 1, hard-bounded
+  0..3) restarts the whole attempt under one shared allowance across
+  transport and validation failures, with no adapter/controller
+  internal retries. One unambiguous single JSON fenced object is
+  deterministically unwrapped before strict schema validation.
+  Eligible only: malformed/empty JSON, model-declared incomplete
+  coverage of the fully supplied diff, output length when the
+  cumulative budget permits, and transient HTTP 429/5xx with bounded
+  backoff. No retry for missing/truncated input, invalid config,
+  Git/auth, schema/finding-evidence failures, timeouts, exhausted
+  budget or publication. Restarts reuse the immutable diff/model/
+  profile/knowledge/prompt/protocol, roll back attempt-local tool
+  supplies/citations, preserve cumulative call/token/time accounting
+  checked before every call (unknown usage conservative), and only
+  the final validated complete result can publish (at most once;
+  dry-run zero writes). Sanitized per-attempt recovery telemetry.
+  Disabled preserves single-attempt behaviour.
   Matching [delta acceptance guide](docs/acceptance/0.2.0-rc2.md).
   This is not formal 0.2.0: #51 human acceptance/approval is still
   required, RC1 stays immutable, and further fixes use rc3/rcN. No

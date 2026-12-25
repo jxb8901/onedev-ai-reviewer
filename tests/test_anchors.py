@@ -557,6 +557,28 @@ class SummaryNavigationTests(unittest.TestCase):
         )
         self.assertIn("/~files/" + SRC + "/app.py", text)
 
+    def test_empty_supplied_evidence_publishes_file_only(self):
+        # #76: production evidence ""/whitespace/None is invalid
+        # supplied evidence, not legacy absence -- the valid model
+        # line must not be published as a verified line anchor.
+        for evidence in ("", "   ", None):
+            finding = Finding(
+                severity="major",
+                path="app.py",
+                line=1,
+                message="Synthetic defect.",
+                evidence=evidence,
+            )
+            text = render_markdown(
+                _report(findings=(finding,)),
+                navigation_base_url=BASE_URL,
+            )
+            self.assertNotIn(r"app\.py:1", text, repr(evidence))
+            self.assertIn(r"[app\.py](", text, repr(evidence))
+            self.assertIn("/~files/" + SRC + "/app.py", text)
+            self.assertNotIn("position=source-", text)
+            self.assertIn("未提供可驗證證據", text)
+
     def test_dry_run_zero_writes_with_navigation(self):
         transport = MockTransport()
         publisher = CommentPublisher(

@@ -143,9 +143,13 @@ def count_inline_receipts(plan, receipts):
 
 
 def _finding_evidence(finding):
-    # type: (object) -> Optional[str]
+    # type: (object) -> str
+    # Production findings always carry an evidence field: pass it as
+    # supplied (empty/whitespace stays invalid supplied evidence).
+    # A missing or non-string value becomes "" -- never None, which
+    # locate_finding reserves for legacy internal line-only callers.
     evidence = getattr(finding, "evidence", "")
-    return evidence if isinstance(evidence, str) and evidence else None
+    return evidence if isinstance(evidence, str) else ""
 
 
 def _finding_fields(finding):
