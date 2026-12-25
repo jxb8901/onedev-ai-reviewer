@@ -85,7 +85,9 @@ class RenderTests(unittest.TestCase):
         self.assertIn("**涵蓋範圍：** 完整", text)
         self.assertIn("發現項（1）", text)
         self.assertIn("警告", text)  # canonical OAR-08 severity
-        self.assertIn(r"app\.py:1", text)
+        # #76: no diff evidence -> unverified line suppressed
+        self.assertIn(r"app\.py", text)
+        self.assertNotIn(r"app\.py:1", text)
         self.assertIn("**提示 token：** 10", text)
         self.assertIn(idempotency_marker(make_report()), text)
         self.assertNotIn("| Field | Value |", text)
@@ -215,7 +217,7 @@ class RenderTests(unittest.TestCase):
         self.assertIn("省略章節", text)
         self.assertIn("摘要", text)
         self.assertNotIn("SUMMARY_MUST_OMIT", text)
-        self.assertIn("a\\.py:1", text)
+        self.assertIn("a\\.py", text)  # #76 unverified line suppressed
         self.assertIn("<!-- oar-review:v1", text)
 
     def test_noncurrent_refused_by_default_labelled_when_allowed(self) -> None:
@@ -716,7 +718,8 @@ class ReviewFixTests(unittest.TestCase):
         text = render_markdown(report)
         self.assertIn("必須", text)
         self.assertIn("Canonical defect", text)
-        self.assertIn(r"app\.py:3", text)
+        self.assertIn(r"app\.py", text)  # #76 unverified line suppressed
+        self.assertNotIn(r"app\.py:3", text)
         self.assertIn("**涵蓋範圍：** 完整", text)
         incomplete = make_report(
             findings=(finding,),

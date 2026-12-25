@@ -108,9 +108,12 @@ class DiffParseAndAnchorTests(unittest.TestCase):
             source_sha=SRC,
             merge_base_sha=BASE,
         )
-        self.assertFalse(anchor.anchored)
+        # #76: verified file-only fallback; unverified line suppressed.
+        self.assertTrue(anchor.anchored)
+        self.assertIsNone(anchor.start_line)
+        self.assertEqual(anchor.provenance, "file_only")
         self.assertEqual(anchor.reason, "ambiguous_anchor")
-        self.assertEqual(anchor.plain_location(), "app.py:2")
+        self.assertEqual(anchor.plain_location(), "app.py")
 
     def test_deleted_file_maps_to_old_side_merge_base(self):
         diff = (
@@ -194,9 +197,11 @@ class DiffParseAndAnchorTests(unittest.TestCase):
             source_sha=SRC,
             merge_base_sha=BASE,
         )
-        self.assertFalse(missing.anchored)
+        # #76: verified file-only fallback; unverified line suppressed.
+        self.assertTrue(missing.anchored)
+        self.assertIsNone(missing.start_line)
         self.assertEqual(missing.reason, REASON_OUT_OF_RANGE)
-        self.assertEqual(missing.plain_location(), "app.py:99")
+        self.assertEqual(missing.plain_location(), "app.py")
         wrong = locate_finding(
             path="other.py",
             line=1,
@@ -514,10 +519,13 @@ class SummaryNavigationTests(unittest.TestCase):
             _report(findings=(finding,)),
             navigation_base_url=BASE_URL,
         )
-        self.assertIn(r"app\.py:99", text)
-        self.assertIn("行號不在差異區塊中", text)
+        # #76: line 99 is unverified, but evidence "print(1)" matches
+        # exactly one verified line, so the anchor resolves to it.
+        self.assertNotIn(r"app\.py:99", text)
+        self.assertIn(r"app\.py:1", text)
+        self.assertIn("/~files/", text)
+        self.assertIn("position=source-1.", text)
         self.assertIn(r"Synthetic defect\.", text)
-        self.assertNotIn("/~files/", text)
 
     def test_injection_in_path_and_model_url_cannot_create_link(self):
         finding = Finding(

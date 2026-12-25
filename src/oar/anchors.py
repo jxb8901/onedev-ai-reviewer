@@ -42,6 +42,22 @@ REASON_UNTRUSTED_URL = "untrusted_or_missing_base_url"
 REASON_UNSAFE_PATH = "unsafe_path"
 REASON_LINK_CONTRACT = "link_contract_unverified"
 REASON_MALFORMED = "malformed_diff_hunk"
+# #76 evidence-resolution reasons (bounded codes; never raw source).
+REASON_EVIDENCE_NOT_EXACT = "evidence_not_exact"
+REASON_EVIDENCE_AMBIGUOUS = "evidence_ambiguous"
+REASON_EVIDENCE_CONFLICT = "evidence_conflict"
+REASON_EVIDENCE_WRONG_SIDE = "evidence_wrong_side"
+REASON_EVIDENCE_TRUNCATED = "evidence_truncated"
+REASON_RANGE_INVALID = "range_invalid"
+
+PROVENANCE_MODEL_LINE = "model_line"
+PROVENANCE_MODEL_LINE_EVIDENCE = "model_line_evidence"
+PROVENANCE_EVIDENCE_UNIQUE = "evidence_unique"
+PROVENANCE_FILE_ONLY = "file_only"
+PROVENANCE_UNANCHORED = "unanchored"
+
+MAX_EVIDENCE_CHARS = 8000
+MAX_EVIDENCE_LINES = 100
 
 _SHA_RE = re.compile(r"^[0-9a-f]{40}([0-9a-f]{24})?$")
 _HUNK_RE = re.compile(
@@ -63,6 +79,9 @@ class DiffFile:
     new_line_text: Tuple[Tuple[int, str], ...]
     old_line_text: Tuple[Tuple[int, str], ...]
     malformed: bool = False
+    # Per-hunk contiguous segments: ((line, text), ...) per hunk (#76).
+    new_segments: Tuple[Tuple[Tuple[int, str], ...], ...] = ()
+    old_segments: Tuple[Tuple[Tuple[int, str], ...], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -77,6 +96,7 @@ class FindingAnchor:
     anchored: bool
     reason: str = ""
     display_path: str = ""
+    provenance: str = ""
 
     def plain_location(self) -> str:
         path = self.display_path or self.path
@@ -203,6 +223,7 @@ def parse_unified_diff(diff_text: str) -> Tuple[DiffFile, ...]:
             continue
         match = _HUNK_RE.match(raw)
         if match:
+            current.new_hunk()
             hunk_old = int(match.group(1))
             hunk_new = int(match.group(3))
             old_left = int(match.group(2)) if match.group(2) is not None else 1
@@ -221,114 +242,85 @@ def locate_finding(
     line: Optional[int] = None,
     start_line: Optional[int] = None,
     end_line: Optional[int] = None,
+    evidence: Optional[str] = None,
     diff_text: str = "",
     source_sha: str = "",
     merge_base_sha: str = "",
     diff_files: Optional[Sequence[DiffFile]] = None,
 ) -> FindingAnchor:
-    """Map a finding onto verified hunk evidence.
+    """Map a finding onto verified hunk evidence (#42 + #76).
 
     ``line`` is the live wire field; ``start_line`` / ``end_line`` are
     the canonical result fields. Neither a model URL nor an unverified
     line can produce an anchored location.
+
+    Evidence resolution (#76) is deterministic and exact: when
+    ``evidence`` is supplied it must match whole contiguous lines on
+    the eligible side (new/source, or old only for a verified
+    whole-file deletion) within one hunk of the verified file.
+    A valid model line whose evidence does not match exactly at that
+    range is demoted to a verified file-only anchor; a missing or
+    invalid line with a unique exact evidence match resolves to that
+    range. Ambiguous, paraphrased, truncated or wrong-side evidence
+    never guesses a line. ``evidence=None`` keeps the legacy
+    line-only behaviour for internal callers; production paths pass
+    the finding evidence.
     """
     display = path if isinstance(path, str) else ""
+    range_invalid = (
+        _positive_int(start_line)
+        and _positive_int(end_line)
+        and end_line < start_line
+    )
     start, end = _normalize_range(line, start_line, end_line)
-    if not _safe_repo_path(display):
+    if range_invalid:
+        start, end = None, None
+
+    def unanchored(reason, disp=None):
         return FindingAnchor(
-            path=display,
-            start_line=start,
-            end_line=end,
+            path=disp or display,
+            start_line=None,
+            end_line=None,
             side="",
             commit_sha="",
             anchored=False,
-            reason=REASON_UNSAFE_PATH,
-            display_path=display,
+            reason=reason,
+            display_path=disp or display,
+            provenance=PROVENANCE_UNANCHORED,
         )
+
+    if not _safe_repo_path(display):
+        return unanchored(REASON_UNSAFE_PATH)
     files = tuple(diff_files) if diff_files is not None else parse_unified_diff(diff_text)
     if not files:
-        return FindingAnchor(
-            path=display,
-            start_line=start,
-            end_line=end,
-            side="",
-            commit_sha="",
-            anchored=False,
-            reason=REASON_NO_DIFF,
-            display_path=display,
-        )
+        return unanchored(REASON_NO_DIFF)
     matches = [
         item
         for item in files
         if display == item.new_path or display == item.old_path
     ]
     if not matches:
-        return FindingAnchor(
-            path=display,
-            start_line=start,
-            end_line=end,
-            side="",
-            commit_sha="",
-            anchored=False,
-            reason=REASON_PATH_NOT_IN_DIFF,
-            display_path=display,
-        )
+        return unanchored(REASON_PATH_NOT_IN_DIFF)
     if len(matches) > 1:
-        # Prefer the unique new-path match; otherwise fail closed.
         new_matches = [item for item in matches if display == item.new_path]
         if len(new_matches) == 1:
             matches = new_matches
         else:
-            return FindingAnchor(
-                path=display,
-                start_line=start,
-                end_line=end,
-                side="",
-                commit_sha="",
-                anchored=False,
-                reason=REASON_AMBIGUOUS,
-                display_path=display,
-            )
+            return unanchored(REASON_AMBIGUOUS)
     item = matches[0]
     display_path = item.new_path if item.status != "D" else (item.old_path or item.new_path)
     if item.malformed:
-        return FindingAnchor(
-            path=display_path,
-            start_line=start,
-            end_line=end,
-            side="",
-            commit_sha="",
-            anchored=False,
-            reason=REASON_MALFORMED,
-            display_path=display_path,
-        )
+        return unanchored(REASON_MALFORMED, display_path)
     if item.binary:
-        return FindingAnchor(
-            path=display_path,
-            start_line=start,
-            end_line=end,
-            side="",
-            commit_sha="",
-            anchored=False,
-            reason=REASON_BINARY,
-            display_path=display_path,
-        )
-    if start is None:
-        # File-level finding: path is in the diff, but no line to pin.
-        side, commit, blob_path = _file_side_commit(
-            item, source_sha=source_sha, merge_base_sha=merge_base_sha
-        )
-        if not commit or not blob_path:
-            return FindingAnchor(
-                path=display_path,
-                start_line=None,
-                end_line=None,
-                side="",
-                commit_sha="",
-                anchored=False,
-                reason=REASON_NO_LINE,
-                display_path=display_path,
-            )
+        return unanchored(REASON_BINARY, display_path)
+
+    side, commit, blob_path = _file_side_commit(
+        item, source_sha=source_sha, merge_base_sha=merge_base_sha
+    )
+
+    def file_only(reason):
+        if not commit or not blob_path or not _safe_repo_path(blob_path):
+            return unanchored(reason, display_path)
         return FindingAnchor(
             path=blob_path,
             start_line=None,
@@ -336,84 +328,144 @@ def locate_finding(
             side=side,
             commit_sha=commit,
             anchored=True,
+            reason=reason,
+            display_path=display_path,
+            provenance=PROVENANCE_FILE_ONLY,
+        )
+
+    def line_anchor(first, last, provenance):
+        if not commit or not blob_path or not _safe_repo_path(blob_path):
+            return unanchored(REASON_NO_DIFF, display_path)
+        return FindingAnchor(
+            path=blob_path,
+            start_line=first,
+            end_line=last,
+            side=side,
+            commit_sha=commit,
+            anchored=True,
             reason="",
             display_path=display_path,
+            provenance=provenance,
         )
-    new_ok = _range_covered(start, end, item.new_lines)
-    old_ok = _range_covered(start, end, item.old_lines)
-    # Live wire findings have no side field. Source-side contract:
-    # interpret the finding line as the new/source file unless the
-    # path is a verified deletion. Old-side anchors are used only for
-    # that deletion. Modified-file old-only or conflicting side/text
-    # matches stay unanchored.
-    if item.status == "D":
-        if not old_ok:
-            return FindingAnchor(
-                path=display_path,
-                start_line=start,
-                end_line=end,
-                side="",
-                commit_sha="",
-                anchored=False,
-                reason=REASON_OUT_OF_RANGE,
-                display_path=display_path,
-            )
-        chosen = SIDE_OLD
-    elif new_ok:
-        # Source-side contract: a verified new-side line is the live
-        # finding location even if the same number also appears on the
-        # old side with different text.
-        chosen = SIDE_NEW
-    elif old_ok:
-        return FindingAnchor(
-            path=display_path,
-            start_line=start,
-            end_line=end,
-            side="",
-            commit_sha="",
-            anchored=False,
-            reason=REASON_AMBIGUOUS,
-            display_path=display_path,
-        )
-    else:
-        return FindingAnchor(
-            path=display_path,
-            start_line=start,
-            end_line=end,
-            side="",
-            commit_sha="",
-            anchored=False,
-            reason=REASON_OUT_OF_RANGE,
-            display_path=display_path,
-        )
-    if chosen == SIDE_NEW:
-        commit = _full_sha(source_sha)
-        blob_path = item.new_path
-    else:
-        commit = _full_sha(merge_base_sha)
-        blob_path = item.old_path or item.new_path
-    if not commit or not _safe_repo_path(blob_path):
-        return FindingAnchor(
-            path=display_path,
-            start_line=start,
-            end_line=end,
-            side="",
-            commit_sha="",
-            anchored=False,
-            reason=REASON_NO_DIFF,
-            display_path=display_path,
-        )
-    return FindingAnchor(
-        path=blob_path,
-        start_line=start,
-        end_line=end if end is not None else start,
-        side=chosen,
-        commit_sha=commit,
-        anchored=True,
-        reason="",
-        display_path=display_path,
-    )
 
+    eligible_lines = item.old_lines if item.status == "D" else item.new_lines
+    other_lines = item.new_lines if item.status == "D" else item.old_lines
+    eligible_segments = (
+        item.old_segments if item.status == "D" else item.new_segments
+    )
+    other_segments = (
+        item.new_segments if item.status == "D" else item.old_segments
+    )
+    if not eligible_segments:
+        # DiffFile built without segment data (legacy constructors):
+        # fall back to one segment from the flat line-text map. Hunk
+        # contiguity is still enforced by line-number adjacency.
+        flat = item.old_line_text if item.status == "D" else item.new_line_text
+        eligible_segments = (tuple(flat),) if flat else ()
+        flat_other = (
+            item.new_line_text if item.status == "D" else item.old_line_text
+        )
+        other_segments = (tuple(flat_other),) if flat_other else ()
+
+    evidence_lines, evidence_state = _normalize_evidence(evidence)
+    evidence_matches = []
+    wrong_side_matches = []
+    if evidence_state == "present":
+        evidence_matches = _evidence_matches(eligible_segments, evidence_lines)
+        if not evidence_matches:
+            wrong_side_matches = _evidence_matches(
+                other_segments, evidence_lines
+            )
+
+    def evidence_failure_reason():
+        if evidence_state == "truncated":
+            return REASON_EVIDENCE_TRUNCATED
+        if wrong_side_matches:
+            return REASON_EVIDENCE_WRONG_SIDE
+        return REASON_EVIDENCE_NOT_EXACT
+
+    line_valid = (
+        start is not None
+        and end is not None
+        and _range_covered(start, end, eligible_lines)
+    )
+    if line_valid:
+        if evidence_state == "absent":
+            return line_anchor(start, end, PROVENANCE_MODEL_LINE)
+        if (start, end) in evidence_matches:
+            return line_anchor(start, end, PROVENANCE_MODEL_LINE_EVIDENCE)
+        if evidence_matches:
+            return file_only(REASON_EVIDENCE_CONFLICT)
+        return file_only(evidence_failure_reason())
+
+    # Missing / invalid / out-of-range / wrong-side model line.
+    if evidence_state == "present":
+        if len(evidence_matches) == 1:
+            first, last = evidence_matches[0]
+            return line_anchor(first, last, PROVENANCE_EVIDENCE_UNIQUE)
+        if len(evidence_matches) > 1:
+            return file_only(REASON_EVIDENCE_AMBIGUOUS)
+        return file_only(evidence_failure_reason())
+    if evidence_state == "truncated":
+        return file_only(REASON_EVIDENCE_TRUNCATED)
+    if range_invalid:
+        return file_only(REASON_RANGE_INVALID)
+    if start is None:
+        return file_only(REASON_NO_LINE)
+    if _range_covered(start, end, other_lines):
+        return file_only(REASON_AMBIGUOUS)
+    return file_only(REASON_OUT_OF_RANGE)
+
+
+def _normalize_evidence(evidence):
+    # type: (Optional[str]) -> Tuple[Tuple[str, ...], str]
+    """Return (lines, state): absent | present | truncated.
+
+    Exact whole-line matching: leading whitespace is significant,
+    trailing whitespace is not. No prefix stripping, substring or
+    fuzzy matching. Oversize evidence and explicit ellipsis markers
+    are reported as truncated rather than searched.
+    """
+    if not isinstance(evidence, str) or not evidence.strip():
+        return (), "absent"
+    if len(evidence) > MAX_EVIDENCE_CHARS:
+        return (), "truncated"
+    lines = tuple(
+        raw.rstrip(" \t\r") for raw in evidence.splitlines()
+    )
+    while lines and not lines[-1].strip():
+        lines = lines[:-1]
+    while lines and not lines[0].strip():
+        lines = lines[1:]
+    if not lines:
+        return (), "absent"
+    if len(lines) > MAX_EVIDENCE_LINES:
+        return (), "truncated"
+    for text in lines:
+        stripped = text.strip()
+        if stripped in ("...", "\u2026") or stripped.endswith("..."):
+            return (), "truncated"
+    return lines, "present"
+
+
+def _evidence_matches(segments, evidence_lines):
+    # type: (Sequence[Sequence[Tuple[int, str]]], Tuple[str, ...]) -> List[Tuple[int, int]]
+    """All exact contiguous whole-line matches within single hunks."""
+    matches = []  # type: List[Tuple[int, int]]
+    count = len(evidence_lines)
+    if count == 0:
+        return matches
+    for segment in segments:
+        for offset in range(0, len(segment) - count + 1):
+            window = segment[offset : offset + count]
+            if window[-1][0] != window[0][0] + count - 1:
+                continue
+            if all(
+                window[i][1].rstrip(" \t\r") == evidence_lines[i]
+                for i in range(count)
+            ):
+                matches.append((window[0][0], window[-1][0]))
+    return matches
 
 def build_blob_url(
     *,
@@ -471,6 +523,12 @@ def navigation_reason_label(reason: str) -> str:
         REASON_UNSAFE_PATH: "路徑未通過安全檢查",
         REASON_LINK_CONTRACT: "連結格式尚未經實機驗證",
         REASON_MALFORMED: "差異區塊不完整或格式無效",
+        REASON_EVIDENCE_NOT_EXACT: "證據與差異原文不完全一致",
+        REASON_EVIDENCE_AMBIGUOUS: "證據在差異中出現多次，位置不明確",
+        REASON_EVIDENCE_CONFLICT: "證據與所報行號不一致",
+        REASON_EVIDENCE_WRONG_SIDE: "證據只出現在差異的另一側",
+        REASON_EVIDENCE_TRUNCATED: "證據被截斷，無法精確對應",
+        REASON_RANGE_INVALID: "行號範圍無效",
     }
     if not reason:
         return ""
@@ -689,6 +747,12 @@ class _FileBuilder(object):
         self._old_lines = []  # type: List[int]
         self._new_text = {}  # type: Dict[int, str]
         self._old_text = {}  # type: Dict[int, str]
+        self._new_segments = []  # type: List[List[Tuple[int, str]]]
+        self._old_segments = []  # type: List[List[Tuple[int, str]]]
+
+    def new_hunk(self) -> None:
+        self._new_segments.append([])
+        self._old_segments.append([])
 
     def add_context(self, old_line: int, new_line: int, text: str) -> None:
         self.add_old(old_line, text)
@@ -696,13 +760,23 @@ class _FileBuilder(object):
 
     def add_old(self, line: int, text: str) -> None:
         if line > 0:
+            if line in self._old_text:
+                self.malformed = True
             self._old_lines.append(line)
             self._old_text[line] = text
+            if not self._old_segments:
+                self._old_segments.append([])
+            self._old_segments[-1].append((line, text))
 
     def add_new(self, line: int, text: str) -> None:
         if line > 0:
+            if line in self._new_text:
+                self.malformed = True
             self._new_lines.append(line)
             self._new_text[line] = text
+            if not self._new_segments:
+                self._new_segments.append([])
+            self._new_segments[-1].append((line, text))
 
     def freeze(self) -> DiffFile:
         status = self.status
@@ -719,13 +793,30 @@ class _FileBuilder(object):
             new_line_text=tuple(sorted(self._new_text.items())),
             old_line_text=tuple(sorted(self._old_text.items())),
             malformed=self.malformed,
+            new_segments=tuple(
+                tuple(segment) for segment in self._new_segments if segment
+            ),
+            old_segments=tuple(
+                tuple(segment) for segment in self._old_segments if segment
+            ),
         )
 
 
 __all__ = [
     "DiffFile",
     "FindingAnchor",
+    "PROVENANCE_EVIDENCE_UNIQUE",
+    "PROVENANCE_FILE_ONLY",
+    "PROVENANCE_MODEL_LINE",
+    "PROVENANCE_MODEL_LINE_EVIDENCE",
+    "PROVENANCE_UNANCHORED",
     "REASON_AMBIGUOUS",
+    "REASON_EVIDENCE_AMBIGUOUS",
+    "REASON_EVIDENCE_CONFLICT",
+    "REASON_EVIDENCE_NOT_EXACT",
+    "REASON_EVIDENCE_TRUNCATED",
+    "REASON_EVIDENCE_WRONG_SIDE",
+    "REASON_RANGE_INVALID",
     "REASON_BINARY",
     "REASON_LINK_CONTRACT",
     "REASON_MALFORMED",

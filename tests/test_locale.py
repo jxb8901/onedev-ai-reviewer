@@ -141,7 +141,7 @@ class FixedChinesePromptTests(unittest.TestCase):
         system = system_prompt_for(_SYSTEM_PROMPT)
         self.assertTrue(system.startswith(_SYSTEM_PROMPT))
         self.assertIn(CHINESE_LOCALE_INSTRUCTION, system)
-        self.assertIn("reviewer-authored evidence", system)
+        self.assertIn("verbatim contiguous whole lines", system)  # #76
         self.assertIn("literal source excerpts unchanged", system)
         self.assertIn("問題：", system)
         self.assertIn("建議：", system)

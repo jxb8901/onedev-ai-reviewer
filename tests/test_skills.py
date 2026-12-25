@@ -152,7 +152,7 @@ class CatalogTests(unittest.TestCase):
     def test_invalid_and_duplicate_rule_ids_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            write_skill(root, "one", meta={"rule_ids": ["Bad"]})
+            write_skill(root, "one", meta={"rule_ids": ["1Bad"]})  # #77: uppercase alone is valid
             with self.assertRaises(SkillError):
                 build_skill_catalog((str(root),))
         with tempfile.TemporaryDirectory() as tmp:

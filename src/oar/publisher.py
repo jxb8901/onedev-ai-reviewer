@@ -616,6 +616,11 @@ def render_finding_location(
             if isinstance(end_line, int) and not isinstance(end_line, bool)
             else None
         ),
+        evidence=(
+            getattr(finding, "evidence", "")
+            if isinstance(getattr(finding, "evidence", ""), str)
+            else None
+        ),
         diff_text=diff_text,
         source_sha=getattr(report, "source_sha", "") or "",
         merge_base_sha=getattr(report, "merge_base_sha", "") or "",
@@ -643,16 +648,9 @@ def render_finding_location(
         else:
             plain = "{0}:{1}".format(plain_path, anchor.start_line)
     else:
-        # Unverified model line still shown as plain path/line.
-        line_no = start_line if start_line is not None else line_no
-        if (
-            isinstance(line_no, int)
-            and not isinstance(line_no, bool)
-            and line_no > 0
-        ):
-            plain = "{0}:{1}".format(plain_path, line_no)
-        else:
-            plain = plain_path
+        # #76: never re-display an unverified model line. File-only
+        # and unanchored findings show the verified path only.
+        plain = plain_path
     url, reason = build_blob_url(
         base_url=navigation_base_url,
         project=getattr(report, "project", "") or "",
@@ -667,7 +665,15 @@ def render_finding_location(
         # labels the source-derived link rather than presenting it as
         # a confirmed navigation contract.
         link = "[{0}]({1})".format(plain, url)
-        return str(catalog["location_unverified_link"]).format(link=link)
+        rendered = str(catalog["location_unverified_link"]).format(link=link)
+        if anchor.reason:
+            # File-only fallback: state why no line could be verified.
+            label = navigation_reason_label(anchor.reason)
+            if label:
+                rendered += "（{0}）".format(
+                    escape_markdown(label, known_secrets=(), max_chars=64)
+                )
+        return rendered
     label = navigation_reason_label(reason or anchor.reason)
     if not label:
         return plain

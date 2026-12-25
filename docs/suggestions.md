@@ -58,3 +58,7 @@ are not published as current.
 
 No automatic knowledge writes, no executable skills, no additional
 default LLM call, no language selector, and no live OneDev claim.
+
+Suggestion `rule_ids` follow the #77 rule ID contract
+(`[A-Za-z][A-Za-z0-9_-]{0,63}`, exact case-sensitive identity);
+suggestion targets (skill/reference IDs) remain lowercase-only.

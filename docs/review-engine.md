@@ -200,3 +200,21 @@ stderr. `--debug` adds per-call telemetry. `--show-reasoning` requires
 `--debug` and is suppressed unless stderr is a trusted interactive
 terminal outside CI. Stdout remains the review report. Missing usage
 is reported as unknown. See [diagnostics.md](diagnostics.md).
+
+## Coverage semantics (#75)
+
+`complete` means every supplied changed path/hunk in the
+evidence-gated diff was reviewed. Missing external context alone
+(unchanged files, callers, tests, linked issues, requirements detail,
+optional knowledge/skills not supplied) is not incomplete: the model
+reports `complete` with bounded `coverage_limitations`. Incomplete
+requires a structured `model_*` `coverage_reason`; engine-detected
+sources use distinct codes (`diff_truncated`,
+`diff_evidence_incomplete`, `input_budget`,
+`mandatory_context_incomplete`, `tool_budget`, `output_length`,
+`unspecified` for legacy payloads). Independently validated partial
+findings from an incomplete result are preserved for local viewing
+only, marked incomplete/unverified, never published and never a
+passing verdict. No automatic retries or extra LLM calls are made.
+Evidence must be verbatim contiguous whole lines from the supplied
+diff (#76), and rule citations copy the exact declared case (#77).

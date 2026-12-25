@@ -100,14 +100,44 @@ CONTEXT_SAFETY_MARGIN_TOKENS = 512
 _SHA_RE = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 _SEVERITIES = frozenset({"critical", "major", "minor", "info"})
 _RESULT_KEYS = frozenset({"version", "summary", "coverage", "findings"})
-_RESULT_OPTIONAL_KEYS = frozenset({"knowledge_suggestions"})
+_RESULT_OPTIONAL_KEYS = frozenset(
+    {"knowledge_suggestions", "coverage_reason", "coverage_limitations"}
+)
 _FINDING_KEYS = frozenset({"severity", "path", "line", "message", "evidence"})
 _FINDING_OPTIONAL_KEYS = frozenset({"rule_ids", "id"})
 MAX_FINDING_ID_CHARS = 128
 _FINDING_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
-_RULE_ID_RE = re.compile(r"^[a-z][a-z0-9_-]{0,63}$")
+_RULE_ID_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")  # #77
 MAX_FINDING_RULE_IDS = 32
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+# #75 coverage semantics: structured reason taxonomy. The model may
+# emit only model_* reasons; the engine sets the rest. Limitations are
+# orthogonal to completeness (missing external context alone is not
+# incomplete) and are never published.
+MODEL_COVERAGE_REASONS = frozenset(
+    {
+        "model_supplied_diff_unreadable",
+        "model_supplied_diff_apparently_truncated",
+        "model_mandatory_context_missing",
+        "model_unable_to_review_all_supplied_diff",
+        "model_other",
+    }
+)
+ENGINE_COVERAGE_REASONS = frozenset(
+    {
+        "diff_truncated",
+        "diff_evidence_incomplete",
+        "input_budget",
+        "mandatory_context_incomplete",
+        "tool_budget",
+        "output_length",
+        "unspecified",
+    }
+)
+COVERAGE_REASONS = MODEL_COVERAGE_REASONS | ENGINE_COVERAGE_REASONS
+MAX_COVERAGE_LIMITATIONS = 8
+MAX_COVERAGE_LIMITATION_CHARS = 200
 
 
 class Verdict(str, Enum):
@@ -271,6 +301,8 @@ class ValidatedResult:
     summary: str = field(repr=False)
     findings: Tuple[Finding, ...] = ()
     coverage: str = "complete"
+    coverage_reason: str = ""
+    coverage_limitations: Tuple[str, ...] = field(default=(), repr=False)
     knowledge_suggestions: Tuple[Any, ...] = ()
     suggestion_rejections: Tuple[str, ...] = ()
     suggestion_source_indices: Tuple[int, ...] = ()
@@ -314,6 +346,9 @@ class ReviewError(Exception):
         self.model = model if isinstance(model, str) else ""
         # Allowlisted numeric/label diagnostics (fixed bound vs adaptive).
         self.diag_extra = dict(diag_extra) if diag_extra else {}
+        # #75: validated partial result for model-declared incomplete
+        # coverage (local display only; never publishable).
+        self.partial_result = None  # type: Optional[ValidatedResult]
 
 
 def _no_duplicates(pairs: List[Tuple[str, object]]) -> Dict[str, object]:
@@ -508,18 +543,75 @@ class BasicStructuralValidator:
                 ),
             )
         coverage_val = raw["coverage"]
-        if coverage_val != "complete":
+        if coverage_val not in ("complete", "incomplete"):
             raise fail(
-                "coverage: model reported incomplete coverage",
-                rule="coverage_complete",
-                validation_kind="coverage",
+                "schema: model output coverage must be complete or incomplete",
+                rule="coverage_enum",
+                validation_kind="schema",
                 field_path="coverage",
-                expected="complete",
+                expected="complete|incomplete",
                 actual_type=_json_type_name(coverage_val),
-                # Enum-like field: type only — do not treat value length
-                # as a meaningful count.
-                status=ExecutionStatus.INCOMPLETE,
             )
+        coverage_reason = raw.get("coverage_reason", "")
+        if coverage_reason is None:
+            coverage_reason = ""
+        if not isinstance(coverage_reason, str) or (
+            coverage_reason and coverage_reason not in MODEL_COVERAGE_REASONS
+        ):
+            raise fail(
+                "schema: coverage_reason must be a model_* reason code",
+                rule="coverage_reason_enum",
+                validation_kind="schema",
+                field_path="coverage_reason",
+                expected="model_*_reason",
+                actual_type=_json_type_name(coverage_reason),
+            )
+        if coverage_val == "complete" and coverage_reason:
+            raise fail(
+                "schema: complete coverage must not carry a coverage_reason",
+                rule="coverage_reason_complete",
+                validation_kind="schema",
+                field_path="coverage_reason",
+                expected="empty_when_complete",
+                actual_type="str",
+            )
+        if coverage_val == "incomplete" and not coverage_reason:
+            coverage_reason = "unspecified"
+        raw_limitations = raw.get("coverage_limitations", [])
+        if raw_limitations is None:
+            raw_limitations = []
+        if (
+            not isinstance(raw_limitations, list)
+            or len(raw_limitations) > MAX_COVERAGE_LIMITATIONS
+        ):
+            raise fail(
+                "schema: coverage_limitations must be a bounded list",
+                rule="coverage_limitations_list",
+                validation_kind="schema",
+                field_path="coverage_limitations",
+                expected="array:len<=0..{0}".format(MAX_COVERAGE_LIMITATIONS),
+                actual_type=_json_type_name(raw_limitations),
+            )
+        coverage_limitations = []  # type: List[str]
+        for lim_index, limitation in enumerate(raw_limitations):
+            if (
+                not isinstance(limitation, str)
+                or not limitation.strip()
+                or len(limitation) > MAX_COVERAGE_LIMITATION_CHARS
+                or _CONTROL_RE.search(limitation) is not None
+            ):
+                raise fail(
+                    "schema: coverage limitation is invalid",
+                    rule="coverage_limitation_text",
+                    validation_kind="schema",
+                    field_path="coverage_limitations[{0}]".format(lim_index),
+                    expected="bounded_text",
+                    actual_type=_json_type_name(limitation),
+                    actual_count=(
+                        len(limitation) if isinstance(limitation, str) else None
+                    ),
+                )
+            coverage_limitations.append(limitation)
         findings_raw = raw["findings"]
         if not isinstance(findings_raw, list) or len(findings_raw) > MAX_FINDINGS:
             raise fail(
@@ -681,7 +773,7 @@ class BasicStructuralValidator:
                                 len(rule_id) if isinstance(rule_id, str) else None
                             ),
                         )
-                    if rule_id in seen_rules:
+                    if rule_id.lower() in seen_rules:
                         raise fail(
                             "schema: finding rule_ids contain a duplicate",
                             rule="finding_rule_id_duplicate",
@@ -691,7 +783,7 @@ class BasicStructuralValidator:
                             actual_type="str",
                             actual_count=len(rule_id),
                         )
-                    seen_rules.add(rule_id)
+                    seen_rules.add(rule_id.lower())
                     parsed_rules.append(rule_id)
                 rule_ids = tuple(parsed_rules)
             findings.append(
@@ -726,13 +818,35 @@ class BasicStructuralValidator:
                 raw["knowledge_suggestions"],
                 finding_ids=[item.id for item in assigned],
             )
-        return ValidatedResult(
+        result = ValidatedResult(
             summary=summary,
             findings=assigned,
+            coverage=coverage_val,
+            coverage_reason=coverage_reason,
+            coverage_limitations=tuple(coverage_limitations),
             knowledge_suggestions=suggestions,
             suggestion_rejections=rejections,
             suggestion_source_indices=source_indices,
         )
+        if coverage_val != "complete":
+            # #75: findings above are fully validated; preserve them as
+            # a local-only partial result. Never publishable.
+            err = fail(
+                "coverage: model reported incomplete coverage",
+                rule="coverage_complete",
+                validation_kind="coverage",
+                field_path="coverage",
+                expected="complete",
+                actual_type="str",
+                status=ExecutionStatus.INCOMPLETE,
+            )
+            err.diag_extra["coverage_reason"] = coverage_reason
+            err.diag_extra["coverage_limitation_count"] = len(
+                coverage_limitations
+            )
+            err.partial_result = result
+            raise err
+        return result
 
 
 @dataclass(frozen=True)
@@ -803,6 +917,19 @@ class ReviewReport:
     summary: str = field(default="", repr=False)
     findings: Tuple[Finding, ...] = ()
     coverage: str = ""
+    coverage_reason: str = ""
+    coverage_limitations: Tuple[str, ...] = field(default=(), repr=False)
+    # #75 bounded size/limit evidence (never raw source).
+    diff_byte_length: Optional[int] = None
+    changed_path_count: Optional[int] = None
+    prompt_bytes: Optional[int] = None
+    context_length: Optional[int] = None
+    max_context_length: Optional[int] = None
+    server_context_limit: Optional[int] = None
+    effective_context: Optional[int] = None
+    output_reserve_tokens: Optional[int] = None
+    max_output_tokens: Optional[int] = None
+    sent_max_tokens: Optional[int] = None
     knowledge_names: Tuple[str, ...] = ()
     knowledge_digest: str = ""
     knowledge_skipped: Tuple[str, ...] = ()
@@ -916,6 +1043,64 @@ class ReviewReport:
                         _escape_line(getattr(item, "receipt_id", "") or ""),
                     )
                 )
+        if self.coverage_reason:
+            lines.append(
+                "coverage_reason: {0}".format(
+                    _escape_line(self.coverage_reason)
+                )
+            )
+        limitations = tuple(getattr(self, "coverage_limitations", ()) or ())
+        if limitations:
+            lines.append(
+                "coverage_limitations: {0}".format(len(limitations))
+            )
+            for limitation in limitations:
+                lines.append(
+                    "coverage_limitation: {0}".format(
+                        _escape_line(limitation)
+                    )
+                )
+        if self.coverage == "incomplete" and self.findings:
+            lines.append(
+                "partial_findings: incomplete/unverified, local only, "
+                "not publishable"
+            )
+        limit_bits = []
+        for label, value in (
+            ("diff_bytes", self.diff_byte_length),
+            ("changed_paths", self.changed_path_count),
+            ("prompt_bytes", self.prompt_bytes),
+            ("context_length", self.context_length),
+            ("max_context_length", self.max_context_length),
+            ("server_context_limit", self.server_context_limit),
+            ("effective_context", self.effective_context),
+            ("output_reserve_tokens", self.output_reserve_tokens),
+            ("max_output_tokens", self.max_output_tokens),
+            ("sent_max_tokens", self.sent_max_tokens),
+        ):
+            if isinstance(value, int) and not isinstance(value, bool):
+                limit_bits.append("{0}={1}".format(label, value))
+        if limit_bits:
+            lines.append("limits: " + " ".join(limit_bits))
+        if self.finish_reason:
+            lines.append(
+                "finish_reason: {0}".format(
+                    _escape_line(self.finish_reason)
+                )
+            )
+        usage = self.usage
+        if usage is not None and (
+            getattr(usage, "prompt_tokens", None) is not None
+            or getattr(usage, "completion_tokens", None) is not None
+            or getattr(usage, "total_tokens", None) is not None
+        ):
+            lines.append(
+                "reported_usage: prompt={0} completion={1} total={2}".format(
+                    getattr(usage, "prompt_tokens", None),
+                    getattr(usage, "completion_tokens", None),
+                    getattr(usage, "total_tokens", None),
+                )
+            )
         if self.summary:
             lines.append(f"summary: {_escape_line(self.summary)}")
         for finding in self.findings:
@@ -1024,8 +1209,30 @@ _SYSTEM_PROMPT = (
     "metadata alone is not supply. Omit rule_ids for generic findings "
     "and do not invent citations or force a mapping. Supplied rules "
     "are coverage evidence, not proof of reasoning or compliance. "
-    "Report coverage incomplete rather than "
-    "guessing when the diff or requirements are insufficient."
+    "Coverage semantics (#75): complete means you reviewed every "
+    "supplied changed path and hunk in the supplied diff, which the "
+    "engine supplies only after its completeness evidence gate "
+    "(see identity.diff_complete). Missing external context alone "
+    "-- unchanged files, callers, tests, linked issues, requirements "
+    "detail, or optional knowledge/skills not supplied -- is NOT "
+    "incomplete: report complete, record each material limitation in "
+    "optional coverage_limitations (array of at most 8 short strings), "
+    "and do not invent findings or claim full-repository correctness. "
+    "Report incomplete only when the supplied diff itself cannot be "
+    "fully reviewed (unreadable, apparently truncated, mandatory "
+    "context missing, or you could not review all of it); then still "
+    "return every valid finding you found, set coverage_reason to one "
+    "of model_supplied_diff_unreadable, "
+    "model_supplied_diff_apparently_truncated, "
+    "model_mandatory_context_missing, "
+    "model_unable_to_review_all_supplied_diff or model_other, and "
+    "list coverage_limitations. Never force complete. Evidence "
+    "(#76) must be verbatim contiguous whole lines copied exactly "
+    "from the supplied diff (no paraphrase, no ellipsis, no diff "
+    "+/-/space prefix); put explanation in message, and set line to "
+    "null when you cannot reliably identify the source line rather "
+    "than inventing one. Copy rule_ids exactly, including case, "
+    "from the supplied citable rule IDs (#77)."
 )
 
 _SYSTEM_PROMPT = _SYSTEM_PROMPT + " " + SUGGESTION_SYSTEM_INSTRUCTION
@@ -1073,7 +1280,11 @@ def measure_prompt_bytes(
             "target_sha": review.target_sha,
             "merge_base_sha": review.merge_base_sha,
             "changed_paths": list(review.changed_paths),
+            "changed_path_count": len(review.changed_paths),
             "diff_evidence_source": review.diff_evidence_source,
+            "diff_complete": bool(getattr(review, "diff_complete", False)),
+            "diff_truncated": bool(getattr(review, "diff_truncated", False)),
+            "diff_byte_length": getattr(review, "diff_byte_length", None),
         },
         "requirements": review.requirements,
         "knowledge": [
@@ -1364,6 +1575,17 @@ class ReviewEngine:
             requested_model=model,
             diff_evidence_source=review.diff_evidence_source,
             diff=review.diff,
+            diff_byte_length=(
+                review.diff_byte_length
+                if isinstance(review.diff_byte_length, int)
+                else len(review.diff.encode("utf-8", "replace"))
+            ),
+            changed_path_count=len(review.changed_paths),
+            context_length=self._context_limit_tokens,
+            max_context_length=self._max_context_length,
+            server_context_limit=self._server_context_limit,
+            output_reserve_tokens=self._output_reserve_tokens or None,
+            max_output_tokens=self._max_output_tokens,
         )
         attribution: Dict[str, Any] = {}
         # Wall time from review start to result ready, excluding publication.
@@ -1428,11 +1650,80 @@ class ReviewEngine:
             elif getattr(exc, "diag_extra", None):
                 budget_extra = dict(exc.diag_extra)
             run_telemetry = getattr(self, "_run_telemetry", None)
+            partial = getattr(exc, "partial_result", None)
             if run_telemetry is not None and exc.stage == "validate":
-                run_telemetry.mark_validation("failed")
+                run_telemetry.mark_validation(
+                    "incomplete" if partial is not None else "failed"
+                )
+            # #75: structured coverage reason for every incomplete
+            # source; limitation text stays local-only.
+            reason = ""
+            diag = getattr(exc, "diag_extra", None) or {}
+            if partial is not None:
+                reason = (
+                    getattr(partial, "coverage_reason", "") or "unspecified"
+                )
+            elif diag.get("coverage_reason") in COVERAGE_REASONS:
+                reason = str(diag["coverage_reason"])
+            elif exc.finish_reason == "length" or diag.get("rule") == (
+                "output_length"
+            ):
+                reason = "output_length"
+            elif bound_kind == "evidence":
+                reason = (
+                    "diff_truncated"
+                    if diag.get("bound_name") == "diff_truncated"
+                    else "diff_evidence_incomplete"
+                )
+            elif bound_kind in ("fixed_input", "adaptive_budget"):
+                reason = "input_budget"
+            elif bound_kind == "knowledge":
+                reason = "mandatory_context_incomplete"
+            elif diag.get("tool_reason"):
+                reason = "tool_budget"
+            if exc.status is ExecutionStatus.INCOMPLETE and reason:
+                session.set_coverage(CoverageInfo(
+                    mandatory_complete=False,
+                    truncated=reason in ("diff_truncated", "output_length"),
+                    detail="incomplete: {0}".format(reason),
+                    reason=reason,
+                    limitation_count=len(
+                        getattr(partial, "coverage_limitations", ()) or ()
+                    ),
+                ))
+                attribution.setdefault("coverage", "incomplete")
+                attribution["coverage_reason"] = reason
             self._record_failure(
                 session, exc, attribution, budget_extra=budget_extra
             )
+            extra = {}
+            if partial is not None:
+                session.add_redaction_context(
+                    prompts=(
+                        partial.summary,
+                        *(f.message for f in partial.findings),
+                        *(f.evidence for f in partial.findings),
+                        *tuple(
+                            getattr(partial, "coverage_limitations", ())
+                            or ()
+                        ),
+                    )
+                )
+                extra = {
+                    "summary": partial.summary,
+                    "findings": partial.findings,
+                    "coverage": "incomplete",
+                    "coverage_reason": reason or "unspecified",
+                    "coverage_limitations": tuple(
+                        getattr(partial, "coverage_limitations", ()) or ()
+                    ),
+                    "knowledge_suggestions": tuple(
+                        getattr(partial, "knowledge_suggestions", ()) or ()
+                    ),
+                    "suggestion_rejections": tuple(
+                        getattr(partial, "suggestion_rejections", ()) or ()
+                    ),
+                }
             return finish(
                 exc.status,
                 Verdict.UNDETERMINED,
@@ -1440,6 +1731,7 @@ class ReviewEngine:
                 trusted_failure_diagnostic=self._trusted_failure_text(
                     exc, session
                 ),
+                **extra
             )
 
         try:
@@ -1497,6 +1789,18 @@ class ReviewEngine:
                 prompts=tuple(k.content for k in knowledge)
             )
             prompt = self._build_prompt(review, knowledge, limit)
+            attribution["prompt_bytes"] = measure_prompt_bytes(
+                review,
+                knowledge,
+                self._extra_system,
+                tool_protocol=self._tool_protocol,
+            )
+            if self._last_budget is not None:
+                _bp = self._last_budget.public_dict()
+                if isinstance(_bp.get("effective_context"), int):
+                    attribution["effective_context"] = _bp[
+                        "effective_context"
+                    ]
             from oar.telemetry import estimate_review_categories
 
             categories = estimate_review_categories(
@@ -1614,6 +1918,9 @@ class ReviewEngine:
             session.set_coverage(CoverageInfo(
                 mandatory_complete=True, truncated=False,
                 detail=detail,
+                limitation_count=len(
+                    getattr(result, "coverage_limitations", ()) or ()
+                ),
             ))
         except ReviewError as exc:
             return fail(exc)
@@ -1627,6 +1934,10 @@ class ReviewEngine:
             summary=result.summary,
             findings=result.findings,
             coverage=result.coverage,
+            coverage_reason=getattr(result, "coverage_reason", "") or "",
+            coverage_limitations=tuple(
+                getattr(result, "coverage_limitations", ()) or ()
+            ),
             knowledge_suggestions=tuple(
                 getattr(result, "knowledge_suggestions", ()) or ()
             ),
@@ -1940,6 +2251,9 @@ class ReviewEngine:
                 model_max_output_tokens=model_cap,
             )
             try:
+                attribution["max_output_tokens"] = model_cap
+                if protocol == PROTOCOL_NONE:
+                    attribution["sent_max_tokens"] = model_cap
                 result = controller.run(
                     model=model,
                     messages=(
@@ -1947,6 +2261,9 @@ class ReviewEngine:
                         Message("user", prompt),
                     ),
                     run_id=run_id,
+                    max_tokens=(
+                        model_cap if protocol == PROTOCOL_NONE else None
+                    ),
                 )
             except Exception:
                 # Abort only the still-pending batch. Earlier turns that
@@ -1997,6 +2314,11 @@ class ReviewEngine:
                 actual_model=exc.actual_model,
                 request_id=exc.request_id,
                 model=model,
+                diag_extra=(
+                    {"tool_reason": exc.reason, "coverage_reason": "tool_budget"}
+                    if exc.status is ExecutionStatus.INCOMPLETE
+                    else {"tool_reason": exc.reason}
+                ),
             ) from exc
         except LLMError as exc:
             attribution.update(
@@ -2102,10 +2424,15 @@ class ReviewEngine:
         return response
 
     def _validate(self, response: Any, review: ReviewInput) -> ValidatedResult:
+        partial_error = None
         try:
             result = self._validator.validate(response.content, review)
-        except ReviewError:
-            raise
+        except ReviewError as exc:
+            if getattr(exc, "partial_result", None) is None:
+                raise
+            # #75: revalidate partial findings below before preserving.
+            partial_error = exc
+            result = exc.partial_result
         except Exception as exc:
             # OAR-08 ValidationError: preserve field path / trusted detail
             # without importing oar.result (keep engine free of cycles).
@@ -2141,18 +2468,44 @@ class ReviewEngine:
             findings = result.findings
         except Exception as exc:
             raise self._normalize(exc, stage="validate") from exc
-        if coverage != "complete":
+        if coverage not in ("complete", "incomplete"):
             raise ReviewError(
-                "coverage: validated result coverage is not complete",
+                "schema: validated result coverage is invalid",
                 stage="validate",
-                status=ExecutionStatus.INCOMPLETE,
                 diag_extra={
-                    "validation_kind": "coverage",
-                    "rule": "engine_coverage_complete",
+                    "validation_kind": "schema",
+                    "rule": "engine_coverage_enum",
                     "field_path": "coverage",
-                    "expected": "complete",
+                    "expected": "complete|incomplete",
                     "actual_type": _json_type_name(coverage),
                     "actual_shape": _safe_actual_shape(coverage),
+                },
+            )
+        # Validate reason/limitations shape for injected validators.
+        _reason = getattr(result, "coverage_reason", "") or ""
+        _limitations = getattr(result, "coverage_limitations", ()) or ()
+        if (
+            not isinstance(_reason, str)
+            or (_reason and _reason not in COVERAGE_REASONS)
+            or (coverage == "complete" and _reason)
+            or not isinstance(_limitations, tuple)
+            or len(_limitations) > MAX_COVERAGE_LIMITATIONS
+            or any(
+                not isinstance(item, str)
+                or not item.strip()
+                or len(item) > MAX_COVERAGE_LIMITATION_CHARS
+                or _CONTROL_RE.search(item) is not None
+                for item in _limitations
+            )
+        ):
+            raise ReviewError(
+                "schema: validated coverage reason/limitations invalid",
+                stage="validate",
+                diag_extra={
+                    "validation_kind": "schema",
+                    "rule": "engine_coverage_reason",
+                    "field_path": "coverage_reason",
+                    "expected": "bounded_reason_limitations",
                 },
             )
         if (
@@ -2303,7 +2656,7 @@ class ReviewEngine:
                             "actual_type": _json_type_name(rule_id),
                         },
                     )
-                if rule_id in seen_rules:
+                if rule_id.lower() in seen_rules:
                     raise ReviewError(
                         "schema: validated finding rule_ids contain a duplicate",
                         stage="validate",
@@ -2316,7 +2669,7 @@ class ReviewEngine:
                             "actual_count": len(rule_id),
                         },
                     )
-                seen_rules.add(rule_id)
+                seen_rules.add(rule_id.lower())
                 if rule_id not in self._citable_rule_ids:
                     raise ReviewError(
                         "finding_evidence: finding rule id was not in supplied "
@@ -2333,6 +2686,23 @@ class ReviewEngine:
                     )
         suggestions = tuple(getattr(result, "knowledge_suggestions", ()) or ())
         result = self._enforce_knowledge_suggestions(result, findings, suggestions)
+        if coverage != "complete":
+            err = ReviewError(
+                "coverage: validated result coverage is not complete",
+                stage="validate",
+                status=ExecutionStatus.INCOMPLETE,
+                diag_extra={
+                    "validation_kind": "coverage",
+                    "rule": "coverage_complete",
+                    "field_path": "coverage",
+                    "expected": "complete",
+                    "actual_type": "str",
+                    "coverage_reason": _reason or "unspecified",
+                    "coverage_limitation_count": len(_limitations),
+                },
+            )
+            err.partial_result = result
+            raise err
         return result
 
     def _refresh_approved_suggestion_targets(self):
@@ -2410,6 +2780,10 @@ class ReviewEngine:
                 summary=result.summary,
                 findings=tuple(findings),
                 coverage=result.coverage,
+                coverage_reason=getattr(result, "coverage_reason", "") or "",
+                coverage_limitations=tuple(
+                    getattr(result, "coverage_limitations", ()) or ()
+                ),
                 knowledge_suggestions=tuple(parsed),
                 suggestion_rejections=rejections,
             )
@@ -3410,7 +3784,17 @@ class ReviewEngine:
                     "target_sha": review.target_sha,
                     "merge_base_sha": review.merge_base_sha,
                     "changed_paths": list(review.changed_paths),
+                    "changed_path_count": len(review.changed_paths),
                     "diff_evidence_source": review.diff_evidence_source,
+                    "diff_complete": bool(
+                        getattr(review, "diff_complete", False)
+                    ),
+                    "diff_truncated": bool(
+                        getattr(review, "diff_truncated", False)
+                    ),
+                    "diff_byte_length": getattr(
+                        review, "diff_byte_length", None
+                    ),
                 },
                 "requirements": review.requirements,
                 "knowledge": [

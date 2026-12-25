@@ -28,3 +28,7 @@ Sample `skill.json` files declare stable synthetic `rule_ids`
 (`syn-bounds`, `syn-style`). Finding citations may use those IDs only
 when the corresponding skill body was supplied.
 ```
+
+Rule IDs may be uppercase (`[A-Za-z][A-Za-z0-9_-]{0,63}`, #77) with
+exact case-sensitive identity; the synthetic samples keep lowercase
+IDs, which remain valid.

@@ -130,3 +130,10 @@ Review diagnostics stay on stderr. The stdout review report is unchanged.
   the prompt budget.
 
 See [llm-gateway.md](llm-gateway.md) and [review-engine.md](review-engine.md).
+
+Coverage diagnostics (#75) expose the structured `coverage_reason`
+and limitation count (never limitation text), finish reason, and
+bounded diff/prompt/context/output limit evidence where available, so
+model-declared incomplete, diff truncation, input/tool budget and
+output-length truncation are distinguishable without raw source,
+secrets or reasoning.

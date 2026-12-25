@@ -142,6 +142,12 @@ def count_inline_receipts(plan, receipts):
     )
 
 
+def _finding_evidence(finding):
+    # type: (object) -> Optional[str]
+    evidence = getattr(finding, "evidence", "")
+    return evidence if isinstance(evidence, str) and evidence else None
+
+
 def _finding_fields(finding):
     # type: (object) -> Tuple[str, Optional[int], Optional[int], Optional[int]]
     path = getattr(finding, "path", "")
@@ -175,12 +181,23 @@ def render_inline_comment(
     *,
     finding_index,
     known_secrets=(),
+    anchor=None,
 ):
-    # type: (object, object, int, Sequence[str]) -> str
-    """Render one Chinese-only inline comment from a validated finding."""
+    # type: (object, object, int, Sequence[str], object) -> str
+    """Render one Chinese-only inline comment from a validated finding.
+
+    When ``anchor`` is supplied (#76) the printed location is the
+    resolved verified anchor, not the unverified model range.
+    """
     secrets = tuple(s for s in known_secrets if isinstance(s, str) and s)
     severity = getattr(finding, "severity", "") or ""
     path, _line, start, end = _finding_fields(finding)
+    if anchor is not None:
+        path = getattr(anchor, "display_path", "") or getattr(
+            anchor, "path", path
+        )
+        start = getattr(anchor, "start_line", None)
+        end = getattr(anchor, "end_line", None)
     location = escape_markdown(path, known_secrets=secrets, max_chars=512) or "未知路徑"
     if isinstance(start, int) and start > 0:
         if isinstance(end, int) and end > start:
@@ -247,6 +264,7 @@ def build_inline_plan(
             line=line,
             start_line=start,
             end_line=end,
+            evidence=_finding_evidence(finding),
             diff_text=diff_text,
             source_sha=source_sha,
             merge_base_sha=merge_base,
@@ -278,6 +296,7 @@ def build_inline_plan(
                     report,
                     finding_index=index,
                     known_secrets=known_secrets,
+                    anchor=anchor,
                 ),
             )
         )

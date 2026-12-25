@@ -10,3 +10,6 @@ shape (`version` / `coverage` / `findings`) validated structurally in
 `MockTransport` is covered by synthetic acceptance tests (OAR-09 merged).
 Treat these samples as the public result contract for
 `oar validate-result`, not as live OneDev publish evidence.
+
+Canonical `coverage` may carry additive optional `reason` and
+`limitations` (#75); legacy payloads without them remain valid.

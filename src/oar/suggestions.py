@@ -25,7 +25,7 @@ MAX_SUGGESTION_RULE_IDS = 32
 MAX_TARGET_CHARS = 129
 
 _ID_RE = re.compile(r"^[a-z][a-z0-9_-]{0,63}$")
-_RULE_ID_RE = _ID_RE
+_RULE_ID_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")  # #77
 _SUGGESTION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _FINDING_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
@@ -317,9 +317,9 @@ def parse_knowledge_suggestion(raw, *, index, path_prefix="knowledge_suggestions
             rule_path = "{0}.rule_ids[{1}]".format(prefix, rule_index)
             if not isinstance(rule_id, str) or _RULE_ID_RE.fullmatch(rule_id) is None:
                 raise SuggestionError("invalid rule id", path=rule_path)
-            if rule_id in seen_rules:
+            if rule_id.lower() in seen_rules:
                 raise SuggestionError("duplicate rule id", path=rule_path)
-            seen_rules.add(rule_id)
+            seen_rules.add(rule_id.lower())
             parsed_rules.append(rule_id)
         rule_ids = tuple(parsed_rules)
     return KnowledgeSuggestion(

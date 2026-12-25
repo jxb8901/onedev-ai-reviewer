@@ -156,3 +156,9 @@ classification by HTTP status / timeout type.
 
 ## V0.2.0 inline comments (#42/#43)
 Phase A (`0.2.0.dev9`) adds verified code navigation in the existing Chinese summary while preserving one summary POST. The URL shape is derived from upstream OneDev 16.5.8 source; the live host contract remains unverified until a human probe. Phase B (`0.2.0.dev11`) adds optional native inline writes behind `publication.inline_comments`. Writes stay off until trusted config records an operator-verified contract for the actual server and version. Version family plus a GET list is not that verification. Unsupported or unverified API stays summary-only. Bounded plan, per-write identity/freshness and receipt tracking, stop-on-failure/stale/ambiguity, and manual reconciliation. Publication failures keep the review verdict and report publication outcome separately. The existing summary remains authoritative and retains unanchorable findings. No automatic resolve/reopen or blind retries. The live 16.8 contract is unverified. See [inline review design](inline-review.md).
+
+Finding locations (#76) use the verified anchor only: a resolved line
+link, a verified file-only link with the fallback reason, or a plain
+path. Unverified model lines are not re-displayed. Incomplete
+results and their partial findings/limitations (#75) are never
+published.

@@ -6,8 +6,11 @@ gateway contracts remain unverified until internal probes succeed.
 
 ## [0.2.0-rc2] — V0.2.0 release candidate 2
 
-Issue #74 (RC1 acceptance blocker under #51; related #40): align OneDev
-Git TLS policy and improve Git diagnostics / doctor. Live review
+Issues #74/#75/#76/#77 in one PR (RC1 acceptance blockers under #51;
+related #40): align OneDev Git TLS policy and improve Git diagnostics /
+doctor (#74); clarify diff coverage semantics and diagnose incomplete
+reviews (#75); deterministic diff anchor resolution (#76); uppercase
+Rule IDs (#77). Live review
 previously failed before diff/LLM/publication at `ls-remote` (Git exit
 128, weak EE certificate) because REST used the configured
 `tls.onedev` policy while Git HTTPS used host defaults.
@@ -42,6 +45,36 @@ previously failed before diff/LLM/publication at `ls-remote` (Git exit
   custom CA, unrelated-origin/redirect isolation, no persistent Git
   config mutation, ls-remote/clone/fetch consistency, credential-helper
   preservation, classification/redaction and the doctor probe.
+- Coverage semantics (#75): `complete` means every supplied changed
+  path/hunk in the evidence-gated diff was reviewed; missing external
+  context alone is not incomplete and is recorded as bounded
+  `coverage_limitations` (never published). Model-declared incomplete
+  carries a structured `model_*` `coverage_reason`; engine sources are
+  distinguished (`diff_truncated`, `input_budget`, `tool_budget`,
+  `output_length`, …). Independently validated partial findings are
+  preserved for local viewing only, marked incomplete/unverified,
+  never published and never a passing verdict. Reports/diagnostics
+  expose coverage reason/limitation count, finish reason, reported
+  usage and bounded diff/prompt/context/output limit evidence. No
+  automatic retries or extra LLM calls.
+- Anchor resolution (#76): evidence must be verbatim contiguous whole
+  lines from the verified diff. A missing/invalid line with a unique
+  exact evidence match resolves deterministically; a valid line whose
+  evidence does not match exactly at that range, and ambiguous /
+  paraphrased / truncated / wrong-side evidence, fall back to a
+  verified file-only link with a bounded reason and provenance.
+  Unverified model lines are no longer re-displayed. Inline
+  eligibility/API gates are not weakened; inline comments print the
+  resolved anchor.
+- Uppercase Rule IDs (#77): rule ID validation is now
+  `[A-Za-z][A-Za-z0-9_-]{0,63}` with exact case-sensitive identity;
+  lowercase IDs remain valid and are never normalized. Skill, profile
+  and reference IDs stay lowercase. Exact duplicates and case-only
+  collisions are rejected with skill + ID diagnostics. The starter
+  knowledge guide's eight skills / 92 rules now use conventional
+  uppercase IDs (`GEN-001`, `SQL-001`, `JAVA-001`, …) and are
+  validated through the actual loader in tests. Deployed knowledge is
+  not rewritten automatically; older builds reject uppercase IDs.
   Matching [delta acceptance guide](docs/acceptance/0.2.0-rc2.md).
   This is not formal 0.2.0: #51 human acceptance/approval is still
   required, RC1 stays immutable, and further fixes use rc3/rcN. No
