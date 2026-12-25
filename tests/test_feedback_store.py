@@ -295,6 +295,87 @@ class IngestTests(StoreTestCase):
         self.assertIsNone(self.store.get_run(record2.run_id))
         self.assertIsNotNone(self.store.get_run(self.run_id))
 
+    def test_prune_of_latest_cross_run_target_does_not_resurrect(self):
+        # Review P1: one comment first points at surviving run A
+        # (registered now), then is edited to point at older run B
+        # (same server/project/PR, registered 400 days ago). Pruning
+        # B must not make A's superseded revision active again, and
+        # restart + re-sync of the unchanged comment must not either.
+        old = datetime.now(timezone.utc) - timedelta(days=400)
+        record_b = make_record(make_report(run_id="old-cross-run-nonce"))
+        self.store.register_run(record_b, now=old)
+        finding_b = record_b.findings[0].finding_id
+
+        def missed(run_id):
+            return (
+                "/oar-feedback {0} missed\nPath: app.py:9\n"
+                "Evidence: map entry created here.\n"
+                "Reason: not cleaned on timeout.".format(run_id)
+            )
+
+        self.ingest(
+            [
+                self.comment(1, 11, "confirmed"),
+                CommentRecord("2", "11", missed(self.run_id)),
+            ]
+        )
+        self.assertEqual(
+            self.store.state_for(self.run_id, self.finding_id).status,
+            "confirmed",
+        )
+        self.assertEqual(self.store.stats()["missed_findings"], 1)
+        edited = [
+            CommentRecord(
+                "1",
+                "11",
+                "/oar-feedback {0} {1} confirmed".format(
+                    record_b.run_id, finding_b
+                ),
+            ),
+            CommentRecord("2", "11", missed(record_b.run_id)),
+        ]
+        self.ingest(edited)
+        # A is superseded by the edit; only B is active.
+        self.assertEqual(
+            self.store.state_for(self.run_id, self.finding_id).status,
+            "unreviewed",
+        )
+        self.assertEqual(
+            self.store.state_for(record_b.run_id, finding_b).status,
+            "confirmed",
+        )
+        self.assertEqual(self.store.stats()["missed_findings"], 1)
+        self.assertEqual(self.store.stats()["active_feedback_events"], 2)
+
+        removed = self.store.prune_expired(365)
+        self.assertEqual(removed, 1)
+        self.assertIsNone(self.store.get_run(record_b.run_id))
+        # No resurrection of A, and the missed projection agrees.
+        self.assertEqual(
+            self.store.state_for(self.run_id, self.finding_id).status,
+            "unreviewed",
+        )
+        stats = self.store.stats()
+        self.assertEqual(stats["active_feedback_events"], 0)
+        self.assertEqual(stats["missed_findings"], 0)
+
+        # Restart, then re-sync the unchanged comments: B is now an
+        # unknown run, so they are rejected/audited and A stays
+        # unreviewed instead of silently becoming active.
+        self.store.close()
+        self.store = FeedbackStore(self.path)
+        self.addCleanup(self.store.close)
+        result = self.ingest(edited)
+        self.assertEqual(result.rejected_unknown, 2)
+        self.assertEqual(result.accepted, 0)
+        self.assertEqual(
+            self.store.state_for(self.run_id, self.finding_id).status,
+            "unreviewed",
+        )
+        stats = self.store.stats()
+        self.assertEqual(stats["active_feedback_events"], 0)
+        self.assertEqual(stats["missed_findings"], 0)
+
 
 class ScopedIdentityAndTransitionTests(StoreTestCase):
     """Review P1 regressions: scoped identity, transitions, overlap."""

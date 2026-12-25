@@ -20,7 +20,10 @@ trusted config records it for the exact server/version.
   SQLite (the approved #81 exception to the no-DB rule; no
   external service), owner-only file, schema migration with
   future/corrupt refusal, size bound with batch rollback,
-  explicit retention prune, separate from per-PR JSON and
+  explicit retention prune (a `pruned` tombstone transition is
+  appended before deleting an expiring run, so pruning the latest
+  cross-run target never resurrects a superseded revision),
+  separate from per-PR JSON and
   approved knowledge/skill roots. Persists review_runs,
   findings, feedback events, missed_findings, source
   references, publication identity/outcome, sync checkpoints,

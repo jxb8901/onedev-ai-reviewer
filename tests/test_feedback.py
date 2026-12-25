@@ -212,6 +212,43 @@ class IdentityTests(unittest.TestCase):
             with self.assertRaises(PublishRefusedError):
                 render_markdown(report, summary_template=bad)
 
+    def test_custom_template_cannot_omit_advisory_or_noncurrent(self):
+        report = make_report()
+        # Minimal template: advisory chrome is restored, not omitted.
+        text = render_markdown(report, summary_template="{summary}\n")
+        self.assertTrue(text.startswith("僅供參考"))
+        self.assertEqual(text.count("僅供參考：本評論不是正式核准"), 1)
+        # A visible {advisory} placeholder is not duplicated.
+        text = render_markdown(
+            report, summary_template="{advisory}\n\n{summary}\n"
+        )
+        self.assertEqual(text.count("僅供參考：本評論不是正式核准"), 1)
+        # Advisory/identity/marker hidden in an HTML comment do not
+        # count as present; visible chrome is restored.
+        text = render_markdown(
+            report,
+            summary_template="<!-- {advisory} {identity} {marker} -->\n{summary}\n",
+        )
+        self.assertTrue(text.startswith("僅供參考"))
+        self.assertIn("評審執行識別碼", text)
+        self.assertIn("冪等標記", text)
+        # A visible {marker} footer is not duplicated.
+        text = render_markdown(
+            report, summary_template="{summary}\n\n{marker}\n"
+        )
+        self.assertEqual(text.count("冪等標記："), 1)
+        # Non-current preview: banner + advisory survive a minimal
+        # template.
+        stale = make_report(
+            status=ExecutionStatus.STALE, verdict=Verdict.UNDETERMINED
+        )
+        text = render_markdown(
+            stale, allow_noncurrent=True, summary_template="{summary}\n"
+        )
+        self.assertTrue(text.startswith("## AI 諮詢評審（非目前結果）"))
+        self.assertIn("此結果不是目前結果", text)
+        self.assertIn("僅供參考", text)
+
     def test_engine_binds_profile_server_and_knowledge_digests(self):
         content = json.dumps(
             {
@@ -540,6 +577,72 @@ class LedgerTests(unittest.TestCase):
         self.assertEqual(
             self.ledger.state_for(self.run, self.fid).status, "conflicting"
         )
+
+    def test_same_author_severity_and_disposition_are_orthogonal(self):
+        def append(text, author="11", comment="c1"):
+            self.ledger.append(
+                event(
+                    "/oar-feedback {0} {1} {2}".format(self.run, self.fid, text),
+                    author=author,
+                    comment=comment,
+                )
+            )
+            return self.ledger.state_for(self.run, self.fid)
+
+        state = append("confirmed")
+        self.assertEqual((state.status, state.severity), ("confirmed", ""))
+        # Severity correction keeps the disposition.
+        state = append("severity P1\nReason: worse.", comment="c2")
+        self.assertEqual(state.status, "confirmed")
+        self.assertEqual(state.disposition, "confirmed")
+        self.assertEqual(state.severity, "P1")
+        # A further severity correction replaces only severity.
+        state = append("severity P2\nReason: regraded.", comment="c3")
+        self.assertEqual((state.disposition, state.severity), ("confirmed", "P2"))
+        # Disposition correction keeps the severity.
+        state = append("false-positive\nReason: upstream.", comment="c4")
+        self.assertEqual(state.status, "false-positive")
+        self.assertEqual(state.severity, "P2")
+        # Revoked withdraws both dimensions for that author.
+        state = append("revoked\nReason: withdrawn.", comment="c5")
+        self.assertEqual(state.status, "revoked")
+        self.assertEqual((state.disposition, state.severity), ("", ""))
+        self.assertEqual(state.authors, ("11",))
+        # Re-confirming after revoke restores only disposition.
+        state = append("confirmed", comment="c6")
+        self.assertEqual((state.status, state.severity), ("confirmed", ""))
+        # Cross-author: disposition conflict keeps the unambiguous
+        # severity readable.
+        append("severity P0\nReason: severe.", author="22", comment="c7")
+        state = append(
+            "false-positive\nReason: no.", author="33", comment="c8"
+        )
+        self.assertEqual(state.status, "conflicting")
+        self.assertEqual(
+            set(state.dispositions), {"confirmed", "false-positive"}
+        )
+        self.assertEqual(state.disposition, "")
+        self.assertEqual(state.severity, "P0")
+        # Severity conflict on the other finding keeps its
+        # unambiguous disposition readable.
+        fid2 = self.identity.finding_ids[1]
+        for text, author, comment in (
+            ("confirmed", "11", "d1"),
+            ("severity P1\nReason: a.", "22", "d2"),
+            ("severity P3\nReason: b.", "33", "d3"),
+        ):
+            self.ledger.append(
+                event(
+                    "/oar-feedback {0} {1} {2}".format(self.run, fid2, text),
+                    author=author,
+                    comment=comment,
+                )
+            )
+        state = self.ledger.state_for(self.run, fid2)
+        self.assertEqual(state.status, "conflicting")
+        self.assertEqual(state.disposition, "confirmed")
+        self.assertEqual(state.severity, "")
+        self.assertEqual(set(state.severities), {"P1", "P3"})
 
     def test_duplicate_delivery_and_edited_comment(self):
         evt = event(

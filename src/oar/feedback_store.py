@@ -28,7 +28,7 @@ Trust boundaries:
   impersonate another scope's feedback. Distinct content revisions
   are stored once in ``feedback_events``; every observed change of a
   comment's state (valid / invalid / non-feedback / unauthorized /
-  deleted, including editing back to an earlier revision or editing
+  deleted / pruned, including editing back to an earlier revision or editing
   feedback away into ordinary or malformed text) is an append-only
   ``comment_transitions`` row, and only the latest transition can be
   active for derived state and stats. History is never rewritten.
@@ -1640,6 +1640,21 @@ class FeedbackStore(object):
         Never invoked automatically. Audit rows (no content) are kept;
         a meta record of the prune is written in the same transaction.
         Returns the number of runs removed.
+
+        Before any run is deleted, every scoped comment whose latest
+        transition points at an expiring run's event gets an
+        append-only ``pruned`` tombstone transition (no event
+        reference, so the cascade cannot remove it). Without it,
+        deleting the latest transition would make an earlier
+        superseded revision -- e.g. the same comment first pointing
+        at a surviving run, then edited to point at the expiring
+        run -- the latest again, silently resurrecting feedback
+        nobody re-submitted. The tombstone keeps the surviving run
+        ``unreviewed``; only a fresh observation (the comment edited
+        to a surviving run, or the pruned run re-registered and the
+        comment re-collected) can make feedback active again. The
+        missed-findings projection is rebuilt in the same
+        transaction so it stays consistent with active state.
         """
         if (
             isinstance(retention_days, bool)
@@ -1651,21 +1666,58 @@ class FeedbackStore(object):
             )
         moment = now or datetime.now(timezone.utc)
         cutoff = _now_iso(moment - timedelta(days=retention_days))
+        at = _now_iso(moment)
         self._conn.execute("BEGIN IMMEDIATE")
         try:
+            # Tombstone first (see docstring): the latest transition
+            # of each affected scoped comment must survive the
+            # cascade as a ``pruned`` observation with no event, or
+            # an earlier superseded revision becomes active again.
+            expiring_latest = self._conn.execute(
+                "SELECT t.* FROM comment_transitions t"
+                " JOIN feedback_events e ON e.event_id=t.event_id"
+                " JOIN review_runs r ON r.run_id=e.run_id"
+                " WHERE r.registered_at < ? AND t.id = ("
+                "  SELECT MAX(t2.id) FROM comment_transitions t2"
+                "  WHERE t2.source=t.source AND t2.server=t.server"
+                "  AND t2.project=t.project"
+                "  AND t2.pr_number=t.pr_number"
+                "  AND t2.comment_id=t.comment_id)",
+                (cutoff,),
+            ).fetchall()
+            for row in expiring_latest:
+                self._insert_transition_locked(
+                    (row["source"], row["server"], row["project"],
+                     row["pr_number"], row["comment_id"],
+                     row["author_id"]),
+                    "pruned", row["revision_digest"], None,
+                    "retention_pruned", at,
+                )
+                self._audit_locked(
+                    at, row["source"], row["server"], row["project"],
+                    row["pr_number"],
+                    CommentRecord(
+                        comment_id=row["comment_id"],
+                        author_id=row["author_id"],
+                        content="",
+                    ),
+                    "pruned", "retention_pruned",
+                )
             cursor = self._conn.execute(
                 "DELETE FROM review_runs WHERE registered_at < ?", (cutoff,)
             )
             removed = int(cursor.rowcount or 0)
+            self._refresh_missed_locked()
             self._conn.execute(
                 "INSERT OR REPLACE INTO meta(key, value) VALUES(?, ?)",
                 (
                     "last_prune",
                     json.dumps(
                         {
-                            "at": _now_iso(now),
+                            "at": at,
                             "retention_days": retention_days,
                             "removed_runs": removed,
+                            "tombstoned_comments": len(expiring_latest),
                         },
                         sort_keys=True,
                     ),

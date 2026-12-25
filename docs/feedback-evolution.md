@@ -87,11 +87,15 @@ is idempotent; the same comment revision with different content is
 rejected, so edits must arrive as new revision events. Unknown run
 or finding IDs and stale server/project/PR context fail closed.
 State derivation: no feedback is `unreviewed` (unknown, not a true
-positive); each author's latest event is only that author's
-stance; disagreement between authors is `conflicting` (never
-last-writer-wins, adjudication is a later authorized step);
-all-revoked is `revoked`; severity is an orthogonal dimension to
-disposition. Missed findings deduplicate per author/content.
+positive); disposition and severity are orthogonal dimensions, so
+each author holds one stance per dimension and a severity
+correction never erases that author's disposition (or vice versa);
+`revoked` withdraws the author's stance on both dimensions, and a
+later event re-establishes only the dimension it states;
+disagreement between authors is `conflicting` per dimension (never
+last-writer-wins, adjudication is a later authorized step), with
+the unambiguous dimension still readable; all-revoked is `revoked`.
+Missed findings deduplicate per author/content.
 
 ### Collection and storage (#81 implemented, 0.3.0.dev4)
 
@@ -113,7 +117,13 @@ owner-only (`0600`), separate from per-PR JSON and approved
 knowledge/skill roots (both enforced), with schema migration
 (future/corrupt stores refused), a configured size bound enforced
 inside the batch transaction, and explicit operator retention
-prune (`oar feedback prune --confirm`; never automatic). No raw
+prune (`oar feedback prune --confirm`; never automatic). Pruning
+first appends a `pruned` tombstone transition for every comment
+whose latest transition points at an expiring run, so deleting
+that run can never resurrect an earlier superseded revision
+(e.g. a comment edited from a surviving run to the expiring run
+stays inactive for the surviving run, across restart and
+re-sync, until a fresh observation). No raw
 prompts/reasoning or unnecessary source is stored; `oar feedback
 stats` emits counts only and there is no public export.
 
