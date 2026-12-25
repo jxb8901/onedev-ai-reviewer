@@ -2149,18 +2149,53 @@ class GitRepository:
 
     def blob_header(self, blob_sha, timeout_s=None):
         # type: (str, Optional[float]) -> Tuple[str, Optional[int]]
-        """``(object_type, size)`` for a full object id; size for blobs."""
+        """``(object_type, size)`` for a full object id; size for blobs.
+
+        ``timeout_s`` is the budget for the whole header read, not for
+        each subprocess: both ``cat-file`` calls share one monotonic
+        deadline and the second call receives only the time remaining
+        after the first, so the two timeouts cannot accumulate past
+        the caller's bound.
+        """
         if not isinstance(blob_sha, str) or not is_full_sha(blob_sha.strip()):
             raise GitError(
                 "blob must be a full object id", stage="validate_sha"
             )
+        if timeout_s is not None and (
+            not isinstance(timeout_s, (int, float))
+            or isinstance(timeout_s, bool)
+            or not math.isfinite(float(timeout_s))
+            or float(timeout_s) <= 0
+        ):
+            raise GitError(
+                "timeout_s must be a finite positive number",
+                stage="cat_file_type",
+            )
+        budget = float(self._config.timeout_s)
+        if timeout_s is not None:
+            budget = min(budget, float(timeout_s))
+        deadline = time.monotonic() + budget
+
+        def remaining(stage):
+            # type: (str) -> float
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise GitError(
+                    "git command timed out",
+                    stage=stage,
+                    repo_path=str(self._path),
+                    classification="timeout",
+                )
+            return left
+
         blob = blob_sha.strip().lower()
         out = self._run(
             ["cat-file", "-t", blob],
             stage="cat_file_type",
             max_stdout_bytes=self._config.max_meta_bytes,
-            timeout_s=timeout_s,
+            timeout_s=remaining("cat_file_type"),
         )
+        remaining("cat_file_type")
         obj_type = out.stdout.strip()
         if obj_type not in ("blob", "tree", "commit", "tag"):
             raise GitError(
@@ -2174,8 +2209,9 @@ class GitRepository:
             ["cat-file", "-s", blob],
             stage="cat_file_size",
             max_stdout_bytes=self._config.max_meta_bytes,
-            timeout_s=timeout_s,
+            timeout_s=remaining("cat_file_size"),
         )
+        remaining("cat_file_size")
         text = out.stdout.strip()
         if not text.isdigit():
             raise GitError(

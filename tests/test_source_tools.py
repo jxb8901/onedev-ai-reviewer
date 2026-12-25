@@ -15,6 +15,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from oar import source_context as source_module
 from oar.clients.git import GitError, GitRepoConfig, GitRepository
 from oar.source_context import ImmutableSourceContext, SourceLimits
 from oar.source_tools import SourceToolLimits, build_source_tool_registry
@@ -553,6 +554,164 @@ class SearchCodeTest(SourceToolsFixture):
             result["omitted_by_reason"].get("unsupported_encoding"), 1
         )
         self.assertEqual(result["matches"], [])
+
+    def _mocked_search(self, data, context=None, **kwargs):
+        entries = [("blob", "100644", "d" * 40, len(data), "long.txt")]
+        with mock.patch.object(
+            self.repository, "tree_entries_at",
+            return_value=(entries, False),
+        ), mock.patch.object(
+            self.repository, "read_blob_id",
+            return_value=data,
+        ):
+            return (context or self.context).search(
+                "new", "needle", **kwargs
+            )
+
+    def test_long_line_many_matches_digest_computed_once(self):
+        # One long line, many matches: the exact-line evidence digest
+        # is computed once per line, not re-encoded/hashed per match.
+        line = ("needle " * 20000) + "\n"
+        digest_calls = []
+        original_digest = source_module._digest
+
+        def counting_digest(data):
+            digest_calls.append(len(data))
+            return original_digest(data)
+
+        try:
+            source_module._digest = counting_digest
+            result = self._mocked_search(
+                line.encode("utf-8"), max_matches=200
+            )
+        finally:
+            source_module._digest = original_digest
+        self.assertEqual(result.status, "truncated")
+        self.assertEqual(result.reason_code, "result_budget")
+        self.assertTrue(result.has_more)
+        self.assertEqual(len(result.matches), 200)
+        self.assertEqual(digest_calls, [len(line.encode("utf-8"))])
+        expected = (
+            "sha256:" + hashlib.sha256(line.encode("utf-8")).hexdigest()
+        )
+        self.assertEqual(
+            {m.identity.content_digest for m in result.matches},
+            {expected},
+        )
+        self.assertEqual(result.matches[-1].column, 199 * 7 + 1)
+        self.assertEqual(result.matches[0].line_chars, len(line) - 1)
+        self.assertLessEqual(len(result.matches[0].excerpt), 200)
+
+    def test_long_line_match_loop_deadline_timeout_partial(self):
+        # Mock clock: each returned match advances time past the
+        # deadline; the periodic in-loop check must stop the search
+        # as truncated/timeout with partial evidence, instead of
+        # scanning every match on the line first.
+        line = ("needle " * 5000) + "\n"
+        clock = [1000.0]
+
+        class _Clock(object):
+            @staticmethod
+            def monotonic():
+                return clock[0]
+
+        original_match = ImmutableSourceContext._match
+        returned = [0]
+
+        def advancing_match(*args):
+            returned[0] += 1
+            clock[0] += 1.0
+            return original_match(*args)
+
+        original_time = source_module.time
+        try:
+            source_module.time = _Clock
+            self.context._match = advancing_match
+            result = self._mocked_search(
+                line.encode("utf-8"), max_matches=500
+            )
+        finally:
+            source_module.time = original_time
+            del self.context._match
+        self.assertEqual(result.status, "truncated")
+        self.assertEqual(result.reason_code, "timeout")
+        self.assertFalse(result.exhaustive)
+        self.assertFalse(result.scan_complete)
+        self.assertFalse(result.has_more)
+        self.assertGreater(len(result.matches), 0)
+        self.assertLessEqual(len(result.matches), 64)
+        self.assertEqual(result.matches_seen, len(result.matches))
+        self.assertEqual(returned[0], len(result.matches))
+
+    def test_page_full_past_deadline_is_timeout_not_result_budget(self):
+        # The page fills exactly as the deadline passes: reaching the
+        # page limit must not mask the timeout as result_budget.
+        line = ("needle " * 100) + "\n"
+        clock = [1000.0]
+
+        class _Clock(object):
+            @staticmethod
+            def monotonic():
+                return clock[0]
+
+        original_match = ImmutableSourceContext._match
+        returned = [0]
+
+        def advancing_match(*args):
+            returned[0] += 1
+            if returned[0] == 5:
+                clock[0] += 60.0
+            return original_match(*args)
+
+        original_time = source_module.time
+        try:
+            source_module.time = _Clock
+            self.context._match = advancing_match
+            result = self._mocked_search(
+                line.encode("utf-8"), max_matches=5
+            )
+        finally:
+            source_module.time = original_time
+            del self.context._match
+        self.assertEqual(result.status, "truncated")
+        self.assertEqual(result.reason_code, "timeout")
+        self.assertTrue(result.has_more)
+        self.assertEqual(len(result.matches), 5)
+        self.assertEqual(result.matches_seen, 6)
+        self.assertFalse(result.exhaustive)
+
+    def test_offset_skip_long_line_deadline_timeout(self):
+        # Skipping a large offset over one long line returns no
+        # matches (and computes no digest), but the periodic deadline
+        # check still bounds the loop.
+        line = ("needle " * 20000) + "\n"
+        clock = [1000.0]
+
+        class _Clock(object):
+            @staticmethod
+            def monotonic():
+                value = clock[0]
+                clock[0] += 10.0
+                return value
+
+        context = ImmutableSourceContext(
+            self.repository, self.identity,
+            limits=SourceLimits(deadline_s=100.0),
+        )
+        original_time = source_module.time
+        try:
+            source_module.time = _Clock
+            result = self._mocked_search(
+                line.encode("utf-8"), context=context,
+                offset=10000, max_matches=10,
+            )
+        finally:
+            source_module.time = original_time
+        self.assertEqual(result.status, "truncated")
+        self.assertEqual(result.reason_code, "timeout")
+        self.assertEqual(result.matches, ())
+        self.assertLess(result.matches_seen, 5000)
+        self.assertFalse(result.exhaustive)
 
     def test_oversized_file_omitted(self):
         context = ImmutableSourceContext(

@@ -115,6 +115,11 @@ HARD_MAX_BYTES_SCANNED = 64 * 1024 * 1024
 HARD_MAX_EXCERPT_CHARS = 1000
 HARD_MAX_TREE_BYTES = 8 * 1024 * 1024
 
+# Search match loop: check the overall deadline at least this often
+# (in occurrences on one line), so a single very long line with many
+# matches cannot run past the deadline until the line or page ends.
+_SEARCH_DEADLINE_CHECK_EVERY = 64
+
 _REGULAR_MODES = frozenset({"100644", "100664", "100755"})
 _TREE_MODE = "040000"
 _SYMLINK_MODE = "120000"
@@ -747,6 +752,12 @@ class ImmutableSourceContext(object):
         Each attempted blob's size is reserved against
         ``max_bytes_scanned`` before it is read, so binary or
         unsupported-encoding blobs consume the budget they cost.
+        The evidence digest of a line is computed once per line, not
+        per match, and the match loop checks the overall deadline
+        periodically (including when the page fills), so one long
+        line with many matches cannot bypass the deadline; a timeout
+        is reported as truncated/timeout with the partial matches
+        already collected, never as result_budget.
         """
         if side not in SOURCE_SIDES:
             return self._search_result(
@@ -859,23 +870,56 @@ class ImmutableSourceContext(object):
             files_scanned += 1
             for line_no, line in enumerate(_split_lines(text), 1):
                 start = 0
+                # Evidence identity for this line, computed lazily on
+                # the first returned match and reused for every other
+                # match on the line: re-encoding/hashing (or copying)
+                # a near-maximum-size line per match would multiply
+                # the work by the match count.
+                content_len = (
+                    len(line) - 1 if line.endswith("\n") else len(line)
+                )
+                line_digest = None
+                occurrences = 0
                 while True:
                     index = line.find(literal, start)
                     if index < 0:
                         break
+                    occurrences += 1
                     matches_seen += 1
+                    digest_computed = False
                     if matches_seen > offset:
                         if len(matches) < max_matches:
+                            if line_digest is None:
+                                if time.monotonic() > deadline:
+                                    stop_reason = REASON_TIMEOUT
+                                    break
+                                line_digest = _digest(
+                                    line.encode("utf-8")
+                                )
+                                digest_computed = True
                             matches.append(self._match(
                                 side, commit_sha, entry.path, line_no,
-                                index, line, max_excerpt_chars,
+                                index, line, content_len, line_digest,
+                                max_excerpt_chars,
                             ))
                         else:
+                            # Page full: still check the deadline, so
+                            # an overrun is timeout, not result_budget.
                             has_more = True
-                            stop_reason = REASON_RESULT_BUDGET
+                            stop_reason = (
+                                REASON_TIMEOUT
+                                if time.monotonic() > deadline
+                                else REASON_RESULT_BUDGET
+                            )
                             break
                     start = index + max(1, len(literal))
-                if has_more:
+                    if (
+                        digest_computed
+                        or occurrences % _SEARCH_DEADLINE_CHECK_EVERY == 0
+                    ) and time.monotonic() > deadline:
+                        stop_reason = REASON_TIMEOUT
+                        break
+                if has_more or stop_reason is not None:
                     break
                 if time.monotonic() > deadline:
                     stop_reason = REASON_TIMEOUT
@@ -1097,27 +1141,33 @@ class ImmutableSourceContext(object):
         self._check_deadline(deadline)
         if not isinstance(data, (bytes, bytearray)) or len(data) != size:
             raise _Denied(REASON_MALFORMED_OBJECT, file_bytes=size)
-        return self._decode(bytes(data), size)
+        text = self._decode(bytes(data), size)
+        # Decode is post-processing inside the same overall deadline.
+        self._check_deadline(deadline)
+        return text
 
     @staticmethod
     def _match(side, commit_sha, path, line_no, index, line,
-               max_excerpt_chars):
+               content_len, content_digest, max_excerpt_chars):
         # type: (...) -> SourceSearchMatch
-        content = line[:-1] if line.endswith("\n") else line
+        # ``content_len`` excludes the trailing newline; slicing the
+        # excerpt straight from ``line`` avoids copying a whole long
+        # line per match, and ``content_digest`` is the per-line
+        # digest computed once by the caller.
         start = max(0, index - max_excerpt_chars // 4)
-        end = min(len(content), start + max_excerpt_chars)
+        end = min(content_len, start + max_excerpt_chars)
         if end - start < max_excerpt_chars and start > 0:
             start = max(0, end - max_excerpt_chars)
         identity = SourceEvidenceIdentity(
             side=side, commit_sha=commit_sha, path=path,
             start_line=line_no, end_line=line_no,
-            content_digest=_digest(line.encode("utf-8")),
+            content_digest=content_digest,
         )
         return SourceSearchMatch(
             path=path, line=line_no, column=index + 1,
-            excerpt=content[start:end], excerpt_start_column=start + 1,
-            excerpt_truncated=(start > 0 or end < len(content)),
-            line_chars=len(content), identity=identity,
+            excerpt=line[start:end], excerpt_start_column=start + 1,
+            excerpt_truncated=(start > 0 or end < content_len),
+            line_chars=content_len, identity=identity,
         )
 
     @staticmethod
@@ -1243,9 +1293,16 @@ class ImmutableSourceContext(object):
             raise _Denied(REASON_MALFORMED_OBJECT, file_bytes=size)
         data = bytes(data)
         text = self._decode(data, size)
-        return self._slice(
-            side, commit_sha, rel, text, data, start_line, end_line
+        # Post-processing (decode/slice/digest) is inside the same
+        # overall deadline: a read that only finishes slicing after
+        # the deadline is a timeout denial, never a late success.
+        self._check_deadline(deadline)
+        result = self._slice(
+            side, commit_sha, rel, text, data, start_line, end_line,
+            deadline=deadline,
         )
+        self._check_deadline(deadline)
+        return result
 
     @staticmethod
     def _entry_denial(obj_type, mode, ancestor):
@@ -1274,8 +1331,11 @@ class ImmutableSourceContext(object):
         except UnicodeDecodeError:
             raise _Denied(REASON_UNSUPPORTED_ENCODING, file_bytes=size)
 
-    def _slice(self, side, commit_sha, rel, text, data, start_line, end_line):
+    def _slice(self, side, commit_sha, rel, text, data, start_line, end_line,
+               deadline=None):
         # type: (...) -> SourceReadResult
+        if deadline is not None:
+            self._check_deadline(deadline)
         lines = _split_lines(text)  # type: List[str]
         total = len(lines)
         file_digest = _digest(data)
@@ -1309,6 +1369,8 @@ class ImmutableSourceContext(object):
         selected_bytes = 0
         truncated = False
         for line_no in range(first, last + 1):
+            if deadline is not None and (line_no - first) % 1024 == 1023:
+                self._check_deadline(deadline)
             line = lines[line_no - 1]
             line_bytes = len(line.encode("utf-8"))
             if (

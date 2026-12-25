@@ -67,7 +67,13 @@ as exhaustive search. List pagination is deterministic over the
 immutable tree order; `total_entries` is `null` when the bounded
 enumeration window did not cover the whole scope.
 
-All Git reads are local object reads through the trusted Git client
+Search post-processing is inside the same overall deadline: a line's
+evidence digest is computed once per line (not per match), the match
+loop checks the deadline periodically including when the page fills
+or a large offset is being skipped, and an overrun returns
+`truncated`/`timeout` with the partial matches already collected
+rather than `result_budget`. All Git reads are local object reads
+through the trusted Git client
 (argv-only, scrubbed environment, hooks/replace-objects/lazy-fetch
 disabled, bounded stdout/stderr, overall deadline). No checkout,
 fetch, network, writes or reviewed-code execution. The #74 TLS policy

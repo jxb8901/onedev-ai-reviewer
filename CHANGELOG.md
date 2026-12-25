@@ -37,7 +37,11 @@ PR before merge.
   against the effective output cap and shrunk truthfully (whole
   lines/entries/matches, shorter excerpts) rather than overflowing.
   Evidence identity (side, full SHA, path, line range, digest) is
-  reused from #86; search match identity digests the exact full line.
+  reused from #86; search match identity digests the exact full line
+  (computed once per line, not per match), and the search match loop
+  checks the overall deadline periodically, including at the page
+  limit, reporting overruns as truncated/timeout with partial
+  evidence.
 - `src/oar/source_context.py` gains bounded tree enumeration and
   literal search; `src/oar/clients/git.py` gains a full-object-id
   `tree_entries_at` primitive (one bounded `ls-tree -r -l -z` local
@@ -49,7 +53,8 @@ PR before merge.
   symlink/gitlink/binary/encoding denials, literal vs regex search,
   repeated matches, huge results, entry/byte scan budgets,
   deterministic pagination, excerpt/output framing bounds, timeout
-  and sanitized Git failure, malformed entries and zero mutation, on
+  (including long-line many-match and mock-clock deadline cases) and
+  sanitized Git failure, malformed entries and zero mutation, on
   Python 3.6.8-compatible stdlib only.
 
 ## [0.3.0.dev1] — V0.3.0 development build 1
@@ -88,8 +93,13 @@ acceptance has not been executed; the checklist starts PENDING.
   (argv-only, scrubbed environment, hooks disabled, replace-objects
   and lazy fetch disabled, bounded stdout/stderr) with a per-read
   overall deadline threaded through `ls-tree`/`cat-file` object
-  reads. The adapter starts no network operation, so the #74 TLS
-  policy is neither needed nor bypassed. No LLM, tool-controller,
+  reads: sequential subprocesses (including the two `cat-file`
+  header calls) share one monotonic deadline and receive only the
+  remaining time, and decode/slice post-processing is checked
+  against the same deadline, so timeouts cannot accumulate past
+  the caller's bound. The adapter starts no network operation, so
+  the #74 TLS policy is neither needed nor bypassed. No LLM,
+  tool-controller,
   publication, configuration or CLI changes.
 - Synthetic tests (`tests/test_source_context.py`) cover old/new
   revisions, changed working tree/HEAD ignored, deleted/renamed/

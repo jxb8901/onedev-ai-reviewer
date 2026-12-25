@@ -15,6 +15,8 @@ import time
 import unittest
 from pathlib import Path
 
+from oar import source_context as source_module
+from oar.clients import git as git_module
 from oar.clients.git import (
     CommitIdentity,
     GitError,
@@ -560,6 +562,117 @@ class IdentityAndFailureTest(SourceContextFixture):
             )
         finally:
             self.repository.tree_entry_at = original
+
+    def test_blob_header_timeouts_do_not_accumulate(self):
+        # Controllable clock + slow fake subprocesses: with a 1s
+        # overall budget and the type call consuming 0.8s, the size
+        # call must receive only the remaining ~0.2s, not a fresh 1s.
+        clock = [1000.0]
+        calls = []
+
+        class _Result(object):
+            def __init__(self, stdout):
+                self.stdout = stdout
+
+        def fake_run(args, stage=None, max_stdout_bytes=None,
+                     timeout_s=None):
+            calls.append((list(args), timeout_s))
+            if args[1] == "-t":
+                clock[0] += 0.8
+                return _Result("blob\n")
+            clock[0] += 0.1
+            return _Result("42\n")
+
+        class _Clock(object):
+            @staticmethod
+            def monotonic():
+                return clock[0]
+
+        original_run = self.repository._run
+        original_time = git_module.time
+        try:
+            self.repository._run = fake_run
+            git_module.time = _Clock
+            header = self.repository.blob_header(
+                self.base_sha, timeout_s=1.0
+            )
+        finally:
+            self.repository._run = original_run
+            git_module.time = original_time
+        self.assertEqual(header, ("blob", 42))
+        self.assertEqual(len(calls), 2)
+        self.assertAlmostEqual(calls[0][1], 1.0, places=6)
+        self.assertAlmostEqual(calls[1][1], 0.2, places=6)
+
+    def test_blob_header_first_call_past_deadline_skips_second(self):
+        clock = [1000.0]
+        calls = []
+
+        class _Result(object):
+            stdout = "blob\n"
+
+        def fake_run(args, stage=None, max_stdout_bytes=None,
+                     timeout_s=None):
+            calls.append(list(args))
+            clock[0] += 1.5  # first call overruns the 1s budget
+            return _Result()
+
+        class _Clock(object):
+            @staticmethod
+            def monotonic():
+                return clock[0]
+
+        original_run = self.repository._run
+        original_time = git_module.time
+        try:
+            self.repository._run = fake_run
+            git_module.time = _Clock
+            with self.assertRaises(GitError) as caught:
+                self.repository.blob_header(self.base_sha, timeout_s=1.0)
+        finally:
+            self.repository._run = original_run
+            git_module.time = original_time
+        self.assertEqual(caught.exception.classification, "timeout")
+        self.assertEqual(len(calls), 1)
+
+    def test_decode_past_deadline_is_timeout_not_late_success(self):
+        # Freeze the adapter clock during the Git reads, then let
+        # decode advance it past the deadline: post-processing is
+        # inside the overall deadline.
+        clock = [1000.0]
+
+        class _Clock(object):
+            @staticmethod
+            def monotonic():
+                return clock[0]
+
+        original_decode = self.context._decode
+        original_time = source_module.time
+
+        def slow_decode(data, size):
+            text = original_decode(data, size)
+            clock[0] += 60.0
+            return text
+
+        try:
+            self.context._decode = slow_decode
+            source_module.time = _Clock
+            result = self.context.read("old", "README.md")
+        finally:
+            self.context._decode = original_decode
+            source_module.time = original_time
+        self.assertEqual(
+            (result.status, result.reason_code), ("denied", "timeout")
+        )
+
+    def test_slice_past_deadline_is_timeout(self):
+        with self.assertRaises(SourceContextError) as caught:
+            self.context._slice(
+                "old", self.base_sha, "README.md", "readme old\n",
+                b"readme old\n", None, None,
+                deadline=time.monotonic() - 1.0,
+            )
+        self.assertEqual(caught.exception.reason_code, "timeout")
 
 
 if __name__ == "__main__":
