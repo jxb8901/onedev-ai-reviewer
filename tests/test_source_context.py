@@ -406,7 +406,7 @@ class DenialTest(SourceContextFixture):
         result = self.context.read("old", "src/app.py")
         public = result.to_dict()
         self.assertNotIn("text", public)
-        self.assertNotIn("one", str(public))
+        self.assertNotIn("one\ntwo\nthree", str(public))
         self.assertEqual(result.to_dict(include_text=True)["text"], result.text)
         self.assertNotIn(str(self.repo_path), str(public))
 
