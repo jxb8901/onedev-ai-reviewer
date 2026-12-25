@@ -380,7 +380,10 @@ class PublisherInlineTests(unittest.TestCase):
         self.assertEqual(receipt.inline_created, 1)
         self.assertEqual(receipt.inline_skipped, 1)
         self.assertTrue(receipt.publication_marker)
-        self.assertEqual(receipt.inline_receipts[0].finding_id, "F1")
+        # #80: receipts carry the public feedback finding ID.
+        self.assertRegex(
+            receipt.inline_receipts[0].finding_id, r"^F[0-9a-f]{16}$"
+        )
         self.assertEqual(receipt.inline_receipts[0].outcome, "created")
         created = client.creates[0]
         self.assertEqual(created["project_id"], 42)

@@ -934,6 +934,20 @@ class ReviewReport:
     sent_max_tokens: Optional[int] = None
     knowledge_names: Tuple[str, ...] = ()
     knowledge_digest: str = ""
+    # #80 feedback identity binding. ``server_id`` is the trusted
+    # OneDev base URL ("" for synthetic runs), ``profile_id`` the
+    # trusted profile ("" = none), ``knowledge_revision`` an
+    # externally pinned revision when one exists ("" = none; the
+    # actual supplied digests below are then the revision evidence),
+    # ``knowledge_digests`` the per-item (name, sha256) pairs actually
+    # supplied, and ``instructions_digest`` the trusted extra-system
+    # instructions digest. Public run/finding IDs derive from these
+    # via oar.feedback; the raw run_id nonce is never published.
+    server_id: str = ""
+    profile_id: str = ""
+    knowledge_revision: str = ""
+    knowledge_digests: Tuple[Tuple[str, str], ...] = ()
+    instructions_digest: str = ""
     knowledge_skipped: Tuple[str, ...] = ()
     knowledge_estimates: Tuple[str, ...] = ()
     knowledge_suggestions: Tuple[Any, ...] = ()
@@ -995,6 +1009,17 @@ class ReviewReport:
             f"findings: {len(self.findings)}",
             f"published: {str(self.published).lower()}",
         ]
+        try:
+            from oar.feedback import identity_for_report
+
+            identity = identity_for_report(self)
+            lines.append("feedback_run_id: {0}".format(identity.run_id))
+            for finding_id in identity.finding_ids:
+                lines.append("feedback_finding_id: {0}".format(finding_id))
+        except Exception:
+            # Identity derivation must not break local reporting of a
+            # malformed/failed report; publication fails closed on it.
+            lines.append("feedback_run_id: unavailable")
         if self.recovery_retries:
             lines.append(
                 "recovery: attempts={0} retries={1}".format(
@@ -1354,6 +1379,19 @@ def prompt_fits_context(
     except BudgetConfigError:
         return False
     return plan.fits
+
+
+def knowledge_item_digests(
+    knowledge: Tuple[KnowledgeItem, ...],
+) -> Tuple[Tuple[str, str], ...]:
+    """Per-item (name, sha256(content)) pairs actually supplied (#80)."""
+    return tuple(
+        (
+            item.name,
+            hashlib.sha256(item.content.encode("utf-8")).hexdigest(),
+        )
+        for item in knowledge
+    )
 
 
 def digest_knowledge(knowledge: Tuple[KnowledgeItem, ...]) -> str:
@@ -1890,6 +1928,9 @@ class ReviewEngine:
         max_output_tokens=None,  # type: Optional[int]
         recovery=None,  # type: Optional[Any]
         recovery_sleeper=None,  # type: Optional[Any]
+        server_id="",  # type: str
+        profile_id="",  # type: str
+        knowledge_revision="",  # type: str
     ):
         # type: (...) -> None
         if context_limit_tokens is not None and (
@@ -1942,6 +1983,18 @@ class ReviewEngine:
         if not isinstance(extra_system, str):
             raise ValueError("extra_system must be a string")
         self._extra_system = extra_system
+        # #80 trusted identity binding (validated/normalized by
+        # oar.feedback when the public run ID is derived).
+        for _name, _value in (
+            ("server_id", server_id),
+            ("profile_id", profile_id),
+            ("knowledge_revision", knowledge_revision),
+        ):
+            if not isinstance(_value, str) or len(_value) > 512:
+                raise ValueError("{0} must be bounded text".format(_name))
+        self._server_id = server_id
+        self._profile_id = profile_id
+        self._knowledge_revision = knowledge_revision
         self._telemetry = telemetry
         self._capability = capability
         self._on_reasoning = on_reasoning
@@ -2093,6 +2146,14 @@ class ReviewEngine:
             max_output_tokens=self._max_output_tokens,
             recovery_attempts=1,
             recovery_retries=0,
+            server_id=self._server_id,
+            profile_id=self._profile_id,
+            knowledge_revision=self._knowledge_revision,
+            instructions_digest=hashlib.sha256(
+                self._extra_system.encode("utf-8")
+            ).hexdigest()
+            if self._extra_system
+            else "",
         )
         attribution: Dict[str, Any] = {}
         # Wall time from review start to result ready, excluding publication.
@@ -2300,6 +2361,7 @@ class ReviewEngine:
             attribution.update(
                 knowledge_names=tuple(k.name for k in knowledge),
                 knowledge_digest=digest_knowledge(knowledge),
+                knowledge_digests=knowledge_item_digests(knowledge),
                 knowledge_skipped=skipped,
                 knowledge_estimates=estimates,
                 rule_digest=self._rule_digest,
@@ -4010,6 +4072,7 @@ class ReviewEngine:
         attribution.update(
             knowledge_names=tuple(k.name for k in refreshed),
             knowledge_digest=digest_knowledge(refreshed),
+            knowledge_digests=knowledge_item_digests(refreshed),
             knowledge_skipped=skipped,
             knowledge_estimates=estimates,
         )

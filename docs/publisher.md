@@ -20,9 +20,12 @@ CLI subcommand yet (see Limitations), and no built-in live transport.
   marked unavailable. Attribution is never fabricated and must be
   OAR-07-consistent: requested alias, actual model, run/request ID,
   mock/simulated mode and `finish_reason=stop` are required; a
-  malformed SHA refuses. Run/request IDs, merge-base SHA, knowledge
-  digest and other machine identity stay in diagnostics and the
-  idempotency marker. Severities/coverage use canonical OAR-08
+  malformed SHA refuses. The public feedback run ID (#80) is
+  mandatory chrome and every finding block (and inline comment)
+  carries its public finding ID; the raw internal run nonce,
+  request ID and other machine identity stay in diagnostics and
+  the idempotency marker. See
+  [feedback-evolution.md](feedback-evolution.md). Severities/coverage use canonical OAR-08
   (`oar.result`) values; legacy engine severity names map onto them.
 - Optional Traditional Chinese knowledge suggestions (#49) after
   findings. Headings, labels and action display labels are Traditional
@@ -151,8 +154,8 @@ classification by HTTP status / timeout type.
   another identity and SHA recheck. Missing freshness fails closed for
   inline publication. The publisher itself refuses non-completed reports.
 
-## Planned localization and custom templates
-#57 uses one fixed Traditional Chinese Markdown format with numbered separated findings. No language selection or other languages. #37 adds trusted external Markdown templates using finite placeholders. Canonical results, marker, escaping, bounds and publication guards remain unchanged. See [review presentation design](review-presentation.md). Template options are planned, not implemented by this documentation change.
+## Localization and custom templates
+#57 uses one fixed Traditional Chinese Markdown format with numbered separated findings. No language selection or other languages. Trusted custom summary templates (#80, library-level `summary_template`) use finite placeholders (`{heading}` `{advisory}` `{verdict}` `{coverage}` `{metrics}` `{summary}` `{findings}` `{suggestions}` `{identity}` `{marker}`); unknown placeholders/format specs fail closed, section values are pre-escaped renderer output, and the renderer-owned identity block plus idempotency marker are appended when a template omits them. Canonical results, escaping, bounds and publication guards remain unchanged; an over-bound template rendering refuses rather than truncating identity. No template-file configuration is wired yet. See [review presentation design](review-presentation.md).
 
 ## V0.2.0 inline comments (#42/#43)
 Phase A (`0.2.0.dev9`) adds verified code navigation in the existing Chinese summary while preserving one summary POST. The URL shape is derived from upstream OneDev 16.5.8 source; the live host contract remains unverified until a human probe. Phase B (`0.2.0.dev11`) adds optional native inline writes behind `publication.inline_comments`. Writes stay off until trusted config records an operator-verified contract for the actual server and version. Version family plus a GET list is not that verification. Unsupported or unverified API stays summary-only. Bounded plan, per-write identity/freshness and receipt tracking, stop-on-failure/stale/ambiguity, and manual reconciliation. Publication failures keep the review verdict and report publication outcome separately. The existing summary remains authoritative and retains unanchorable findings. No automatic resolve/reopen or blind retries. The live 16.8 contract is unverified. See [inline review design](inline-review.md).
