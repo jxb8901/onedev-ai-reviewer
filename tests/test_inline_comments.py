@@ -196,7 +196,8 @@ class PlanTests(unittest.TestCase):
         self.assertIn("不是正式核准", text)
         self.assertNotIn("<script>", text)
         self.assertNotIn(secret, text)
-        self.assertIn("finding=F1", text)
+        # #80: public feedback finding ID, not the internal id.
+        self.assertRegex(text, r"finding=F[0-9a-f]{16}")
 
     def test_inline_body_keeps_marker_when_truncated(self):
         finding = Finding(
@@ -211,8 +212,7 @@ class PlanTests(unittest.TestCase):
             finding, make_report(findings=(finding,)), finding_index=1
         )
         self.assertLessEqual(len(text), 4000)
-        self.assertIn("finding=F9", text)
-        self.assertTrue(text.rstrip().endswith("finding=F9"))
+self.assertRegex(text, r"finding=F[0-9a-f]{16}$")
 
 
 class AssessmentTests(unittest.TestCase):
