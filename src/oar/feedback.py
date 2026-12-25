@@ -31,8 +31,10 @@ and deterministic:
   is #81's job; this module only defines syntax, identity binding,
   append-only correction semantics, and state derivation.
 - Original findings are **immutable**. Corrections and revocations
-  are new append-only events; an author's latest event supersedes
-  only that author's earlier stance, disagreement between authors is
+  are new append-only events; disposition and severity are
+  orthogonal dimensions, so an author's latest event supersedes only
+  that author's earlier stance on the dimension it states
+  (``revoked`` withdraws both), disagreement between authors is
   ``conflicting`` (never last-writer-wins), ``accepted-risk`` is a
   real finding and never collapses into ``false-positive``, and a
   finding with no feedback is ``unreviewed`` (unknown, not a true
@@ -77,6 +79,7 @@ __all__ = [
     "public_run_id",
     "render_identity_block",
     "run_binding",
+    "visible_text",
 ]
 
 RUN_ID_RE = re.compile(r"^R[0-9a-f]{24}$")
@@ -471,20 +474,31 @@ def render_identity_block(identity, *, include_findings=True):
     return "\n\n".join(lines)
 
 
+_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+
+
+def visible_text(text):
+    # type: (str) -> str
+    """Text outside HTML comments (what a reader actually sees)."""
+    return _HTML_COMMENT_RE.sub("", text)
+
+
 def ensure_identity_block(text, identity, *, max_chars):
     # type: (str, ReviewIdentity, int) -> str
     """Return ``text`` with the identity block guaranteed present.
 
     Used for custom templates: if the rendered template already
-    contains the run ID and every finding ID, it is returned as-is;
+    visibly contains the run ID and every finding ID (an ID hidden
+    in an HTML comment does not count), it is returned as-is;
     otherwise the renderer-owned block is appended. The result never
     exceeds ``max_chars``; when the identity cannot fit, this fails
     closed instead of silently dropping the feedback address.
     """
     if not isinstance(text, str):
         raise FeedbackError("malformed", "rendered summary must be text")
-    present = identity.run_id in text and all(
-        fid in text for fid in identity.finding_ids
+    visible = visible_text(text)
+    present = identity.run_id in visible and all(
+        fid in visible for fid in identity.finding_ids
     )
     result = text if present else (
         text.rstrip("\n") + "\n\n" + render_identity_block(identity) + "\n"
@@ -960,45 +974,45 @@ class FeedbackLedger(object):
         events = self.events_for(run_id, finding_id)
         if not events:
             return FeedbackState(status="unreviewed")
-        # Each author's latest event is that author's stance; earlier
-        # events stay in history. Disagreement across authors is
-        # conflicting, never last-writer-wins.
-        stance = {}  # type: Dict[str, ParsedFeedback]
+        # Disposition and severity are orthogonal dimensions, so each
+        # author holds one stance per dimension: a severity correction
+        # never erases that author's disposition and vice versa.
+        # ``revoked`` withdraws the author's stance on both dimensions;
+        # a later event re-establishes only the dimension it states.
+        # Earlier events stay in history. Disagreement across authors
+        # is conflicting per dimension, never last-writer-wins.
+        disposition_stance = {}  # type: Dict[str, str]
+        severity_stance = {}  # type: Dict[str, str]
+        seen_authors = set()
         for event in events:
-            stance[event.author_id] = event.parsed
-        active = [
-            (author, parsed)
-            for author, parsed in stance.items()
-            if parsed.kind != "revoked"
-        ]
-        authors = tuple(sorted(author for author, _ in active))
-        if not active:
+            author = event.author_id
+            seen_authors.add(author)
+            parsed = event.parsed
+            if parsed.kind in DISPOSITION_KINDS:
+                disposition_stance[author] = parsed.kind
+            elif parsed.kind == "severity":
+                severity_stance[author] = parsed.severity
+            elif parsed.kind == "revoked":
+                disposition_stance.pop(author, None)
+                severity_stance.pop(author, None)
+        authors = tuple(
+            sorted(set(disposition_stance) | set(severity_stance))
+        )
+        if not authors:
             return FeedbackState(
                 status="revoked",
-                authors=tuple(sorted(stance)),
+                authors=tuple(sorted(seen_authors)),
                 event_count=len(events),
             )
-        dispositions = tuple(
-            sorted(
-                set(
-                    parsed.kind
-                    for _, parsed in active
-                    if parsed.kind in DISPOSITION_KINDS
-                )
-            )
-        )
-        severities = tuple(
-            sorted(
-                set(
-                    parsed.severity
-                    for _, parsed in active
-                    if parsed.kind == "severity"
-                )
-            )
-        )
+        dispositions = tuple(sorted(set(disposition_stance.values())))
+        severities = tuple(sorted(set(severity_stance.values())))
         if len(dispositions) > 1 or len(severities) > 1:
             return FeedbackState(
                 status="conflicting",
+                # The unambiguous dimension stays readable even when
+                # the other dimension conflicts.
+                disposition=dispositions[0] if len(dispositions) == 1 else "",
+                severity=severities[0] if len(severities) == 1 else "",
                 dispositions=dispositions,
                 severities=severities,
                 authors=authors,

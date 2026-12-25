@@ -66,6 +66,7 @@ from oar.feedback import (
     ensure_identity_block,
     identity_for_report,
     render_identity_block,
+    visible_text,
 )
 from oar.reviewer import PublishReceipt, ReviewReport, Verdict
 
@@ -752,6 +753,7 @@ def _render_custom_template(
     marker,
     footer,
     mandatory_lines,
+    chrome_blocks,
     advisory_line,
     verdict_line,
     coverage_line,
@@ -766,9 +768,13 @@ def _render_custom_template(
     """Render a trusted finite-placeholder template (#80).
 
     Section values are already escaped renderer output. Unknown
-    placeholders, format specs and conversions are rejected; the
-    identity block and idempotency marker are appended when omitted
-    and the size bound fails closed rather than truncating identity.
+    placeholders, format specs and conversions are rejected. The
+    advisory notice and (for a non-current preview) the non-current
+    banner are renderer-owned chrome: any chrome block not visibly
+    present is prepended, so a minimal template cannot omit them or
+    hide them in an HTML comment. The identity block and idempotency
+    marker are likewise appended when not visibly present, and the
+    size bound fails closed rather than truncating mandatory chrome.
     """
     if not isinstance(template, str) or len(template) > MAX_TEMPLATE_CHARS:
         raise PublishRefusedError(
@@ -818,13 +824,21 @@ def _render_custom_template(
         "marker": section(footer),
     }
     text = template.format(**values)
+    visible = visible_text(text)
+    missing_chrome = [block for block in chrome_blocks if block not in visible]
+    if missing_chrome:
+        text = "\n\n".join(missing_chrome) + "\n\n" + text.lstrip("\n")
     try:
         text = ensure_identity_block(text, identity, max_chars=max_chars)
     except FeedbackError as exc:
         raise PublishRefusedError(
             "refusing to render: {0}".format(exc), marker=marker
         )
-    if marker not in text:
+    # The footer's visible marker line carries the escaped marker;
+    # either that line or the raw marker must be visible (the HTML
+    # comment copy alone does not count).
+    visible = visible_text(text)
+    if marker not in visible and footer[-2] not in visible:
         text = text.rstrip("\n") + "\n" + "\n".join(footer) + "\n"
     if not text.endswith("\n"):
         text += "\n"
@@ -866,9 +880,12 @@ def render_markdown(
     diagnostics. ``summary_template`` is a trusted custom template
     with finite placeholders ({heading} {advisory} {verdict}
     {coverage} {metrics} {summary} {findings} {suggestions}
-    {identity} {marker}); the identity block and marker are
-    renderer-owned and appended when the template omits them, so a
-    custom template can never drop the feedback address.
+    {identity} {marker}); the advisory notice, the non-current
+    banner (when ``allow_noncurrent``), the identity block and the
+    marker are renderer-owned chrome, restored whenever the template
+    omits them or hides them in an HTML comment, so a custom
+    template can never drop the advisory/non-current warnings or
+    the feedback address.
     """
     if (
         isinstance(max_chars, bool)
@@ -958,19 +975,28 @@ def render_markdown(
         elapsed=_elapsed_display(report, catalog),
     )
 
+    advisory_line = str(catalog["advisory_notice"])
+    # Renderer-owned chrome a custom template can never omit: the
+    # advisory notice always, plus the non-current banner for an
+    # allow_noncurrent preview.
+    chrome_blocks: List[str] = []
     mandatory_lines: List[str] = []
     if current:
         mandatory_lines.append(str(catalog["heading_current"]))
     else:
-        mandatory_lines.append(str(catalog["heading_not_current"]))
-        mandatory_lines.append("")
-        mandatory_lines.append(
-            str(catalog["not_current_body"]).format(
-                status=esc(status.value if status else "unknown")
-            )
+        not_current_block = "\n\n".join(
+            [
+                str(catalog["heading_not_current"]),
+                str(catalog["not_current_body"]).format(
+                    status=esc(status.value if status else "unknown")
+                ),
+            ]
         )
+        chrome_blocks.append(not_current_block)
+        mandatory_lines.extend(not_current_block.split("\n"))
+    chrome_blocks.append(advisory_line)
     mandatory_lines.append("")
-    mandatory_lines.append(str(catalog["advisory_notice"]))
+    mandatory_lines.append(advisory_line)
     mandatory_lines.append("")
     verdict_line = str(
         catalog["verdict_current"] if current else catalog["verdict_not_current"]
@@ -1213,7 +1239,8 @@ def render_markdown(
             marker=marker,
             footer=footer,
             mandatory_lines=mandatory_lines,
-            advisory_line=str(catalog["advisory_notice"]),
+            chrome_blocks=chrome_blocks,
+            advisory_line=advisory_line,
             verdict_line=verdict_line,
             coverage_line=coverage_line,
             metrics_line=metrics_line,
