@@ -871,6 +871,18 @@ class TelemetrySession(object):
     _RECOVERY_OUTCOMES = frozenset(
         {"completed", "failed", "incomplete", "stale"}
     )
+    _RECOVERY_SHAPES = frozenset(
+        {
+            "",
+            "none",
+            "empty",
+            "json_object",
+            "json_array",
+            "json_scalar",
+            "fenced_json",
+            "text",
+        }
+    )
     _RECOVERY_REASONS = frozenset(
         {
             "",
@@ -895,6 +907,8 @@ class TelemetrySession(object):
         http_status=None,
         finish_reason="",
         validation_rule="",
+        response_shape="",
+        response_length=None,
         backoff_ms=0,
         llm_calls=None,
         accounted_input_tokens=None,
@@ -936,6 +950,12 @@ class TelemetrySession(object):
                 validation_rule if isinstance(validation_rule, str) else "",
                 secrets_list=self._secrets,
             ),
+            # Allowlisted shape label + byte length only (#79);
+            # raw response content is never accepted here.
+            "response_shape": response_shape
+            if response_shape in self._RECOVERY_SHAPES
+            else "",
+            "response_length": _counter(response_length),
             "backoff_ms": _counter(backoff_ms) or 0,
             "llm_calls": _counter(llm_calls),
             "accounted_input_tokens": _counter(accounted_input_tokens),
@@ -946,7 +966,8 @@ class TelemetrySession(object):
         self._write(
             "review_recovery: attempt={0} outcome={1} reason={2} "
             "will_retry={3} http_status={4} finish_reason={5} "
-            "validation_rule={6} backoff_ms={7} calls={8}".format(
+            "validation_rule={6} response_shape={9} "
+            "response_length={10} backoff_ms={7} calls={8}".format(
                 record["attempt"],
                 record["outcome"],
                 record["reason"] or "-",
@@ -959,6 +980,10 @@ class TelemetrySession(object):
                 record["backoff_ms"],
                 record["llm_calls"]
                 if record["llm_calls"] is not None
+                else "-",
+                record["response_shape"] or "-",
+                record["response_length"]
+                if record["response_length"] is not None
                 else "-",
             )
         )

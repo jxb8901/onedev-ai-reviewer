@@ -4,7 +4,9 @@ from __future__ import print_function
 
 import json
 import tempfile
+import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 from oar.config import (
@@ -29,6 +31,8 @@ from oar.reviewer import (
     unwrap_single_json_fence,
 )
 from oar.skills import SkillKnowledgeProvider, SkillSpec
+from oar import tools as tools_module
+from oar.reviewer import _RecoveryBudget
 from oar.tools import PROTOCOL_JSON
 
 SRC = "a" * 40
@@ -294,6 +298,11 @@ class RecoveryEngineTests(unittest.TestCase):
         self.assertEqual([a["reason"] for a in attempts],
                          ["malformed_json", ""])
         self.assertEqual([a["will_retry"] for a in attempts], [True, False])
+        # #79 shape/length only, never raw content.
+        self.assertEqual(attempts[0]["response_shape"], "text")
+        self.assertEqual(attempts[0]["response_length"], len("not json {"))
+        self.assertEqual(attempts[1]["response_shape"], "json_object")
+        self.assertGreater(attempts[1]["response_length"], 0)
         self.assertEqual(report.telemetry.recovery_retries, 1)
         self.assertEqual(
             [c["attempt"] for c in report.telemetry.calls], [1, 2]
@@ -548,6 +557,8 @@ class RecoveryEngineTests(unittest.TestCase):
                     "http_status",
                     "finish_reason",
                     "validation_rule",
+                    "response_shape",
+                    "response_length",
                     "backoff_ms",
                     "llm_calls",
                     "accounted_input_tokens",
@@ -640,6 +651,110 @@ class RecoveryStateResetTests(unittest.TestCase):
                 [c["attempt"] for c in report.telemetry.calls],
                 [1, 1, 2, 2],
             )
+
+
+def write_named_skill(root, name):
+    skill = Path(root) / name
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text(
+        "# optional {0}\n".format(name), encoding="utf-8"
+    )
+    (skill / "skill.json").write_text(
+        json.dumps(
+            {
+                "id": name,
+                "description": "optional {0}".format(name),
+                "references": [],
+                "rule_ids": ["syn-{0}".format(name)],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+def named_tool_request(name):
+    return json.dumps(
+        {"name": "get_skill", "arguments": {"skill_id": name}}
+    )
+
+
+class RecoveryRoundBudgetTests(unittest.TestCase):
+    def test_remaining_rounds_use_actual_rounds_not_tool_calls(self):
+        budget = _RecoveryBudget(
+            protocol=PROTOCOL_JSON,
+            allowance=1,
+            output_fallback_tokens=100,
+            started=time.monotonic(),
+        )
+        # One native round carrying several calls spends one round.
+        budget.rounds = 1
+        budget.tool_calls = 3
+        self.assertEqual(budget.remaining_tool_limits(32768).max_rounds, 2)
+        # Exhausted rounds never refresh, even with calls/tools left.
+        budget.rounds = 3
+        budget.tool_calls = 1
+        limits = budget.remaining_tool_limits(32768)
+        self.assertIsNotNone(limits)
+        self.assertEqual(limits.max_rounds, 0)
+        self.assertTrue(budget.permits_next_attempt(10, 100))
+
+    def _run_exhausted(self, second_attempt_items):
+        # Widen call/tool caps so rounds are the binding budget:
+        # attempt 1 spends all 3 rounds, then returns malformed
+        # JSON (eligible). Attempt 2 must not execute another
+        # tool round; a final no-tool response may still succeed.
+        real_limits = tools_module.ToolLimits
+
+        def factory(**kwargs):
+            values = dict(max_llm_calls=8, max_tool_calls=8, max_rounds=3)
+            values.update(kwargs)
+            return real_limits(**values)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            for name in ("notes1", "notes2", "notes3", "notes4"):
+                write_named_skill(tmp, name)
+            provider = SkillKnowledgeProvider(
+                SkillSpec(roots=(tmp,), match_optional=False)
+            )
+            client = ScriptedClient(
+                [
+                    named_tool_request("notes1"),
+                    named_tool_request("notes2"),
+                    named_tool_request("notes3"),
+                    "not json",
+                ]
+                + second_attempt_items
+            )
+            engine = make_engine(
+                client,
+                knowledge=provider,
+                tool_protocol=PROTOCOL_JSON,
+                max_output_tokens=16000,
+            )
+            with mock.patch.object(tools_module, "ToolLimits", factory):
+                report = engine.run(make_input(), model="qwen")
+            return report, client
+
+    def test_exhausted_rounds_attempt2_cannot_execute_tool(self):
+        report, client = self._run_exhausted(
+            [named_tool_request("notes4"), result_json()]
+        )
+        self.assertIsNot(report.status, ExecutionStatus.COMPLETED)
+        # 3 tool turns + malformed final + attempt-2 tool turn
+        # (rejected before execution); no further call.
+        self.assertEqual(len(client.requests), 5)
+        self.assertEqual(report.telemetry.tool_calls, 3)
+        attempts = report.telemetry.recovery_attempts
+        self.assertEqual(attempts[0]["reason"], "malformed_json")
+        self.assertTrue(attempts[0]["will_retry"])
+        self.assertEqual(attempts[0]["response_shape"], "text")
+
+    def test_exhausted_rounds_attempt2_final_no_tool_succeeds(self):
+        report, client = self._run_exhausted([result_json()])
+        self.assertIs(report.status, ExecutionStatus.COMPLETED)
+        self.assertEqual(len(client.requests), 5)
+        self.assertEqual(report.telemetry.tool_calls, 3)
+        self.assertEqual(report.recovery_attempts, 2)
 
 
 if __name__ == "__main__":

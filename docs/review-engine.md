@@ -256,9 +256,13 @@ stale-SHA recheck; dry-run still writes nothing).
 A restarted attempt reuses the same immutable diff, model, profile,
 knowledge, prompt and protocol verbatim; knowledge is not reloaded.
 Attempt-local tool supplies and rule citations are rolled back to the
-pre-attempt baseline, while cumulative call/token/time accounting is
-preserved and checked before every LLM call (tool-loop calls
-included). Tool protocols keep their existing cumulative controller
+pre-attempt baseline, while cumulative call/tool/round/token/time
+accounting is preserved and checked before every LLM call (tool-loop
+calls included). Actual tool rounds are tracked independently of
+tool calls and never refresh: a restarted attempt whose round budget
+is exhausted gets an explicit `max_rounds=0`, so only a final
+no-tool response can succeed and any tool turn fails without
+executing. Tool protocols keep their existing cumulative controller
 caps across attempts instead of refreshing them; protocol `none` is
 capped at the per-call bounds times the attempt allowance. Unknown
 usage is accounted conservatively (estimated input, sent output cap)
@@ -266,5 +270,7 @@ and cumulative reported usage stays unknown if any call is unknown.
 Only the final validated complete result can complete or publish.
 Sanitized per-attempt telemetry (`review_recovery:` lines and the
 snapshot `recovery_attempts`) records attempt, outcome, reason,
-retry decision, HTTP/finish/validation labels, backoff and cumulative
+retry decision, HTTP/finish/validation labels, the response shape
+label (`none`/`empty`/`json_object`/`json_array`/`json_scalar`/
+`fenced_json`/`text`) and its byte length, backoff and cumulative
 counters only — never prompts, bodies or tool payloads.

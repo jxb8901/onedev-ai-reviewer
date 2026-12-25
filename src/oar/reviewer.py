@@ -1554,6 +1554,36 @@ def _recovery_reason(exc):
     return ""
 
 
+def _response_shape_length(response):
+    # type: (Any) -> Any
+    """Sanitized response shape + byte length for #79 telemetry.
+
+    Shape is an allowlisted label only; length is the UTF-8 byte
+    count of the content. Raw content never leaves this helper.
+    No response (transport failure) is ``("none", None)``.
+    """
+    if response is None:
+        return "none", None
+    content = getattr(response, "content", None)
+    if not isinstance(content, str):
+        return "none", None
+    length = len(content.encode("utf-8", "replace"))
+    text = content.strip()
+    if not text:
+        return "empty", length
+    if unwrap_single_json_fence(content) is not None or text.startswith("```"):
+        return "fenced_json", length
+    try:
+        parsed = json.loads(text)
+    except (ValueError, RecursionError):
+        return "text", length
+    if isinstance(parsed, dict):
+        return "json_object", length
+    if isinstance(parsed, list):
+        return "json_array", length
+    return "json_scalar", length
+
+
 class _RecoveryBudgetError(Exception):
     """Cumulative recovery budget would be exceeded by the next call."""
 
@@ -1596,6 +1626,9 @@ class _RecoveryBudget(object):
         self.started = started
         self.calls = 0
         self.tool_calls = 0
+        # Actual cumulative tool rounds, tracked independently of
+        # tool calls (one native round may carry several calls).
+        self.rounds = 0
         self.accounted_input = 0
         self.accounted_output = 0
         self._reported_prompt = 0
@@ -1720,6 +1753,10 @@ class _RecoveryBudget(object):
         if self.calls + 1 > self.max_calls:
             return False
         if self.protocol != "none":
+            # Exhausted rounds alone still permit a restarted
+            # attempt, but only as an explicit final no-tool
+            # response: remaining_tool_limits grants max_rounds=0
+            # and any tool turn then fails without executing.
             if self.tool_calls >= self.max_tool_calls:
                 return False
             if (
@@ -1765,9 +1802,10 @@ class _RecoveryBudget(object):
         remaining_seconds = float(self.max_total_seconds or 0) - (
             self.elapsed_seconds()
         )
-        # Rounds: conservatively assume each tool call was its own
-        # round, but never below one while tools remain.
-        remaining_rounds = max(1, self.max_rounds - self.tool_calls)
+        # Rounds are actual cumulative rounds, never inferred from
+        # tool calls and never refreshed: exhaustion yields an
+        # explicit max_rounds=0 (final no-tool response only).
+        remaining_rounds = max(0, self.max_rounds - self.rounds)
         if (
             remaining_calls <= 0
             or remaining_tools <= 0
@@ -2389,6 +2427,7 @@ class ReviewEngine:
             retries_used = 0
             while True:
                 attempt += 1
+                response = None
                 attribution["recovery_attempts"] = attempt
                 attribution["recovery_retries"] = retries_used
                 run_telemetry = getattr(self, "_run_telemetry", None)
@@ -2470,6 +2509,8 @@ class ReviewEngine:
                             http_status=exc.http_status,
                             finish_reason=exc.finish_reason,
                             validation_rule=str(diag.get("rule") or ""),
+                            response_shape=_response_shape_length(response)[0],
+                            response_length=_response_shape_length(response)[1],
                             backoff_ms=backoff_ms if will_retry else 0,
                             llm_calls=budget.calls if budget else None,
                             accounted_input_tokens=(
@@ -2520,6 +2561,8 @@ class ReviewEngine:
                         finish_reason=str(
                             attribution.get("finish_reason", "") or ""
                         ),
+                        response_shape=_response_shape_length(response)[0],
+                        response_length=_response_shape_length(response)[1],
                         llm_calls=budget.calls if budget else None,
                         accounted_input_tokens=(
                             budget.accounted_input if budget else None
@@ -2816,11 +2859,21 @@ class ReviewEngine:
                 attribution.get("actual_model", "") or exc.actual_model
             )
 
-    def _sync_recovery_tool_calls(self, budget):
-        # type: (Optional[_RecoveryBudget]) -> None
-        """Fold cumulative telemetry tool count into the budget tracker."""
+    def _sync_recovery_tool_calls(self, budget, controller=None, rounds_base=0):
+        # type: (Optional[_RecoveryBudget], Any, int) -> None
+        """Fold cumulative tool calls and actual rounds into budget.
+
+        Rounds come from the controller that ran this attempt
+        (success, controller error and transport error alike), so
+        a restarted attempt never regains a spent round. Idempotent
+        for a given attempt via ``rounds_base``.
+        """
         if budget is None:
             return
+        if controller is not None:
+            used = getattr(controller, "rounds_used", None)
+            if isinstance(used, int) and not isinstance(used, bool) and used >= 0:
+                budget.rounds = max(budget.rounds, rounds_base + used)
         telemetry = getattr(self, "_run_telemetry", None)
         if telemetry is None:
             return
@@ -2851,6 +2904,8 @@ class ReviewEngine:
                 self._extra_system, tool_protocol=self._tool_protocol
             )
         )
+        controller = None
+        rounds_base = budget.rounds if budget is not None else 0
         try:
             # Shared controller (#54/#55). Protocol none stays single-shot
             # with no tools. json/native are used only when explicitly
@@ -2980,7 +3035,7 @@ class ReviewEngine:
                 # if a later stage echoes it in an exception.
                 session.add_redaction_context(prompts=(content,))
         except _RecoveryBudgetError as exc:
-            self._sync_recovery_tool_calls(budget)
+            self._sync_recovery_tool_calls(budget, controller, rounds_base)
             raise ReviewError(
                 "cumulative recovery budget exhausted; no further "
                 "LLM call was made",
@@ -2999,7 +3054,7 @@ class ReviewEngine:
                 },
             ) from exc
         except ToolControllerError as exc:
-            self._sync_recovery_tool_calls(budget)
+            self._sync_recovery_tool_calls(budget, controller, rounds_base)
             raise ReviewError(
                 "tool controller failed ({0})".format(exc.reason or "error"),
                 stage=exc.stage or "tools",
@@ -3016,7 +3071,7 @@ class ReviewEngine:
                 ),
             ) from exc
         except LLMError as exc:
-            self._sync_recovery_tool_calls(budget)
+            self._sync_recovery_tool_calls(budget, controller, rounds_base)
             attribution.update(
                 actual_model=exc.actual_model,
                 request_id=exc.request_id,
@@ -3041,10 +3096,10 @@ class ReviewEngine:
                 model=exc.model or model,
             ) from exc
         except ReviewError:
-            self._sync_recovery_tool_calls(budget)
+            self._sync_recovery_tool_calls(budget, controller, rounds_base)
             raise
         except Exception as exc:
-            self._sync_recovery_tool_calls(budget)
+            self._sync_recovery_tool_calls(budget, controller, rounds_base)
             raise self._normalize(exc, stage="llm") from exc
 
         # Engine validates the injected response contract itself; a
@@ -3052,7 +3107,7 @@ class ReviewEngine:
         # the OAR-03/OAR-29 success policy (stop; usage optional).
         from oar.llm import RESPONSE_MODES
 
-        self._sync_recovery_tool_calls(budget)
+        self._sync_recovery_tool_calls(budget, controller, rounds_base)
         attribution.update(
             actual_model=actual if isinstance(actual, str) else "",
             mode=mode if isinstance(mode, str) else "",
