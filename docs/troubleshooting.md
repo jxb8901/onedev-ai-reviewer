@@ -16,6 +16,9 @@ prompt bodies into public issues.
 | `check onedev: fail` TLS | Certificate/CA/verify | Cause chain names SSL errors; `--debug` for traceback; never paste tokens |
 | `check llm: fail` `finish_reason=length` | Doctor probe budget too small for reasoning models | Doctor uses `min(2048, max_output_tokens)`; length still fails closed (no retry) |
 | `check onedev: fail` | Auth/TLS/network/API | Inspect stage/http_status/path/content-type/TLS; full probe via `onedev-probe` |
+| `check git: fail` / live review `stage=ls_remote classification=tls` | Weak/expired/self-signed certificate, wrong CA or hostname mismatch on Git HTTPS | REST `tls.onedev` and Git now share one policy (#74); check the sanitized stderr, CA bundle and exact `OAR_ONEDEV_URL` origin. Permanent fix is a compliant server certificate + trusted CA. Do **not** set global `http.sslVerify=false`; a temporary approved exception is `tls.onedev.verify=false` in trusted config only, removed after the certificate is replaced |
+| `check git: fail` classification=authentication/authorization | Credential helper has no/expired credentials, or the account lacks project access | Verify noninteractive `credential.helper` (e.g. `store`) outside OAR; REST token validity does not prove Git credential validity |
+| `check git: fail` classification=dns/connectivity/timeout/missing_ref | DNS, firewall/proxy, slow remote, or wrong `--git-ref`/branch | Check name resolution and reachability to the exact origin, then the ref name; rerun the opt-in probe before a live review |
 
 Exit codes: `0` all non-skipped checks ok; `1` failed check; `2` config
 error or live-LLM unverified. Live probe success ≠ contract acceptance.
@@ -87,7 +90,7 @@ Capability/limits probes never run during `oar review`.
 - Gateway: protocol unverified — never invent request shapes; return gaps to #4.
 - OneDev: provisional paths only; use `oar onedev-probe` for structured
   sanitized reports; return gaps to #3.
-- No silent TLS downgrade; `http://` requires explicit lab flags on probes.
+- No silent TLS downgrade for REST or Git; `http://` requires explicit lab flags on probes and is refused for Git under a trusted OneDev TLS policy.
 
 ## Getting a clean local signal
 

@@ -16,9 +16,12 @@ enables them and records an operator-verified contract for the
 actual server and version. Live
 json/native still requires verified per-alias #30 evidence. Live
 gateway, navigation, suggestion and Code Comment contracts remain
-unverified until human probes.
+unverified until human probes. RC2 (#74) aligns Git HTTPS subprocess
+TLS with the trusted OneDev policy, scoped to the exact origin, and
+adds classified sanitized Git diagnostics plus an opt-in doctor Git
+remote/ref check.
 """
 
-__version__ = "0.2.0-rc1"
+__version__ = "0.2.0-rc2"
 
 __all__ = ["__version__"]

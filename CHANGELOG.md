@@ -4,6 +4,49 @@ All notable changes to OneDev AI Reviewer (OAR) are documented here.
 Public entries describe synthetic/mock capabilities only; live OneDev and
 gateway contracts remain unverified until internal probes succeed.
 
+## [0.2.0-rc2] — V0.2.0 release candidate 2
+
+Issue #74 (RC1 acceptance blocker under #51; related #40): align OneDev
+Git TLS policy and improve Git diagnostics / doctor. Live review
+previously failed before diff/LLM/publication at `ls-remote` (Git exit
+128, weak EE certificate) because REST used the configured
+`tls.onedev` policy while Git HTTPS used host defaults.
+
+- Scoped TLS: `ls-remote`, bare clone, controlled fetch and publish
+  freshness checks apply the trusted `tls.onedev` verify / `ca_file` /
+  `security_level` settings to the exact configured OneDev HTTPS
+  origin only, per subprocess, via URL-scoped
+  `git -c http.<origin>.sslVerify/sslCAInfo/sslCipherList` overrides.
+  Verification stays on by default; `verify=false` only when explicitly
+  configured (with warnings), never as an automatic downgrade or
+  insecure retry. Redirects are refused for the scoped origin and
+  submodule recursion is disabled, so the policy cannot leak to other
+  remotes. Global/system/repository Git config and OS crypto policy
+  are never mutated; the operator credential helper still applies and
+  REST tokens are never injected. `GIT_SSL_*` / `GIT_CONFIG*` /
+  askpass environment overrides are dropped. The permanent fix remains
+  replacing the weak server certificate with a compliant certificate
+  and trusted CA; any `verify=false` exception is temporary, approved
+  and must be removed afterwards.
+- Diagnostics: Git failures expose stage, exit status, command, safe
+  remote/ref and a bounded sanitized stderr excerpt, classified as
+  TLS / authentication / authorization / DNS / connectivity / timeout /
+  missing-ref / unknown where evidence permits. Credentials, URL
+  userinfo, tokens and sensitive query values never appear in normal,
+  debug or doctor output. Fail-closed review/publication is unchanged.
+- Doctor: explicit opt-in read-only `oar doctor --check git --project
+  <path> [--git-ref <ref>]` runs the same `ls-remote` policy path; it
+  is not part of the default/offline suite, makes no LLM calls and no
+  OneDev writes.
+- Synthetic tests cover verify=true/default, approved verify=false,
+  custom CA, unrelated-origin/redirect isolation, no persistent Git
+  config mutation, ls-remote/clone/fetch consistency, credential-helper
+  preservation, classification/redaction and the doctor probe.
+  Matching [delta acceptance guide](docs/acceptance/0.2.0-rc2.md).
+  This is not formal 0.2.0: #51 human acceptance/approval is still
+  required, RC1 stays immutable, and further fixes use rc3/rcN. No
+  live OneDev/Git success is claimed until human verification.
+
 ## [0.2.0-rc1] — V0.2.0 release candidate 1
 
 Release-candidate preparation for human acceptance #51 (parent #47),

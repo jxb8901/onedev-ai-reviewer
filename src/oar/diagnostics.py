@@ -103,6 +103,8 @@ STAGES = (
 EXTRA_PUBLIC_KEYS = frozenset(
     {
         "git_exit_code",
+        "classification",
+        "command",
         "method",
         "path",
         "terminated_for_budget",
@@ -156,6 +158,8 @@ EXTRA_TRUSTED_KEYS = EXTRA_PUBLIC_KEYS | frozenset(
         "argv",
         "repo_path",
         "stderr",
+        "remote",
+        "ref",
         "message",
         "cause",
         "cause_type",
@@ -887,6 +891,9 @@ class DiagnosticReport:
                 trusted=False,
             )
             for key in (
+                "classification",
+                "command",
+                "git_exit_code",
                 "bound_kind",
                 "bound_name",
                 "actual_bytes",

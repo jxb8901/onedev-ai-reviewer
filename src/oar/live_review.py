@@ -26,8 +26,10 @@ from oar.clients.git import (
     GitError,
     GitRepoConfig,
     GitRepository,
+    GitTlsPolicy,
     build_onedev_clone_url,
     clone_bare,
+    format_git_diagnostic,
     normalize_remote_url,
     path_looks_like_git_repo,
     remote_name_for_project,
@@ -130,6 +132,8 @@ def _format_cause(exc, secrets_list=None, debug=None, client=None):
             return " | ".join(
                 line.strip() for line in text.splitlines() if line.strip()
             )
+        if isinstance(current, GitError):
+            return format_git_diagnostic(current, secrets_list=secrets)
         if isinstance(current, LLMError):
             text = format_llm_diagnostic(
                 current,
@@ -288,6 +292,7 @@ class LsRemoteShaProvider(object):
         source_url,  # type: str
         target_url,  # type: str
         network_env=None,  # type: Optional[Mapping[str, str]]
+        tls_policy=None,  # type: Optional[GitTlsPolicy]
     ):
         # type: (...) -> None
         self._client = client
@@ -301,6 +306,7 @@ class LsRemoteShaProvider(object):
         self._source_url = source_url
         self._target_url = target_url
         self._network_env = network_env
+        self._tls_policy = tls_policy
 
     def current_shas(self, review):
         # type: (ReviewInput) -> Tuple[str, str]
@@ -330,11 +336,13 @@ class LsRemoteShaProvider(object):
                 source_ref,
                 url=self._source_url,
                 network_env=self._network_env,
+                tls_policy=self._tls_policy,
             )
             target = self._git.ls_remote(
                 target_ref,
                 url=self._target_url,
                 network_env=self._network_env,
+                tls_policy=self._tls_policy,
             )
         except GitError as exc:
             raise LiveReviewError(
@@ -486,6 +494,7 @@ def _ensure_local_repo(
     timeout_s,  # type: float
     network_env,  # type: Optional[Mapping[str, str]]
     repo_override,  # type: bool
+    tls_policy=None,  # type: Optional[GitTlsPolicy]
 ):
     # type: (...) -> Path
     if path_looks_like_git_repo(path, bare_only=False):
@@ -509,6 +518,7 @@ def _ensure_local_repo(
             git_executable=git_executable,
             timeout_s=timeout_s,
             network_env=network_env,
+            tls_policy=tls_policy,
         )
     except GitError as exc:
         raise LiveReviewError(
@@ -527,6 +537,7 @@ def _ensure_commit(
     url,  # type: str
     fetch_ref=None,  # type: Optional[str]
     network_env=None,  # type: Optional[Mapping[str, str]]
+    tls_policy=None,  # type: Optional[GitTlsPolicy]
 ):
     # type: (...) -> str
     display = sha if isinstance(sha, str) else ""
@@ -548,12 +559,14 @@ def _ensure_commit(
                 url,
                 [fetch_ref],
                 network_env=network_env,
+                tls_policy=tls_policy,
             )
         if not git.commit_exists(sha):
             git.fetch_refs(
                 url,
                 [sha],
                 network_env=network_env,
+                tls_policy=tls_policy,
             )
     except GitError as exc:
         raise LiveReviewError(
@@ -580,10 +593,13 @@ def _authoritative_tip(
     url,  # type: str
     network_env,  # type: Optional[Mapping[str, str]]
     what,  # type: str
+    tls_policy=None,  # type: Optional[GitTlsPolicy]
 ):
     # type: (...) -> str
     try:
-        return git.ls_remote(ref, url=url, network_env=network_env)
+        return git.ls_remote(
+            ref, url=url, network_env=network_env, tls_policy=tls_policy
+        )
     except GitError as exc:
         raise LiveReviewError(
             "authoritative {0} tip via ls-remote failed for {1!r} ({2})".format(
@@ -610,6 +626,7 @@ def resolve_verified_review_input(
     pr,  # type: Mapping[str, Any]
     allow_fetch=False,  # type: bool
     network_env=None,  # type: Optional[Mapping[str, str]]
+    tls_policy=None,  # type: Optional[GitTlsPolicy]
 ):
     # type: (...) -> ReviewInput
     """Verify PR identity once, then resolve authoritative ls-remote tips."""
@@ -642,6 +659,7 @@ def resolve_verified_review_input(
         url=source_url,
         network_env=network_env,
         what="source",
+        tls_policy=tls_policy,
     )
     target = _authoritative_tip(
         git,
@@ -649,6 +667,7 @@ def resolve_verified_review_input(
         url=target_url,
         network_env=network_env,
         what="target",
+        tls_policy=tls_policy,
     )
 
     source = _ensure_commit(
@@ -659,6 +678,7 @@ def resolve_verified_review_input(
         url=source_url,
         fetch_ref=source_ref,
         network_env=network_env,
+        tls_policy=tls_policy,
     )
     target = _ensure_commit(
         git,
@@ -668,6 +688,7 @@ def resolve_verified_review_input(
         url=target_url,
         fetch_ref=target_ref,
         network_env=network_env,
+        tls_policy=tls_policy,
     )
 
     try:
@@ -908,6 +929,31 @@ def _run_live_review_body(
             opener=adapters.onedev_opener,
         )
 
+    # Git HTTPS uses the same trusted OneDev TLS policy as REST (#74),
+    # scoped to the exact configured origin. Synthetic adapters with a
+    # local-path Git URL get no TLS overrides; an HTTPS URL on another
+    # origin fails closed in the Git layer. allow_http is a synthetic
+    # test escape for REST only and never downgrades Git.
+    tls_policy = None
+    if not allow_http:
+        try:
+            tls_policy = GitTlsPolicy.for_onedev(
+                base_url, config.tls.onedev_settings()
+            )
+        except GitError as exc:
+            raise LiveReviewError(
+                "trusted OneDev TLS policy is unusable for Git ({0})".format(
+                    _format_cause(exc)
+                ),
+                stage="tls_config",
+                cause=exc,
+            ) from exc
+        for warning in tls_policy.warning_messages():
+            if "verify=false" in warning:
+                # REST client construction already warned; keep one
+                # Git-specific line so the exception scope is explicit.
+                sys.stderr.write("WARNING: {0}\n".format(warning))
+
     # Single PR resolve — fail closed on missing/invalid identity fields.
     try:
         target_project_id = onedev.get_project_id(project)
@@ -982,6 +1028,7 @@ def _run_live_review_body(
             timeout_s=git_timeout_s,
             network_env=network_env or None,
             repo_override=repo_override is not None,
+            tls_policy=tls_policy,
         )
         git = GitRepository(
             GitRepoConfig(
@@ -1019,6 +1066,7 @@ def _run_live_review_body(
         pr=pr,
         allow_fetch=fetch_ok,
         network_env=network_env or None,
+        tls_policy=tls_policy,
     )
 
     if adapters.llm_client is not None:
@@ -1067,6 +1115,7 @@ def _run_live_review_body(
         source_url=source_url,
         target_url=target_url,
         network_env=network_env or None,
+        tls_policy=tls_policy,
     )  # type: ShaProvider
     transport = OneDevCommentTransport(
         onedev,

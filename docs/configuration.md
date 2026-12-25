@@ -77,6 +77,26 @@ objects (OAR-29):
 
 Doctor warns when verification is disabled or a security level is set.
 
+The `onedev` object also governs Git HTTPS subprocesses (#74):
+`ls-remote`, bare clone, controlled fetch and publish freshness checks
+apply the same `verify` / `ca_file` / `security_level` to the exact
+configured OneDev origin (from `OAR_ONEDEV_URL`) only, per subprocess,
+via URL-scoped `git -c http.<origin>.*` overrides. There is no separate
+`tls.git` object and PR content cannot set any of this. Verification
+is on by default and overrides a host `http.sslVerify=false` for that
+origin; `verify=false` applies only when explicitly configured here,
+with warnings, and is never an automatic downgrade or insecure retry.
+Redirects from the scoped origin are refused (`followRedirects=false`)
+so the policy cannot leak to another origin — configure the final
+origin in `OAR_ONEDEV_URL`. Global/system/repository Git config and OS
+crypto policy are never mutated; `GIT_SSL_*` / `GIT_CONFIG*` / askpass
+environment overrides are dropped, while the operator
+`credential.helper` and SSH agent still apply. SSH remotes are
+unaffected. Prefer an absolute `ca_file` path. The permanent fix for a
+weak server certificate is a compliant certificate plus trusted CA;
+treat `verify=false` as a temporary approved exception and remove it
+afterwards.
+
 Optional `repository` object (#33 live review):
 
 - `root` (path string or `null`; trusted cache/clone root)

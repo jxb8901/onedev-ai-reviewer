@@ -49,6 +49,26 @@ OneDev clone URL. Reuse thereafter. Network Git preserves `HOME` /
 `XDG_CONFIG_HOME` / `SSH_AUTH_SOCK` so the operator's `credential.helper`
 and SSH agent apply; REST tokens are never injected as `GIT_ASKPASS`.
 
+Git HTTPS TLS (#74) follows the trusted `tls.onedev` policy, scoped to
+the exact configured OneDev origin per subprocess
+(`git -c http.<origin>.sslVerify/sslCAInfo/sslCipherList`): verification
+on by default, custom CA supported, explicit approved `verify=false`
+or security level only with warnings, never an automatic downgrade or
+insecure retry, and no HTTP fallback. The same policy applies to
+`ls-remote`, bare clone, controlled fetch and publish freshness
+checks; local diff/blob reads are unaffected and SSH transport is
+unchanged. Redirects from the scoped origin are refused and submodule
+recursion is disabled so the policy cannot leak to other remotes,
+redirects or submodules; an HTTPS remote on any other origin fails
+closed. Global/system/repository Git config and OS crypto policy are
+never mutated. Failures report stage, exit status, command, safe
+remote/ref and a bounded sanitized stderr excerpt classified as TLS /
+authentication / authorization / DNS / connectivity / timeout /
+missing-ref / unknown; credentials and URL userinfo never appear.
+`oar doctor --check git --project <path>` runs the same read-only
+`ls-remote` path as an explicit opt-in probe (never in the default
+suite, no LLM calls, no writes).
+
 Authoritative source/target tips use **`git ls-remote`** against trusted
 URLs for `refs/heads/<sourceBranch>` and `refs/heads/<targetBranch>`
 (OneDev `projects/{id}/branches` is 404 on 16.5.8). Local remote-tracking
