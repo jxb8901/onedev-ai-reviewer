@@ -2129,6 +2129,7 @@ def _run_synthetic_review(args: argparse.Namespace) -> int:
         recovery=getattr(
             getattr(config, "review", None), "recovery", None
         ),
+        profile_id=settings.profile_id or "",
     )
     report = engine.run(review, model=selected.alias, publish=False)
     _emit_review_side_channel(
@@ -2248,6 +2249,7 @@ def _run_live_review(args: argparse.Namespace) -> int:
             capability=capability,
             on_reasoning=_reasoning_display_callback(args, known_secrets),
             tool_protocol=settings.tool_protocol,
+            profile_id=settings.profile_id or "",
         )
     except LiveReviewError as exc:
         stage = getattr(exc, "stage", "live_review")

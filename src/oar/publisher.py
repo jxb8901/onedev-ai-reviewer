@@ -47,6 +47,7 @@ Safety contract:
 
 import hashlib
 import re
+import string
 from oar.compat import dataclass, field
 from oar.compat import Protocol
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
@@ -59,6 +60,13 @@ from oar.result import (
     Severity,
     ValidationError,
     parse_severity,
+)
+from oar.feedback import (
+    FeedbackError,
+    ensure_identity_block,
+    identity_for_report,
+    render_identity_block,
+    visible_text,
 )
 from oar.reviewer import PublishReceipt, ReviewReport, Verdict
 
@@ -721,6 +729,128 @@ def render_finding_location(
     )
 
 
+_TEMPLATE_PLACEHOLDERS = frozenset(
+    {
+        "heading",
+        "advisory",
+        "verdict",
+        "coverage",
+        "metrics",
+        "summary",
+        "findings",
+        "suggestions",
+        "identity",
+        "marker",
+    }
+)
+MAX_TEMPLATE_CHARS = 20000
+
+
+def _render_custom_template(
+    template,
+    *,
+    identity,
+    marker,
+    footer,
+    mandatory_lines,
+    chrome_blocks,
+    advisory_line,
+    verdict_line,
+    coverage_line,
+    metrics_line,
+    summary_section,
+    findings_header,
+    blocks,
+    suggestions_header,
+    suggestion_blocks,
+    max_chars,
+):
+    """Render a trusted finite-placeholder template (#80).
+
+    Section values are already escaped renderer output. Unknown
+    placeholders, format specs and conversions are rejected. The
+    advisory notice and (for a non-current preview) the non-current
+    banner are renderer-owned chrome: any chrome block not visibly
+    present is prepended, so a minimal template cannot omit them or
+    hide them in an HTML comment. The identity block and idempotency
+    marker are likewise appended when not visibly present, and the
+    size bound fails closed rather than truncating mandatory chrome.
+    """
+    if not isinstance(template, str) or len(template) > MAX_TEMPLATE_CHARS:
+        raise PublishRefusedError(
+            "refusing to render: custom template is oversized", marker=marker
+        )
+    if _CONTROL_RE.search(template.replace("\n", "").replace("\t", "")):
+        raise PublishRefusedError(
+            "refusing to render: custom template contains controls",
+            marker=marker,
+        )
+    try:
+        parsed = list(string.Formatter().parse(template))
+    except ValueError:
+        raise PublishRefusedError(
+            "refusing to render: custom template is malformed", marker=marker
+        )
+    for _literal, field_name, format_spec, conversion in parsed:
+        if field_name is None:
+            continue
+        if (
+            field_name not in _TEMPLATE_PLACEHOLDERS
+            or format_spec
+            or conversion is not None
+        ):
+            raise PublishRefusedError(
+                "refusing to render: custom template placeholder is not "
+                "allowed",
+                marker=marker,
+            )
+
+    def section(lines):
+        return "\n".join(lines).strip("\n")
+
+    values = {
+        "heading": mandatory_lines[0] if mandatory_lines else "",
+        "advisory": advisory_line,
+        "verdict": verdict_line,
+        "coverage": coverage_line,
+        "metrics": metrics_line,
+        "summary": section(summary_section),
+        "findings": section(findings_header + [line for block in blocks for line in block]),
+        "suggestions": section(
+            suggestions_header
+            + [line for block in suggestion_blocks for line in block]
+        ),
+        "identity": render_identity_block(identity),
+        "marker": section(footer),
+    }
+    text = template.format(**values)
+    visible = visible_text(text)
+    missing_chrome = [block for block in chrome_blocks if block not in visible]
+    if missing_chrome:
+        text = "\n\n".join(missing_chrome) + "\n\n" + text.lstrip("\n")
+    try:
+        text = ensure_identity_block(text, identity, max_chars=max_chars)
+    except FeedbackError as exc:
+        raise PublishRefusedError(
+            "refusing to render: {0}".format(exc), marker=marker
+        )
+    # The footer's visible marker line carries the escaped marker;
+    # either that line or the raw marker must be visible (the HTML
+    # comment copy alone does not count).
+    visible = visible_text(text)
+    if marker not in visible and footer[-2] not in visible:
+        text = text.rstrip("\n") + "\n" + "\n".join(footer) + "\n"
+    if not text.endswith("\n"):
+        text += "\n"
+    if len(text) > max_chars:
+        raise PublishRefusedError(
+            "refusing to render: custom template output exceeds the "
+            "size bound",
+            marker=marker,
+        )
+    return text
+
+
 def render_markdown(
     report: ReviewReport,
     *,
@@ -730,6 +860,7 @@ def render_markdown(
     allow_noncurrent: bool = False,
     navigation_base_url: str = "",
     allow_http: bool = False,
+    summary_template: Optional[str] = None,
 ) -> str:
     """Render the advisory comment body for ``report``.
 
@@ -743,8 +874,18 @@ def render_markdown(
     the fixed Traditional Chinese catalog (#57). Canonical schema enums,
     paths, SHAs and the publication marker stay unchanged. The visible
     comment keeps a compact model/token/elapsed line instead of a
-    metadata table; SHA/run/request identity remain in the marker and
-    diagnostics.
+    metadata table. The public feedback run ID (#80) is mandatory
+    chrome and every finding block carries its public finding ID;
+    the raw internal run nonce and request identity stay in
+    diagnostics. ``summary_template`` is a trusted custom template
+    with finite placeholders ({heading} {advisory} {verdict}
+    {coverage} {metrics} {summary} {findings} {suggestions}
+    {identity} {marker}); the advisory notice, the non-current
+    banner (when ``allow_noncurrent``), the identity block and the
+    marker are renderer-owned chrome, restored whenever the template
+    omits them or hides them in an HTML comment, so a custom
+    template can never drop the advisory/non-current warnings or
+    the feedback address.
     """
     if (
         isinstance(max_chars, bool)
@@ -788,6 +929,14 @@ def render_markdown(
 
     findings = tuple(getattr(report, "findings", ()) or ())
     marker = idempotency_marker(report)
+    try:
+        identity = identity_for_report(report)
+    except FeedbackError as exc:
+        raise PublishRefusedError(
+            "refusing to publish: feedback identity cannot be derived "
+            "({0})".format(exc.code),
+            marker=marker,
+        )
     verdict = getattr(report, "verdict", Verdict.UNDETERMINED)
     verdict_text = localized_verdict(verdict)
 
@@ -826,34 +975,46 @@ def render_markdown(
         elapsed=_elapsed_display(report, catalog),
     )
 
+    advisory_line = str(catalog["advisory_notice"])
+    # Renderer-owned chrome a custom template can never omit: the
+    # advisory notice always, plus the non-current banner for an
+    # allow_noncurrent preview.
+    chrome_blocks: List[str] = []
     mandatory_lines: List[str] = []
     if current:
         mandatory_lines.append(str(catalog["heading_current"]))
     else:
-        mandatory_lines.append(str(catalog["heading_not_current"]))
-        mandatory_lines.append("")
-        mandatory_lines.append(
-            str(catalog["not_current_body"]).format(
-                status=esc(status.value if status else "unknown")
-            )
+        not_current_block = "\n\n".join(
+            [
+                str(catalog["heading_not_current"]),
+                str(catalog["not_current_body"]).format(
+                    status=esc(status.value if status else "unknown")
+                ),
+            ]
         )
+        chrome_blocks.append(not_current_block)
+        mandatory_lines.extend(not_current_block.split("\n"))
+    chrome_blocks.append(advisory_line)
     mandatory_lines.append("")
-    mandatory_lines.append(str(catalog["advisory_notice"]))
+    mandatory_lines.append(advisory_line)
     mandatory_lines.append("")
-    if current:
-        mandatory_lines.append(
-            str(catalog["verdict_current"]).format(label=verdict_text)
-        )
-    else:
-        mandatory_lines.append(
-            str(catalog["verdict_not_current"]).format(label=verdict_text)
-        )
+    verdict_line = str(
+        catalog["verdict_current"] if current else catalog["verdict_not_current"]
+    ).format(label=verdict_text)
+    mandatory_lines.append(verdict_line)
     mandatory_lines.append("")
-    mandatory_lines.append(
-        str(catalog["coverage_line"]).format(label=coverage_display)
-    )
+    coverage_line = str(catalog["coverage_line"]).format(label=coverage_display)
+    mandatory_lines.append(coverage_line)
     mandatory_lines.append("")
     mandatory_lines.append(metrics_line)
+    mandatory_lines.append("")
+    mandatory_lines.append(
+        str(catalog["run_id_label"]).format(id=identity.run_id)
+    )
+    mandatory_lines.append("")
+    mandatory_lines.append(
+        str(catalog["feedback_hint"]).format(run_id=identity.run_id)
+    )
     if not current and getattr(report, "error_stage", ""):
         mandatory_lines.append("")
         mandatory_lines.append(
@@ -907,16 +1068,15 @@ def render_markdown(
             str(catalog["finding_heading"]).format(index=index),
             "",
         ]
-        finding_id = getattr(finding, "id", "") or ""
-        if finding_id:
-            block.extend(
-                [
-                    str(catalog["finding_id_label"]).format(
-                        id=esc(finding_id, 128)
-                    ),
-                    "",
-                ]
-            )
+        # Public feedback finding ID (#80), not the internal id.
+        block.extend(
+            [
+                str(catalog["finding_id_label"]).format(
+                    id="`{0}`".format(identity.finding_ids[index - 1])
+                ),
+                "",
+            ]
+        )
         block.extend(
             [
                 str(catalog["severity_label"]).format(label=severity),
@@ -982,8 +1142,18 @@ def render_markdown(
             if isinstance(action_labels, dict):
                 action_label = str(action_labels.get(action, action))
             related = tuple(getattr(suggestion, "related_findings", ()) or ())
+            internal_to_public = {
+                getattr(item, "id", ""): identity.finding_ids[pos]
+                for pos, item in enumerate(findings)
+                if isinstance(getattr(item, "id", ""), str)
+                and getattr(item, "id", "")
+            }
             related_text = (
-                ", ".join(esc(item, 128) for item in related if isinstance(item, str))
+                ", ".join(
+                    esc(internal_to_public.get(item, item), 128)
+                    for item in related
+                    if isinstance(item, str)
+                )
                 or str(catalog["findings_none"])
             )
             block = [
@@ -1061,6 +1231,26 @@ def render_markdown(
         str(catalog["footer_marker"]).format(marker=esc(marker)),
         f"<!-- {marker} -->",
     ]
+
+    if summary_template is not None:
+        return _render_custom_template(
+            summary_template,
+            identity=identity,
+            marker=marker,
+            footer=footer,
+            mandatory_lines=mandatory_lines,
+            chrome_blocks=chrome_blocks,
+            advisory_line=advisory_line,
+            verdict_line=verdict_line,
+            coverage_line=coverage_line,
+            metrics_line=metrics_line,
+            summary_section=summary_section,
+            findings_header=findings_header,
+            blocks=blocks,
+            suggestions_header=suggestions_header,
+            suggestion_blocks=suggestion_blocks,
+            max_chars=max_chars,
+        )
 
     def omitted_names(
         *, has_summary: bool, suggestions_shown: int = 0
@@ -1265,6 +1455,7 @@ class CommentPublisher:
         identity_check: Optional[Callable[[], Any]] = None,
         verified_contract: Any = None,
         inline_server: str = "",
+        summary_template: Optional[str] = None,
     ) -> None:
         if not dry_run and transport is None:
             raise ValueError(
@@ -1299,6 +1490,7 @@ class CommentPublisher:
         self._inline_server = (
             inline_server if isinstance(inline_server, str) else ""
         )
+        self._summary_template = summary_template
         self.last_preview: str = ""
         self.last_inline_diagnostic: str = ""
         self.last_inline_receipts: Tuple[Any, ...] = ()
@@ -1317,6 +1509,7 @@ class CommentPublisher:
             max_findings=self._max_findings,
             navigation_base_url=self._navigation_base_url,
             allow_http=self._allow_http,
+            summary_template=self._summary_template,
         )
         self.last_preview = body
         return body
