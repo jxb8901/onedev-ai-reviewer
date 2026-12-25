@@ -248,11 +248,34 @@ class GetFileContentTest(SourceToolsFixture):
         registry = build_source_tool_registry(
             self.context, max_result_bytes=768
         )
-        result = self.call(
-            "get_file_content",
-            {"side": "new", "path": "many.txt"},
-            registry=registry, cap=768,
+        # One tool call must read the blob exactly once: shrinking to
+        # the output cap works from the first read, never re-reading
+        # Git (which would reset the deadline and amplify I/O).
+        with mock.patch.object(
+            self.repository, "read_blob_id",
+            wraps=self.repository.read_blob_id,
+        ) as read_blob, mock.patch.object(
+            self.context, "read", wraps=self.context.read
+        ) as context_read:
+            result = self.call(
+                "get_file_content",
+                {"side": "new", "path": "many.txt"},
+                registry=registry, cap=768,
+            )
+        self.assertEqual(context_read.call_count, 1)
+        self.assertEqual(read_blob.call_count, 1)
+        # Shrunk slice identity is exact for the returned text.
+        self.assertEqual(result["identity"]["start_line"], 1)
+        self.assertEqual(
+            result["identity"]["end_line"],
+            result["text"].count("\n"),
         )
+        self.assertEqual(
+            result["identity"]["content_digest"],
+            "sha256:"
+            + hashlib.sha256(result["text"].encode("utf-8")).hexdigest(),
+        )
+        self.assertTrue(result["text"].endswith("\n"))
         self.assertEqual(result["status"], "truncated")
         self.assertTrue(result["output_truncated"])
         self.assertEqual(result["reason_code"], "output_budget")
@@ -430,6 +453,12 @@ class SearchCodeTest(SourceToolsFixture):
         self.assertEqual(result["omitted_by_reason"].get("gitlink"), 1)
         paths = {m["path"] for m in result["matches"]}
         self.assertNotIn("binary.bin", paths)
+        # Attempted = readable scanned + decode-denied (binary/latin);
+        # non-regular entries are omitted without a blob read.
+        self.assertEqual(
+            result["files_attempted"], result["files_scanned"] + 2
+        )
+        self.assertGreater(result["bytes_scanned"], 0)
 
     def test_pagination_and_huge_results(self):
         first = self.call(
@@ -479,6 +508,51 @@ class SearchCodeTest(SourceToolsFixture):
         self.assertEqual(result["status"], "truncated")
         self.assertEqual(result["reason_code"], "scan_budget")
         self.assertFalse(result["exhaustive"])
+
+    def test_decode_denied_blobs_consume_scan_byte_budget(self):
+        # Three individually-allowed 600-byte blobs under a 1300-byte
+        # scan cap: the binary and invalid-UTF-8 blobs are actually
+        # read before decode denial, so their bytes are reserved and
+        # the third blob is never read.  The result is truncated
+        # (scan_budget), never complete/exhaustive.
+        entries = [
+            ("blob", "100644", "a" * 40, 600, "bin/a.bin"),
+            ("blob", "100644", "b" * 40, 600, "bin/b.bin"),
+            ("blob", "100644", "c" * 40, 600, "bin/c.bin"),
+        ]
+        blobs = {
+            "a" * 40: b"\x00" + b"x" * 599,
+            "b" * 40: b"\xff" * 600,
+            "c" * 40: b"needle\n" + b"y" * 593,
+        }
+        limits = SourceToolLimits(max_bytes_scanned=1300)
+        registry = build_source_tool_registry(self.context, limits=limits)
+        with mock.patch.object(
+            self.repository, "tree_entries_at",
+            return_value=(entries, False),
+        ), mock.patch.object(
+            self.repository, "read_blob_id",
+            side_effect=lambda object_id, max_bytes, timeout_s=None: (
+                blobs[object_id]
+            ),
+        ) as read_blob:
+            result = self.call(
+                "search_code", {"side": "new", "query": "needle"},
+                registry=registry,
+            )
+        self.assertEqual(read_blob.call_count, 2)
+        self.assertEqual(result["status"], "truncated")
+        self.assertEqual(result["reason_code"], "scan_budget")
+        self.assertFalse(result["scan_complete"])
+        self.assertFalse(result["exhaustive"])
+        self.assertEqual(result["files_attempted"], 2)
+        self.assertEqual(result["files_scanned"], 0)
+        self.assertEqual(result["bytes_scanned"], 1200)
+        self.assertEqual(result["omitted_by_reason"].get("binary"), 1)
+        self.assertEqual(
+            result["omitted_by_reason"].get("unsupported_encoding"), 1
+        )
+        self.assertEqual(result["matches"], [])
 
     def test_oversized_file_omitted(self):
         context = ImmutableSourceContext(

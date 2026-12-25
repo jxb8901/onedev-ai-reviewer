@@ -408,6 +408,13 @@ class SourceSearchResult(object):
     requires that no file was omitted (binary, oversized, non-regular,
     unsupported encoding, malformed) and no match cap stopped the
     scan; anything else must not be treated as exhaustive search.
+
+    ``files_attempted`` counts blobs whose read was actually attempted
+    and ``bytes_scanned`` reserves each attempted blob's full size
+    against the scan byte budget before reading it, including blobs
+    then denied as binary/unsupported-encoding/malformed (or cut by
+    timeout/Git failure): decode-denied I/O is never free.
+    ``files_scanned`` counts only blobs successfully decoded as text.
     """
 
     status: str = ""
@@ -421,6 +428,7 @@ class SourceSearchResult(object):
     reason_code: Optional[str] = None
     message: str = ""
     entries_examined: int = 0
+    files_attempted: int = 0
     files_scanned: int = 0
     bytes_scanned: int = 0
     files_omitted: int = 0
@@ -447,6 +455,7 @@ class SourceSearchResult(object):
             "reason_code": self.reason_code,
             "message": self.message,
             "entries_examined": self.entries_examined,
+            "files_attempted": self.files_attempted,
             "files_scanned": self.files_scanned,
             "bytes_scanned": self.bytes_scanned,
             "files_omitted": self.files_omitted,
@@ -735,6 +744,9 @@ class ImmutableSourceContext(object):
         oversized, non-regular and unsupported-encoding files are
         counted as omitted by reason, never silently skipped, and any
         budget stop makes the result truncated and non-exhaustive.
+        Each attempted blob's size is reserved against
+        ``max_bytes_scanned`` before it is read, so binary or
+        unsupported-encoding blobs consume the budget they cost.
         """
         if side not in SOURCE_SIDES:
             return self._search_result(
@@ -772,6 +784,7 @@ class ImmutableSourceContext(object):
         matches = []  # type: List[SourceSearchMatch]
         omitted = {}  # type: Dict[str, int]
         entries_examined = 0
+        files_attempted = 0
         files_scanned = 0
         bytes_scanned = 0
         matches_seen = 0
@@ -820,6 +833,11 @@ class ImmutableSourceContext(object):
             if bytes_scanned + size > max_bytes_scanned:
                 stop_reason = REASON_SCAN_BUDGET
                 break
+            # Reserve the full blob size before reading: a blob denied
+            # at decode time (binary/unsupported encoding) was still
+            # read, so it must consume the scan byte budget.
+            files_attempted += 1
+            bytes_scanned += size
             try:
                 text = self._read_entry_text(entry, size, deadline)
             except _Denied as denied:
@@ -839,7 +857,6 @@ class ImmutableSourceContext(object):
                     stop_reason = reason
                 break
             files_scanned += 1
-            bytes_scanned += size
             for line_no, line in enumerate(_split_lines(text), 1):
                 start = 0
                 while True:
@@ -880,6 +897,7 @@ class ImmutableSourceContext(object):
             matches=tuple(matches), has_more=has_more,
             scan_complete=scan_complete, exhaustive=exhaustive,
             entries_examined=entries_examined,
+            files_attempted=files_attempted,
             files_scanned=files_scanned, bytes_scanned=bytes_scanned,
             files_omitted=files_omitted, omitted_by_reason=omitted,
             matches_seen=matches_seen,

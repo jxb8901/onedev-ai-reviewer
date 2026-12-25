@@ -26,7 +26,8 @@ PR before merge.
 - Deterministic tree-order listing/pagination and literal
   case-sensitive search (tree order, line, column; repeated
   occurrences separate) with truthful `has_more`/`next_offset`,
-  `scan_complete`/`exhaustive`, scanned/omitted counts and
+  `scan_complete`/`exhaustive`, attempted/readable/omitted counts
+  (attempted bytes include decode-denied blobs) and
   `omitted_by_reason`. Binary, oversized, non-regular and
   unsupported-encoding files are explicit omissions/denials; truncated
   or non-exhaustive results are never exhaustive search.

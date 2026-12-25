@@ -35,7 +35,8 @@ Exact contracts (all results are one canonical JSON object string):
   each with path/line/column, a bounded excerpt (explicit
   ``excerpt_truncated``) and evidence identity digesting the exact
   full line.  Returns ``has_more``/``next_offset`` for match paging
-  plus ``scan_complete``, ``exhaustive``, scanned/omitted counts and
+  plus ``scan_complete``, ``exhaustive``, attempted/readable/omitted
+  counts (attempted bytes include decode-denied blobs) and
   ``omitted_by_reason`` (binary/oversized/non-regular/unsupported
   encoding are explicit, never silently skipped).  A truncated or
   non-exhaustive result must never be treated as exhaustive search.
@@ -56,6 +57,7 @@ than overflowing or silently cutting a line.  No shell, network,
 refs, working tree, writes, symbol index, parser or database.
 """
 
+import hashlib
 import json
 from typing import Any, Dict, Mapping, Optional
 
@@ -65,11 +67,11 @@ from oar.source_context import (
     REASON_INVALID_QUERY,
     REASON_OUTPUT_BUDGET,
     REASON_RESULT_BUDGET,
-    STATUS_ABSENT,
     STATUS_COMPLETE,
     STATUS_DENIED,
     STATUS_TRUNCATED,
     ImmutableSourceContext,
+    SourceEvidenceIdentity,
 )
 from oar.tools import ToolRegistry, ToolSpec
 
@@ -164,6 +166,18 @@ def _serialize(payload):
     )
 
 
+def _split_lines(text):
+    # type: (str) -> Any
+    """Split on ``\n`` only, keeping endings; no phantom final line."""
+    if not text:
+        return []
+    parts = text.split("\n")
+    lines = [part + "\n" for part in parts[:-1]]
+    if parts[-1]:
+        lines.append(parts[-1])
+    return lines
+
+
 def _serialized_bytes(payload):
     # type: (Mapping[str, Any]) -> int
     return len(_serialize(payload).encode("utf-8"))
@@ -237,32 +251,44 @@ class _SourceTools(object):
             arguments.get("end_line"),
         )
         payload = self._file_payload(result, output_truncated=False)
-        # Shrink by whole lines (re-reading for exact identity) until
-        # the serialized framing fits; never cut a line fragment.
+        # Shrink by whole lines from the text already read until the
+        # serialized framing fits; never cut a line fragment and never
+        # re-read Git (a re-read would reset the read deadline and
+        # amplify blob I/O within one tool call).  The slice identity
+        # is recomputed over the exact kept lines.
+        text = result.text
+        identity = result.identity
         while _serialized_bytes(payload) > self._cap:
-            identity = result.identity
-            if identity is None or result.text is None:
+            if identity is None or text is None:
                 break
-            lines = 0
-            if identity.start_line is not None and identity.end_line is not None:
-                lines = identity.end_line - identity.start_line + 1
-            if lines <= 1 or identity.start_line is None:
+            lines = _split_lines(text)
+            if len(lines) <= 1 or identity.start_line is None:
                 payload = self._file_payload(
                     result, output_truncated=True, drop_text=True
                 )
                 break
-            keep = max(1, lines // 2)
-            result = self._context.read(
-                result.side, result.path,
-                identity.start_line, identity.start_line + keep - 1,
+            keep = max(1, len(lines) // 2)
+            text = "".join(lines[:keep])
+            identity = SourceEvidenceIdentity(
+                side=identity.side,
+                commit_sha=identity.commit_sha,
+                path=identity.path,
+                start_line=identity.start_line,
+                end_line=identity.start_line + keep - 1,
+                content_digest=(
+                    "sha256:"
+                    + hashlib.sha256(text.encode("utf-8")).hexdigest()
+                ),
             )
-            payload = self._file_payload(result, output_truncated=True)
-            if result.status in (STATUS_ABSENT, STATUS_DENIED):
-                break
+            payload = self._file_payload(
+                result, output_truncated=True,
+                text_override=text, identity_override=identity,
+            )
         return self._finish(payload)
 
-    def _file_payload(self, result, output_truncated, drop_text=False):
-        # type: (Any, bool, bool) -> Dict[str, Any]
+    def _file_payload(self, result, output_truncated, drop_text=False,
+                      text_override=None, identity_override=None):
+        # type: (Any, bool, bool, Any, Any) -> Dict[str, Any]
         status = result.status
         truncated = result.truncated or output_truncated
         if output_truncated and status == STATUS_COMPLETE:
@@ -288,9 +314,16 @@ class _SourceTools(object):
             "file_digest": result.file_digest,
             "identity": (
                 None if drop_text
-                else (result.identity.to_dict() if result.identity else None)
+                else (
+                    identity_override.to_dict()
+                    if identity_override is not None
+                    else (result.identity.to_dict() if result.identity else None)
+                )
             ),
-            "text": None if drop_text else result.text,
+            "text": (
+                None if drop_text
+                else (text_override if text_override is not None else result.text)
+            ),
         }
 
     # --- list_files ------------------------------------------------------
@@ -418,6 +451,7 @@ class _SourceTools(object):
             "scan_complete": result.scan_complete,
             "exhaustive": result.exhaustive,
             "entries_examined": result.entries_examined,
+            "files_attempted": result.files_attempted,
             "files_scanned": result.files_scanned,
             "bytes_scanned": result.bytes_scanned,
             "files_omitted": result.files_omitted,

@@ -18,7 +18,7 @@ working tree are never accepted or read.
 |---|---|---|
 | `get_file_content` | `side`, `path`, optional 1-based inclusive `start_line`/`end_line` | #86 status (`complete`/`absent`/`denied`/`truncated`), evidence identity (side, full SHA, path, returned line range, `sha256:` digest), whole-file digest/counts, `text` |
 | `list_files` | `side`, optional `prefix`, `offset` (default 0), `limit` (default 50, max 200) | entries in deterministic immutable tree order (`path`, `kind`, `mode`, `object_id`, `size_bytes`, entry-level `readable`, `reason_code`), `returned`, `has_more`, `next_offset`, `total_entries` when known, `enumeration_complete` |
-| `search_code` | `side`, literal `query` (max 256 chars), optional `prefix`, `offset` (default 0), `limit` (default 50, max 200) | matches in tree order, then line, then column, each with bounded excerpt and evidence identity digesting the exact full line; `has_more`/`next_offset`, `scan_complete`, `exhaustive`, scanned/omitted counts, `omitted_by_reason`, `matches_seen` |
+| `search_code` | `side`, literal `query` (max 256 chars), optional `prefix`, `offset` (default 0), `limit` (default 50, max 200) | matches in tree order, then line, then column, each with bounded excerpt and evidence identity digesting the exact full line; `has_more`/`next_offset`, `scan_complete`, `exhaustive`, attempted/readable/omitted counts, `omitted_by_reason`, `matches_seen` |
 
 `prefix` is a safe repository-relative tree prefix or one exact file;
 there is no glob. Search is a literal, case-sensitive per-line
@@ -35,7 +35,10 @@ length, tree entries scanned (default 5000), bytes scanned (default
 cap is the smaller of the trusted limit and the controller's
 per-result `max_result_bytes`, and the whole serialized JSON including
 framing is validated against it. Oversized results shrink truthfully:
-fewer whole lines (re-read for exact identity; never a line fragment),
+fewer whole lines (shrunk from the first read with the slice identity
+recomputed over the exact kept lines; never a line fragment and never
+re-read from Git, so one tool call cannot reset its read deadline or
+amplify blob I/O),
 fewer entries/matches, shorter excerpts, adjusted
 `has_more`/`next_offset` and `truncated` status with
 `reason_code=output_budget`. A single entry/match/line that cannot fit
@@ -53,7 +56,11 @@ backslash, control characters, `.git` segments), `invalid_query`,
 
 Search omissions are explicit: binary, oversized, non-regular and
 unsupported-encoding files are counted in `omitted_by_reason`, never
-silently skipped. `exhaustive` is true only when the whole scope was
+silently skipped. `files_attempted` counts blobs actually read and
+`bytes_scanned` reserves each attempted blob's full size against the
+scan byte budget before reading it, including blobs then denied as
+binary/unsupported-encoding, so decode-denied I/O cannot bypass the
+hard cap; `files_scanned` counts only successfully decoded text. `exhaustive` is true only when the whole scope was
 scanned, nothing was omitted and no match/output cap stopped the
 result; a `truncated` or non-exhaustive result must never be treated
 as exhaustive search. List pagination is deterministic over the
