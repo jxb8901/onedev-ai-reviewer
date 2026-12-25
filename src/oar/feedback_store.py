@@ -22,6 +22,16 @@ Trust boundaries:
   claimed verified by this code; human acceptance must probe it and
   only then record the contract. Until then the trusted local CLI
   import (with provenance) is the collection route.
+- Comment identity is scoped by (source, canonical server, project,
+  PR number, comment ID): the same numeric comment ID on two OneDev
+  servers (or in a local import) can never collide, supersede or
+  impersonate another scope's feedback. Distinct content revisions
+  are stored once in ``feedback_events``; every observed change of a
+  comment's state (valid / invalid / non-feedback / unauthorized /
+  deleted, including editing back to an earlier revision or editing
+  feedback away into ordinary or malformed text) is an append-only
+  ``comment_transitions`` row, and only the latest transition can be
+  active for derived state and stats. History is never rewritten.
 - No LLM calls, no active-knowledge reads or edits, no raw prompts or
   reasoning, no unnecessary source: only the #80 binding, canonical
   findings, parsed feedback fields and source references are stored.
@@ -85,7 +95,7 @@ __all__ = [
     "sqlite_available",
 ]
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 DEFAULT_MAX_STORE_BYTES = 64 * 1024 * 1024
 MAX_STORE_BYTES_CEILING = 1024 * 1024 * 1024
 DEFAULT_MAX_COMMENTS = 1000
@@ -229,6 +239,9 @@ _SCHEMA = (
     CREATE TABLE IF NOT EXISTS feedback_events (
         event_id TEXT PRIMARY KEY,
         source TEXT NOT NULL,
+        server TEXT NOT NULL DEFAULT '',
+        project TEXT NOT NULL DEFAULT '',
+        pr_number INTEGER NOT NULL DEFAULT 0,
         comment_id TEXT NOT NULL,
         revision_digest TEXT NOT NULL,
         run_id TEXT NOT NULL REFERENCES review_runs(run_id) ON DELETE CASCADE,
@@ -244,7 +257,8 @@ _SCHEMA = (
         collected_at TEXT NOT NULL,
         content_digest TEXT NOT NULL,
         canonical_json TEXT NOT NULL,
-        UNIQUE (source, comment_id, revision_digest)
+        UNIQUE (source, server, project, pr_number, comment_id,
+                revision_digest)
     )
     """,
     """
@@ -273,13 +287,20 @@ _SCHEMA = (
     )
     """,
     """
-    CREATE TABLE IF NOT EXISTS event_supersessions (
-        old_event_id TEXT NOT NULL
-            REFERENCES feedback_events(event_id) ON DELETE CASCADE,
-        new_event_id TEXT NOT NULL DEFAULT '',
-        reason TEXT NOT NULL,
-        observed_at TEXT NOT NULL,
-        PRIMARY KEY (old_event_id, reason)
+    CREATE TABLE IF NOT EXISTS comment_transitions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        source TEXT NOT NULL,
+        server TEXT NOT NULL DEFAULT '',
+        project TEXT NOT NULL DEFAULT '',
+        pr_number INTEGER NOT NULL DEFAULT 0,
+        comment_id TEXT NOT NULL,
+        author_id TEXT NOT NULL DEFAULT '',
+        state TEXT NOT NULL,
+        revision_digest TEXT NOT NULL DEFAULT '',
+        event_id TEXT REFERENCES feedback_events(event_id)
+            ON DELETE CASCADE,
+        code TEXT NOT NULL DEFAULT '',
+        observed_at TEXT NOT NULL
     )
     """,
     """
@@ -322,7 +343,10 @@ _SCHEMA = (
     """,
     "CREATE INDEX IF NOT EXISTS idx_events_run ON feedback_events(run_id)",
     "CREATE INDEX IF NOT EXISTS idx_events_comment "
-    "ON feedback_events(source, comment_id)",
+    "ON feedback_events(source, server, project, pr_number, comment_id)",
+    "CREATE INDEX IF NOT EXISTS idx_transitions_comment "
+    "ON comment_transitions(source, server, project, pr_number,"
+    " comment_id, id)",
     "CREATE INDEX IF NOT EXISTS idx_runs_project "
     "ON review_runs(server, project, pr_number)",
 )
@@ -485,17 +509,38 @@ class FeedbackStore(object):
                     type(exc).__name__
                 ),
             )
-        if version > SCHEMA_VERSION:
+        if version > SCHEMA_VERSION or version < 0:
             raise FeedbackStoreError(
                 "schema_unsupported",
                 "feedback store schema {0} is newer than supported {1}; "
                 "refusing to open".format(version, SCHEMA_VERSION),
             )
         if version == SCHEMA_VERSION:
+            tables = set(
+                row[0]
+                for row in self._conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            )
+            required = {
+                "meta", "review_runs", "findings", "feedback_events",
+                "missed_findings", "source_references",
+                "comment_transitions", "sync_checkpoints",
+                "collection_runs", "collection_audit",
+            }
+            if not required.issubset(tables):
+                raise FeedbackStoreError(
+                    "schema_unsupported",
+                    "feedback store schema {0} is incomplete; "
+                    "refusing to open".format(version),
+                )
             return
-        # version 0: empty/new file (or pre-schema). Create v1 atomically;
-        # a non-empty file without our schema fails closed instead of
-        # being silently adopted.
+        if version == 1:
+            self._migrate_v1_to_v2()
+            return
+        # version 0: empty/new file (or pre-schema). Create the current
+        # schema atomically; a non-empty file without our schema fails
+        # closed instead of being silently adopted.
         tables = [
             row[0]
             for row in self._conn.execute(
@@ -513,7 +558,7 @@ class FeedbackStore(object):
                 self._conn.execute(statement)
             self._conn.execute(
                 "INSERT INTO meta(key, value) VALUES('schema', ?)",
-                ("oar.feedback_store.v1",),
+                ("oar.feedback_store.v2",),
             )
             self._conn.execute(
                 "PRAGMA user_version={0}".format(SCHEMA_VERSION)
@@ -522,6 +567,218 @@ class FeedbackStore(object):
         except BaseException:
             self._conn.execute("ROLLBACK")
             raise
+
+    def _migrate_v1_to_v2(self):
+        # type: () -> None
+        """Migrate a schema-v1 store to scoped identity + transitions.
+
+        V1 keyed events by (source, comment_id, revision) and recorded
+        edited/deleted/restored in ``event_supersessions``. V2 scopes
+        every event by (source, server, project, PR, comment_id) --
+        backfilled from ``source_references`` -- and converts each
+        event/supersession into append-only ``comment_transitions``
+        so only the latest observed state is active. A v1 store in
+        which two servers already collided on one comment ID cannot
+        be un-merged by migration; the surviving rows keep their
+        recorded source reference scope.
+        """
+        columns = [
+            row[1]
+            for row in self._conn.execute(
+                "PRAGMA table_info(feedback_events)"
+            ).fetchall()
+        ]
+        # Foreign keys must be off while the referenced table is
+        # rebuilt; the pragma is a no-op inside a transaction.
+        self._conn.execute("PRAGMA foreign_keys=OFF")
+        try:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                # Tables first: v2 indexes reference scoped columns
+                # that only exist after the events rebuild below.
+                for statement in _SCHEMA:
+                    if statement.lstrip().startswith("CREATE TABLE"):
+                        self._conn.execute(statement)
+                if columns and "server" not in columns:
+                    self._rebuild_events_v2_locked()
+                for statement in _SCHEMA:
+                    if statement.lstrip().startswith("CREATE INDEX"):
+                        self._conn.execute(statement)
+                self._conn.execute(
+                    "DROP TABLE IF EXISTS event_supersessions"
+                )
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO meta(key, value)"
+                    " VALUES('schema', 'oar.feedback_store.v2')"
+                )
+                self._conn.execute(
+                    "PRAGMA user_version={0}".format(SCHEMA_VERSION)
+                )
+                violations = self._conn.execute(
+                    "PRAGMA foreign_key_check"
+                ).fetchall()
+                if violations:
+                    raise FeedbackStoreError(
+                        "schema_unsupported",
+                        "feedback store migration would leave broken "
+                        "references; refusing to open",
+                    )
+                self._conn.execute("COMMIT")
+            except BaseException:
+                self._conn.execute("ROLLBACK")
+                raise
+        finally:
+            self._conn.execute("PRAGMA foreign_keys=ON")
+
+    def _rebuild_events_v2_locked(self):
+        # type: () -> None
+        tables = set(
+            row[0]
+            for row in self._conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        )
+        supersessions = {}
+        if "event_supersessions" in tables:
+            for row in self._conn.execute(
+                "SELECT old_event_id, reason, observed_at"
+                " FROM event_supersessions"
+            ).fetchall():
+                supersessions.setdefault(row[0], {})[row[1]] = row[2]
+        old_events = self._conn.execute(
+            "SELECT e.*, COALESCE(r.server, '') AS ref_server,"
+            " COALESCE(r.project, '') AS ref_project,"
+            " COALESCE(r.pr_number, 0) AS ref_pr_number"
+            " FROM feedback_events e"
+            " LEFT JOIN source_references r ON r.event_id=e.event_id"
+            " ORDER BY e.rowid"
+        ).fetchall()
+        self._conn.execute(
+            """
+            CREATE TABLE feedback_events_v2 (
+                event_id TEXT PRIMARY KEY,
+                source TEXT NOT NULL,
+                server TEXT NOT NULL DEFAULT '',
+                project TEXT NOT NULL DEFAULT '',
+                pr_number INTEGER NOT NULL DEFAULT 0,
+                comment_id TEXT NOT NULL,
+                revision_digest TEXT NOT NULL,
+                run_id TEXT NOT NULL
+                    REFERENCES review_runs(run_id) ON DELETE CASCADE,
+                finding_id TEXT NOT NULL DEFAULT '',
+                kind TEXT NOT NULL,
+                severity TEXT NOT NULL DEFAULT '',
+                reason TEXT NOT NULL DEFAULT '',
+                path TEXT NOT NULL DEFAULT '',
+                line INTEGER,
+                evidence TEXT NOT NULL DEFAULT '',
+                author_id TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT '',
+                collected_at TEXT NOT NULL,
+                content_digest TEXT NOT NULL,
+                canonical_json TEXT NOT NULL,
+                UNIQUE (source, server, project, pr_number, comment_id,
+                        revision_digest)
+            )
+            """
+        )
+        for row in old_events:
+            self._conn.execute(
+                "INSERT INTO feedback_events_v2(event_id, source, server,"
+                " project, pr_number, comment_id, revision_digest, run_id,"
+                " finding_id, kind, severity, reason, path, line, evidence,"
+                " author_id, created_at, collected_at, content_digest,"
+                " canonical_json)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    row["event_id"], row["source"], row["ref_server"],
+                    row["ref_project"], row["ref_pr_number"],
+                    row["comment_id"], row["revision_digest"],
+                    row["run_id"], row["finding_id"], row["kind"],
+                    row["severity"], row["reason"], row["path"],
+                    row["line"], row["evidence"], row["author_id"],
+                    row["created_at"], row["collected_at"],
+                    row["content_digest"], row["canonical_json"],
+                ),
+            )
+        self._conn.execute("DROP TABLE feedback_events")
+        self._conn.execute(
+            "ALTER TABLE feedback_events_v2 RENAME TO feedback_events"
+        )
+        self._conn.execute("DROP INDEX IF EXISTS idx_events_comment")
+        self._conn.execute(
+            "CREATE INDEX idx_events_comment ON feedback_events"
+            "(source, server, project, pr_number, comment_id)"
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_events_run"
+            " ON feedback_events(run_id)"
+        )
+        # Convert history to transitions in observation order. An
+        # edited revision is followed by its replacement's valid
+        # transition; a deleted-then-restored event gets all three.
+        for row in old_events:
+            scope = (
+                row["source"], row["ref_server"], row["ref_project"],
+                row["ref_pr_number"], row["comment_id"],
+                row["author_id"],
+            )
+            self._insert_transition_locked(
+                scope, "valid", row["revision_digest"],
+                row["event_id"], "", row["collected_at"],
+            )
+            marks = supersessions.get(row["event_id"], {})
+            if "deleted" in marks:
+                self._insert_transition_locked(
+                    scope, "deleted", row["revision_digest"],
+                    None, "", marks["deleted"],
+                )
+                if "restored" in marks:
+                    self._insert_transition_locked(
+                        scope, "valid", row["revision_digest"],
+                        row["event_id"], "", marks["restored"],
+                    )
+        self._refresh_missed_locked()
+
+    def _insert_transition_locked(self, scope, state, revision_digest,
+                                  event_id, code, at):
+        # type: (Tuple[str, str, str, int, str, str], str, str,
+        #        Optional[str], str, str) -> None
+        source, server, project, pr_number, comment_id, author_id = scope
+        self._conn.execute(
+            "INSERT INTO comment_transitions(source, server, project,"
+            " pr_number, comment_id, author_id, state, revision_digest,"
+            " event_id, code, observed_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                source, server, project, pr_number, comment_id,
+                author_id, state, revision_digest, event_id, code, at,
+            ),
+        )
+
+    def _refresh_missed_locked(self):
+        # type: () -> None
+        """Materialize missed_findings from currently active events.
+
+        Deduplicated per (run, author, content) as in #80; rebuilding
+        from the latest transitions keeps the table exact across
+        edits away/back, deletions and restores.
+        """
+        self._conn.execute("DELETE FROM missed_findings")
+        self._conn.execute(
+            "INSERT OR IGNORE INTO missed_findings(event_id, run_id,"
+            " author_id, path, line, evidence, reason, content_digest)"
+            " SELECT e.event_id, e.run_id, e.author_id, e.path, e.line,"
+            " e.evidence, e.reason, e.content_digest"
+            " FROM feedback_events e"
+            " JOIN comment_transitions t ON t.event_id=e.event_id"
+            " AND t.state='valid'"
+            " WHERE e.kind='missed' AND t.id = ("
+            "  SELECT MAX(t2.id) FROM comment_transitions t2"
+            "  WHERE t2.source=e.source AND t2.server=e.server"
+            "  AND t2.project=e.project AND t2.pr_number=e.pr_number"
+            "  AND t2.comment_id=e.comment_id)"
+            " ORDER BY t.id"
+        )
 
     def close(self):
         # type: () -> None
@@ -835,13 +1092,35 @@ class FeedbackStore(object):
                 if self._register_run_locked(record, source, at):
                     counts["registered_runs"] += 1
             checkpoint_id = self.checkpoint(server_norm, project, pr_number)
-            process_from = _overlap_start(
-                [item.comment_id for item in ordered],
-                checkpoint_id,
-                overlap_comments,
+            # A complete listing (what live sync always collects) is a
+            # full reconciliation: every comment is re-observed, so an
+            # edit anywhere -- however far behind the checkpoint --
+            # is seen. The overlap window only bounds partial
+            # listings, and even there a comment already known in
+            # this scope is always reconciled, never skipped.
+            # Local imports are explicit attested batches and are
+            # likewise processed in full.
+            if complete_listing or source != "onedev":
+                process_from = 0
+            else:
+                process_from = _overlap_start(
+                    [item.comment_id for item in ordered],
+                    checkpoint_id,
+                    overlap_comments,
+                )
+            known_ids = set(
+                row[0]
+                for row in self._conn.execute(
+                    "SELECT DISTINCT comment_id FROM comment_transitions"
+                    " WHERE source=? AND server=? AND project=?"
+                    " AND pr_number=?",
+                    (source, server_norm, project, pr_number),
+                ).fetchall()
             )
             for index, comment in enumerate(ordered):
-                if index < process_from:
+                if index < process_from and (
+                    comment.comment_id not in known_ids
+                ):
                     counts["skipped_before_overlap"] += 1
                     continue
                 self._ingest_one_locked(
@@ -875,6 +1154,7 @@ class FeedbackStore(object):
                     " VALUES(?,?,?,?,?)",
                     (server_norm, project, pr_number, new_checkpoint, at),
                 )
+            self._refresh_missed_locked()
             result = CollectionResult(
                 source=source,
                 checkpoint_comment_id=new_checkpoint,
@@ -922,186 +1202,272 @@ class FeedbackStore(object):
             ),
         )
 
+    def _latest_transition_locked(self, source, server, project,
+                                  pr_number, comment_id):
+        return self._conn.execute(
+            "SELECT * FROM comment_transitions WHERE source=? AND"
+            " server=? AND project=? AND pr_number=? AND comment_id=?"
+            " ORDER BY id DESC LIMIT 1",
+            (source, server, project, pr_number, comment_id),
+        ).fetchone()
+
+    def _known_author_locked(self, source, server, project, pr_number,
+                             comment_id):
+        row = self._conn.execute(
+            "SELECT author_id FROM comment_transitions WHERE source=?"
+            " AND server=? AND project=? AND pr_number=?"
+            " AND comment_id=? ORDER BY id ASC LIMIT 1",
+            (source, server, project, pr_number, comment_id),
+        ).fetchone()
+        return row[0] if row is not None else None
+
+    def _observe_transition_locked(self, comment, *, source, server,
+                                   project, pr_number, state, revision,
+                                   event_id, code, at, previous):
+        """Append a transition iff the observed state changed.
+
+        Returns True when a row was appended. An exact re-observation
+        (same state, revision, author and code as the latest
+        transition) is idempotent: no new history, no new audit row,
+        so repeated syncs cannot grow the store without a change.
+        """
+        if (
+            previous is not None
+            and previous["state"] == state
+            and previous["revision_digest"] == revision
+            and previous["author_id"] == comment.author_id
+            and previous["code"] == code
+            and (previous["event_id"] or None) == (event_id or None)
+        ):
+            return False
+        self._insert_transition_locked(
+            (source, server, project, pr_number, comment.comment_id,
+             comment.author_id),
+            state, revision, event_id, code, at,
+        )
+        return True
+
     def _ingest_one_locked(self, comment, *, source, server, project,
                            pr_number, allowed, at, counts):
+        # Comment identity is scoped: (source, server, project, PR,
+        # comment_id). Nothing below may look a comment up by ID
+        # alone, or two servers' comments would collide.
+        if (
+            not comment.comment_id
+            or _CONTROL_RE.search(comment.comment_id)
+            or not comment.author_id
+            or _CONTROL_RE.search(comment.author_id)
+            or any(ch.isspace() for ch in comment.author_id)
+        ):
+            counts["rejected_malformed"] += 1
+            self._audit_locked(at, source, server, project, pr_number,
+                               comment, "rejected", "malformed_comment_id")
+            return
+        revision = hashlib.sha256(
+            (comment.content or "").encode("utf-8")
+        ).hexdigest()
+        previous = self._latest_transition_locked(
+            source, server, project, pr_number, comment.comment_id
+        )
+        previous_state = previous["state"] if previous is not None else ""
         first = ""
         for line in (comment.content or "").replace("\r\n", "\n").split("\n"):
             if line.strip():
                 first = line.strip()
                 break
-        if not (
+        is_command = (
             first == _COMMAND
             or first.startswith(_COMMAND + " ")
             or first.startswith(_COMMAND + "\t")
-        ):
+        )
+        if not is_command:
             counts["ignored_non_feedback"] += 1
+            if previous is not None:
+                # Feedback edited away into ordinary text: the old
+                # revision stays in history but is no longer active.
+                # Ordinary comments never seen as feedback are not
+                # recorded at all (data minimization).
+                changed = self._observe_transition_locked(
+                    comment, source=source, server=server,
+                    project=project, pr_number=pr_number,
+                    state="non_feedback", revision=revision,
+                    event_id=None, code="", at=at, previous=previous,
+                )
+                if changed:
+                    if previous_state == "valid":
+                        counts["edited"] += 1
+                    self._audit_locked(at, source, server, project,
+                                       pr_number, comment, "edited_away")
             return
-        if not comment.comment_id or _CONTROL_RE.search(comment.comment_id):
+        known_author = self._known_author_locked(
+            source, server, project, pr_number, comment.comment_id
+        )
+        if known_author is not None and known_author != comment.author_id:
+            # Same scoped comment, different author: impossible for a
+            # real OneDev comment, so the observation is untrusted.
+            # Fail closed -- deactivate, keep history, audit.
             counts["rejected_malformed"] += 1
-            self._audit_locked(at, source, server, project, pr_number,
-                               comment, "rejected", "malformed_comment_id")
+            changed = self._observe_transition_locked(
+                comment, source=source, server=server, project=project,
+                pr_number=pr_number, state="invalid", revision=revision,
+                event_id=None, code="author_changed", at=at,
+                previous=previous,
+            )
+            if changed:
+                if previous_state == "valid":
+                    counts["edited"] += 1
+                self._audit_locked(at, source, server, project,
+                                   pr_number, comment, "rejected",
+                                   "author_changed")
             return
         if allowed is not None and comment.author_id not in allowed:
             counts["rejected_unauthorized"] += 1
-            self._audit_locked(at, source, server, project, pr_number,
-                               comment, "rejected", "unauthorized")
+            changed = self._observe_transition_locked(
+                comment, source=source, server=server, project=project,
+                pr_number=pr_number, state="unauthorized",
+                revision=revision, event_id=None, code="unauthorized",
+                at=at, previous=previous,
+            )
+            if changed:
+                if previous_state == "valid":
+                    counts["edited"] += 1
+                self._audit_locked(at, source, server, project,
+                                   pr_number, comment, "rejected",
+                                   "unauthorized")
             return
+        parsed = None
+        invalid_code = ""
         try:
             parsed = parse_feedback(comment.content)
         except FeedbackError as exc:
-            counts["rejected_malformed"] += 1
-            self._audit_locked(at, source, server, project, pr_number,
-                               comment, "rejected", exc.code)
-            return
-        run = self.get_run(parsed.run_id)
-        if run is None:
-            counts["rejected_unknown"] += 1
-            self._audit_locked(at, source, server, project, pr_number,
-                               comment, "rejected", "unknown_run")
-            return
-        binding = run.binding
-        if (
-            binding.get("server", "") != server
-            or binding.get("project", "") != project
-            or binding.get("pr_number") != pr_number
-        ):
-            counts["rejected_unknown"] += 1
-            self._audit_locked(at, source, server, project, pr_number,
-                               comment, "rejected", "stale_run")
-            return
-        if parsed.kind != "missed" and parsed.finding_id not in tuple(
-            item.finding_id for item in run.findings
-        ):
-            counts["rejected_unknown"] += 1
-            self._audit_locked(at, source, server, project, pr_number,
-                               comment, "rejected", "unknown_finding")
-            return
-        revision = hashlib.sha256(
-            comment.content.encode("utf-8")
-        ).hexdigest()
-        existing = self._conn.execute(
-            "SELECT * FROM feedback_events WHERE source=? AND comment_id=?"
-            " ORDER BY rowid",
-            (source, comment.comment_id),
-        ).fetchall()
-        for row in existing:
-            if row["author_id"] != comment.author_id:
+            invalid_code = exc.code
+        run = None
+        if parsed is not None:
+            run = self.get_run(parsed.run_id)
+            if run is None:
+                invalid_code = "unknown_run"
+            else:
+                binding = run.binding
+                if (
+                    binding.get("server", "") != server
+                    or binding.get("project", "") != project
+                    or binding.get("pr_number") != pr_number
+                ):
+                    invalid_code = "stale_run"
+                elif parsed.kind != "missed" and (
+                    parsed.finding_id
+                    not in tuple(item.finding_id for item in run.findings)
+                ):
+                    invalid_code = "unknown_finding"
+        if invalid_code:
+            # Malformed / unknown / stale edit of a known comment
+            # deactivates its previous valid revision; the content
+            # itself is never stored, only the transition + audit.
+            if invalid_code in ("unknown_run", "stale_run",
+                                "unknown_finding"):
+                counts["rejected_unknown"] += 1
+            else:
                 counts["rejected_malformed"] += 1
-                self._audit_locked(at, source, server, project, pr_number,
-                                   comment, "rejected", "author_changed")
-                return
-            if row["revision_digest"] == revision:
-                # Exact redelivery: idempotent. If it had been observed
-                # deleted and now reappears, restore it append-only.
-                deleted = self._conn.execute(
-                    "SELECT 1 FROM event_supersessions WHERE"
-                    " old_event_id=? AND reason='deleted'",
-                    (row["event_id"],),
-                ).fetchone()
-                restored = self._conn.execute(
-                    "SELECT 1 FROM event_supersessions WHERE"
-                    " old_event_id=? AND reason='restored'",
-                    (row["event_id"],),
-                ).fetchone()
-                if deleted is not None and restored is None:
-                    self._conn.execute(
-                        "INSERT INTO event_supersessions(old_event_id,"
-                        " new_event_id, reason, observed_at) VALUES(?,?,?,?)",
-                        (row["event_id"], row["event_id"], "restored", at),
-                    )
-                    if row["kind"] == "missed":
-                        self._conn.execute(
-                            "INSERT OR IGNORE INTO missed_findings(event_id,"
-                            " run_id, author_id, path, line, evidence,"
-                            " reason, content_digest)"
-                            " VALUES(?,?,?,?,?,?,?,?)",
-                            (
-                                row["event_id"],
-                                row["run_id"],
-                                row["author_id"],
-                                row["path"],
-                                row["line"],
-                                row["evidence"],
-                                row["reason"],
-                                row["content_digest"],
-                            ),
-                        )
-                    self._audit_locked(at, source, server, project,
-                                       pr_number, comment, "restored")
-                counts["duplicates"] += 1
-                return
-        event_id = "{0}:{1}@{2}".format(
-            source, comment.comment_id, revision[:16]
-        )
-        canonical = canonical_json_bytes(parsed.canonical()).decode("utf-8")
-        self._conn.execute(
-            "INSERT INTO feedback_events(event_id, source, comment_id,"
-            " revision_digest, run_id, finding_id, kind, severity, reason,"
-            " path, line, evidence, author_id, created_at, collected_at,"
-            " content_digest, canonical_json)"
-            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (
-                event_id,
-                source,
-                comment.comment_id,
-                revision,
-                parsed.run_id,
-                parsed.finding_id,
-                parsed.kind,
-                parsed.severity,
-                parsed.reason,
-                parsed.path,
-                parsed.line,
-                parsed.evidence,
-                comment.author_id,
-                comment.created_at[:64],
-                at,
-                parsed.content_digest,
-                canonical,
-            ),
-        )
-        self._conn.execute(
-            "INSERT INTO source_references(event_id, server, project,"
-            " pr_number, internal_request_id, comment_id)"
-            " VALUES(?,?,?,?,?,?)",
-            (
-                event_id,
-                server,
-                project,
-                pr_number,
-                comment.internal_request_id[:64],
-                comment.comment_id,
-            ),
-        )
-        if parsed.kind == "missed":
+            changed = self._observe_transition_locked(
+                comment, source=source, server=server, project=project,
+                pr_number=pr_number, state="invalid", revision=revision,
+                event_id=None, code=invalid_code, at=at,
+                previous=previous,
+            )
+            if changed:
+                if previous_state == "valid":
+                    counts["edited"] += 1
+                self._audit_locked(at, source, server, project,
+                                   pr_number, comment, "rejected",
+                                   invalid_code)
+            return
+        # Valid feedback. The revision row is stored once per scope;
+        # editing back to an earlier revision (A->B->A) or restoring
+        # after invalid/deleted appends a new transition pointing at
+        # the existing revision instead of being swallowed as a
+        # duplicate of history.
+        existing = self._conn.execute(
+            "SELECT * FROM feedback_events WHERE source=? AND server=?"
+            " AND project=? AND pr_number=? AND comment_id=?"
+            " AND revision_digest=?",
+            (source, server, project, pr_number, comment.comment_id,
+             revision),
+        ).fetchone()
+        if existing is not None:
+            event_id = existing["event_id"]
+        else:
+            scope_digest = hashlib.sha256(
+                canonical_json_bytes(
+                    [source, server, project, pr_number,
+                     comment.comment_id]
+                )
+            ).hexdigest()
+            event_id = "{0}:{1}@{2}".format(
+                source, scope_digest[:16], revision[:16]
+            )
+            canonical = canonical_json_bytes(
+                parsed.canonical()
+            ).decode("utf-8")
             self._conn.execute(
-                "INSERT OR IGNORE INTO missed_findings(event_id, run_id,"
-                " author_id, path, line, evidence, reason, content_digest)"
-                " VALUES(?,?,?,?,?,?,?,?)",
+                "INSERT INTO feedback_events(event_id, source, server,"
+                " project, pr_number, comment_id, revision_digest,"
+                " run_id, finding_id, kind, severity, reason, path,"
+                " line, evidence, author_id, created_at, collected_at,"
+                " content_digest, canonical_json)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     event_id,
+                    source,
+                    server,
+                    project,
+                    pr_number,
+                    comment.comment_id,
+                    revision,
                     parsed.run_id,
-                    comment.author_id,
+                    parsed.finding_id,
+                    parsed.kind,
+                    parsed.severity,
+                    parsed.reason,
                     parsed.path,
                     parsed.line,
                     parsed.evidence,
-                    parsed.reason,
+                    comment.author_id,
+                    comment.created_at[:64],
+                    at,
                     parsed.content_digest,
+                    canonical,
                 ),
             )
-        if existing:
-            # Edit: previous revisions stay in history, superseded by
-            # this append-only revision; never a silent rewrite.
-            for row in existing:
-                self._conn.execute(
-                    "INSERT OR IGNORE INTO event_supersessions(old_event_id,"
-                    " new_event_id, reason, observed_at) VALUES(?,?,?,?)",
-                    (row["event_id"], event_id, "edited", at),
-                )
-                self._conn.execute(
-                    "DELETE FROM missed_findings WHERE event_id=?",
-                    (row["event_id"],),
-                )
+            self._conn.execute(
+                "INSERT INTO source_references(event_id, server, project,"
+                " pr_number, internal_request_id, comment_id)"
+                " VALUES(?,?,?,?,?,?)",
+                (
+                    event_id,
+                    server,
+                    project,
+                    pr_number,
+                    comment.internal_request_id[:64],
+                    comment.comment_id,
+                ),
+            )
+        changed = self._observe_transition_locked(
+            comment, source=source, server=server, project=project,
+            pr_number=pr_number, state="valid", revision=revision,
+            event_id=event_id, code="", at=at, previous=previous,
+        )
+        if not changed:
+            counts["duplicates"] += 1
+            return
+        if previous_state == "deleted" and (
+            previous["revision_digest"] == revision
+        ):
+            # Reappearance of the exact deleted revision: restore.
+            counts["duplicates"] += 1
+            self._audit_locked(at, source, server, project, pr_number,
+                               comment, "restored")
+            return
+        if previous_state == "valid":
             counts["edited"] += 1
             self._audit_locked(at, source, server, project, pr_number,
                                comment, "edited")
@@ -1112,77 +1478,62 @@ class FeedbackStore(object):
     def _observe_deletions_locked(self, present_ids, *, server, project,
                                   pr_number, at):
         rows = self._conn.execute(
-            "SELECT e.event_id, e.comment_id, e.author_id"
-            " FROM feedback_events e"
-            " JOIN source_references r ON r.event_id=e.event_id"
-            " WHERE e.source='onedev' AND r.server=? AND r.project=?"
-            " AND r.pr_number=?",
+            "SELECT t.* FROM comment_transitions t"
+            " WHERE t.source='onedev' AND t.server=? AND t.project=?"
+            " AND t.pr_number=? AND t.id = ("
+            "  SELECT MAX(t2.id) FROM comment_transitions t2"
+            "  WHERE t2.source=t.source AND t2.server=t.server"
+            "  AND t2.project=t.project AND t2.pr_number=t.pr_number"
+            "  AND t2.comment_id=t.comment_id)",
             (server, project, pr_number),
         ).fetchall()
         deleted = 0
         for row in rows:
             if row["comment_id"] in present_ids:
                 continue
-            already = self._conn.execute(
-                "SELECT 1 FROM event_supersessions WHERE old_event_id=?"
-                " AND reason IN ('deleted','edited')",
-                (row["event_id"],),
-            ).fetchone()
-            restored = self._conn.execute(
-                "SELECT 1 FROM event_supersessions WHERE old_event_id=?"
-                " AND reason='restored'",
-                (row["event_id"],),
-            ).fetchone()
-            if already is not None and restored is None:
+            if row["state"] == "deleted":
                 continue
-            if already is not None and restored is not None:
-                # Deleted again after a restore: record a fresh audit;
-                # the original tombstone already excludes it once the
-                # restore is itself superseded by this observation.
-                self._conn.execute(
-                    "DELETE FROM event_supersessions WHERE old_event_id=?"
-                    " AND reason='restored'",
-                    (row["event_id"],),
-                )
-            else:
-                self._conn.execute(
-                    "INSERT OR IGNORE INTO event_supersessions(old_event_id,"
-                    " new_event_id, reason, observed_at) VALUES(?,?,?,?)",
-                    (row["event_id"], "", "deleted", at),
-                )
-            deleted += 1
-            self._audit_locked(
-                at, "onedev", server, project, pr_number,
-                CommentRecord(
-                    comment_id=row["comment_id"],
-                    author_id=row["author_id"],
-                    content="",
-                ),
-                "deleted",
+            comment = CommentRecord(
+                comment_id=row["comment_id"],
+                author_id=row["author_id"],
+                content="",
             )
-            self._conn.execute(
-                "DELETE FROM missed_findings WHERE event_id=?",
-                (row["event_id"],),
+            self._insert_transition_locked(
+                ("onedev", server, project, pr_number,
+                 row["comment_id"], row["author_id"]),
+                "deleted", row["revision_digest"], None, "", at,
+            )
+            if row["state"] == "valid":
+                deleted += 1
+            self._audit_locked(
+                at, "onedev", server, project, pr_number, comment,
+                "deleted",
             )
         return deleted
 
     # -- derived state / stats / retention --------------------------------
 
     def _active_events(self, run_id=None):
+        """Revision rows whose comment's latest transition is valid.
+
+        Ordered by transition (observation) order, so an author's
+        latest stance and A->B->A edits derive correctly.
+        """
         query = (
-            "SELECT e.* FROM feedback_events e WHERE NOT EXISTS ("
-            " SELECT 1 FROM event_supersessions s"
-            " WHERE s.old_event_id=e.event_id"
-            " AND s.reason IN ('edited','deleted')"
-            " AND NOT EXISTS (SELECT 1 FROM event_supersessions r"
-            "  WHERE r.old_event_id=e.event_id AND r.reason='restored')"
-            ")"
+            "SELECT e.* FROM feedback_events e"
+            " JOIN comment_transitions t ON t.event_id=e.event_id"
+            " AND t.state='valid'"
+            " WHERE t.id = ("
+            "  SELECT MAX(t2.id) FROM comment_transitions t2"
+            "  WHERE t2.source=e.source AND t2.server=e.server"
+            "  AND t2.project=e.project AND t2.pr_number=e.pr_number"
+            "  AND t2.comment_id=e.comment_id)"
         )
         params = ()  # type: Tuple[Any, ...]
         if run_id is not None:
             query += " AND e.run_id=?"
             params = (run_id,)
-        query += " ORDER BY e.rowid"
+        query += " ORDER BY t.id"
         return self._conn.execute(query, params).fetchall()
 
     def state_for(self, run_id, finding_id):
@@ -1207,9 +1558,9 @@ class FeedbackStore(object):
                 FeedbackEvent(
                     parsed=parsed,
                     author_id=row["author_id"],
-                    comment_id="{0}@{1}".format(
-                        row["comment_id"], row["revision_digest"][:16]
-                    ),
+                    # Scoped event identity: same comment ID on
+                    # another server/source can never alias here.
+                    comment_id=row["event_id"],
                     created_at=row["created_at"],
                     source=row["source"],
                 )
@@ -1270,8 +1621,8 @@ class FeedbackStore(object):
             "missed_findings": count(
                 "SELECT COUNT(*) FROM missed_findings"
             ),
-            "supersessions": count(
-                "SELECT COUNT(*) FROM event_supersessions"
+            "comment_transitions": count(
+                "SELECT COUNT(*) FROM comment_transitions"
             ),
             "collection_runs": count(
                 "SELECT COUNT(*) FROM collection_runs"

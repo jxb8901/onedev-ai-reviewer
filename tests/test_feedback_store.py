@@ -296,6 +296,346 @@ class IngestTests(StoreTestCase):
         self.assertIsNotNone(self.store.get_run(self.run_id))
 
 
+class ScopedIdentityAndTransitionTests(StoreTestCase):
+    """Review P1 regressions: scoped identity, transitions, overlap."""
+
+    def state(self):
+        return self.store.state_for(
+            self.run_id, self.finding_id
+        ).status
+
+    def test_same_comment_id_on_two_servers_is_independent(self):
+        other_server = "https://onedev2.example.invalid"
+        other = make_record(
+            make_report(run_id="other-server-nonce", server_id=other_server)
+        )
+        self.store.register_run(other)
+        other_finding = other.findings[0].finding_id
+        first = self.ingest([self.comment(123, 11, "confirmed")])
+        self.assertEqual(first.accepted, 1)
+        # Same numeric comment ID and a different author on another
+        # server: not an edit, duplicate or author_changed collision.
+        second = self.ingest(
+            [
+                CommentRecord(
+                    "123",
+                    "12",
+                    "/oar-feedback {0} {1} false-positive\n"
+                    "Reason: other server.".format(
+                        other.run_id, other_finding
+                    ),
+                )
+            ],
+            server=other_server,
+        )
+        self.assertEqual(second.accepted, 1)
+        self.assertEqual(second.rejected_malformed, 0)
+        self.assertEqual(self.state(), "confirmed")
+        self.assertEqual(
+            self.store.state_for(other.run_id, other_finding).status,
+            "false-positive",
+        )
+        # Editing the other server's comment leaves this one active.
+        self.ingest(
+            [
+                CommentRecord(
+                    "123",
+                    "12",
+                    "/oar-feedback {0} {1} partial\n"
+                    "Reason: narrowed.".format(other.run_id, other_finding),
+                )
+            ],
+            server=other_server,
+        )
+        self.assertEqual(self.state(), "confirmed")
+        self.assertEqual(
+            self.store.state_for(other.run_id, other_finding).status,
+            "partial",
+        )
+        self.assertEqual(self.store.stats()["active_feedback_events"], 2)
+        # A local import of the same comment ID is its own namespace.
+        imported = self.ingest(
+            [self.comment(123, 11, "confirmed")],
+            source="local-import",
+            allowlist=None,
+            complete_listing=False,
+        )
+        self.assertEqual(imported.accepted, 1)
+        self.assertEqual(self.state(), "confirmed")
+
+    def test_edit_back_to_earlier_revision_reactivates_it(self):
+        confirmed = self.comment(1, 11, "confirmed")
+        partial = CommentRecord(
+            "1",
+            "11",
+            "/oar-feedback {0} {1} partial\nReason: one branch.".format(
+                self.run_id, self.finding_id
+            ),
+        )
+        self.ingest([confirmed])
+        self.ingest([partial])
+        self.assertEqual(self.state(), "partial")
+        result = self.ingest([confirmed])
+        self.assertEqual(result.edited, 1)
+        self.assertEqual(self.state(), "confirmed")
+        stats = self.store.stats()
+        # Two distinct revisions, three append-only transitions.
+        self.assertEqual(stats["feedback_events"], 2)
+        self.assertEqual(stats["comment_transitions"], 3)
+        self.assertEqual(stats["active_feedback_events"], 1)
+
+    def test_edit_away_to_non_feedback_and_invalid_deactivates(self):
+        confirmed = self.comment(1, 11, "confirmed")
+        self.ingest([confirmed])
+        self.assertEqual(self.state(), "confirmed")
+        ordinary = CommentRecord("1", "11", "ordinary discussion now")
+        result = self.ingest([ordinary])
+        self.assertEqual(result.ignored_non_feedback, 1)
+        self.assertEqual(result.edited, 1)
+        self.assertEqual(self.state(), "unreviewed")
+        self.assertEqual(
+            self.store.stats()["active_feedback_events"], 0
+        )
+        self.ingest([confirmed])
+        self.assertEqual(self.state(), "confirmed")
+        bogus = CommentRecord("1", "11", "/oar-feedback bogus")
+        result = self.ingest([bogus])
+        self.assertEqual(result.rejected_malformed, 1)
+        self.assertEqual(self.state(), "unreviewed")
+        # Exact re-observation of the invalid state adds no history.
+        before = self.store.stats()
+        self.ingest([bogus])
+        after = self.store.stats()
+        self.assertEqual(
+            after["comment_transitions"], before["comment_transitions"]
+        )
+        self.assertEqual(after["audit_rows"], before["audit_rows"])
+        self.ingest([confirmed])
+        self.assertEqual(self.state(), "confirmed")
+        unknown = CommentRecord(
+            "1",
+            "11",
+            "/oar-feedback R{0} {1} confirmed".format(
+                "0" * 24, self.finding_id
+            ),
+        )
+        result = self.ingest([unknown])
+        self.assertEqual(result.rejected_unknown, 1)
+        self.assertEqual(self.state(), "unreviewed")
+        # History is retained throughout, never rewritten.
+        self.assertEqual(self.store.stats()["feedback_events"], 1)
+
+    def test_delete_and_restore_after_edit(self):
+        confirmed = self.comment(1, 11, "confirmed")
+        partial = CommentRecord(
+            "1",
+            "11",
+            "/oar-feedback {0} {1} partial\nReason: one branch.".format(
+                self.run_id, self.finding_id
+            ),
+        )
+        self.ingest([confirmed])
+        self.ingest([partial])
+        deleted = self.ingest([])
+        self.assertEqual(deleted.deleted, 1)
+        self.assertEqual(self.state(), "unreviewed")
+        restored = self.ingest([partial])
+        self.assertEqual(restored.duplicates, 1)
+        self.assertEqual(self.state(), "partial")
+        self.ingest([])
+        self.assertEqual(self.state(), "unreviewed")
+        self.ingest([confirmed])
+        self.assertEqual(self.state(), "confirmed")
+        self.assertEqual(self.store.stats()["feedback_events"], 2)
+
+    def test_allowlist_removal_deactivates_until_restored(self):
+        confirmed = self.comment(1, 11, "confirmed")
+        self.ingest([confirmed])
+        result = self.ingest([confirmed], allowlist=("12",))
+        self.assertEqual(result.rejected_unauthorized, 1)
+        self.assertEqual(self.state(), "unreviewed")
+        self.ingest([confirmed])
+        self.assertEqual(self.state(), "confirmed")
+
+    def test_missed_finding_edit_away_and_back(self):
+        missed = CommentRecord(
+            "5",
+            "11",
+            "/oar-feedback {0} missed\nPath: app.py:9\n"
+            "Evidence: map entry created here.\n"
+            "Reason: not cleaned on timeout.".format(self.run_id),
+        )
+        self.ingest([missed])
+        self.assertEqual(self.store.stats()["missed_findings"], 1)
+        self.ingest([CommentRecord("5", "11", "never mind")])
+        self.assertEqual(self.store.stats()["missed_findings"], 0)
+        self.ingest([missed])
+        self.assertEqual(self.store.stats()["missed_findings"], 1)
+
+    def test_known_comment_beyond_overlap_is_reconciled(self):
+        ordinary = [
+            CommentRecord(str(cid), "11", "discussion {0}".format(cid))
+            for cid in range(2, 21)
+        ]
+        self.ingest([self.comment(1, 11, "confirmed")] + ordinary)
+        self.assertEqual(self.store.checkpoint(SERVER, PROJECT, 7), "20")
+        # Partial listing, overlap of 2: the known feedback comment
+        # far behind the checkpoint is still reconciled when edited.
+        edited = CommentRecord(
+            "1",
+            "11",
+            "/oar-feedback {0} {1} false-positive\n"
+            "Reason: upstream owns it.".format(
+                self.run_id, self.finding_id
+            ),
+        )
+        result = self.ingest(
+            [edited] + ordinary + [CommentRecord("21", "11", "new")],
+            complete_listing=False,
+            overlap_comments=2,
+        )
+        self.assertGreater(result.skipped_before_overlap, 0)
+        self.assertEqual(self.state(), "false-positive")
+        # Removal of that old feedback is likewise observed.
+        self.ingest(
+            [CommentRecord("1", "11", "withdrawn as ordinary text")]
+            + ordinary
+            + [CommentRecord("21", "11", "new")],
+            complete_listing=False,
+            overlap_comments=2,
+        )
+        self.assertEqual(self.state(), "unreviewed")
+
+    def test_complete_listing_reconciles_old_unknown_comment(self):
+        ordinary = [
+            CommentRecord(str(cid), "11", "discussion {0}".format(cid))
+            for cid in range(1, 21)
+        ]
+        self.ingest(ordinary)
+        self.assertEqual(self.store.checkpoint(SERVER, PROJECT, 7), "20")
+        # The oldest ordinary comment is edited into feedback; a
+        # complete listing (live sync) observes it regardless of
+        # the overlap window.
+        listing = [self.comment(1, 11, "confirmed")] + ordinary[1:]
+        result = self.ingest(listing, overlap_comments=2)
+        self.assertEqual(result.skipped_before_overlap, 0)
+        self.assertEqual(result.accepted, 1)
+        self.assertEqual(self.state(), "confirmed")
+
+    def test_schema_v1_store_migrates_to_scoped_transitions(self):
+        path = Path(self.tmp.name) / "v1.sqlite3"
+        content = "/oar-feedback {0} {1} confirmed".format(
+            self.run_id, self.finding_id
+        )
+        revision = hashlib.sha256(content.encode("utf-8")).hexdigest()
+        conn = sqlite3.connect(str(path))
+        conn.executescript(
+            """
+            CREATE TABLE review_runs (
+                run_id TEXT PRIMARY KEY, server TEXT NOT NULL,
+                project TEXT NOT NULL, pr_number INTEGER NOT NULL,
+                binding_json TEXT NOT NULL, binding_digest TEXT NOT NULL,
+                publication_outcome TEXT NOT NULL DEFAULT '',
+                publication_marker TEXT NOT NULL DEFAULT '',
+                publish_receipt_id TEXT NOT NULL DEFAULT '',
+                registered_at TEXT NOT NULL,
+                registration_source TEXT NOT NULL);
+            CREATE TABLE findings (
+                run_id TEXT NOT NULL, finding_id TEXT NOT NULL,
+                canonical_json TEXT NOT NULL, digest TEXT NOT NULL,
+                PRIMARY KEY (run_id, finding_id));
+            CREATE TABLE feedback_events (
+                event_id TEXT PRIMARY KEY, source TEXT NOT NULL,
+                comment_id TEXT NOT NULL, revision_digest TEXT NOT NULL,
+                run_id TEXT NOT NULL, finding_id TEXT NOT NULL DEFAULT '',
+                kind TEXT NOT NULL, severity TEXT NOT NULL DEFAULT '',
+                reason TEXT NOT NULL DEFAULT '',
+                path TEXT NOT NULL DEFAULT '', line INTEGER,
+                evidence TEXT NOT NULL DEFAULT '',
+                author_id TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT '',
+                collected_at TEXT NOT NULL,
+                content_digest TEXT NOT NULL,
+                canonical_json TEXT NOT NULL,
+                UNIQUE (source, comment_id, revision_digest));
+            CREATE TABLE missed_findings (
+                event_id TEXT PRIMARY KEY, run_id TEXT NOT NULL,
+                author_id TEXT NOT NULL, path TEXT NOT NULL,
+                line INTEGER, evidence TEXT NOT NULL,
+                reason TEXT NOT NULL, content_digest TEXT NOT NULL,
+                UNIQUE (run_id, author_id, content_digest));
+            CREATE TABLE source_references (
+                event_id TEXT PRIMARY KEY, server TEXT NOT NULL,
+                project TEXT NOT NULL, pr_number INTEGER NOT NULL,
+                internal_request_id TEXT NOT NULL DEFAULT '',
+                comment_id TEXT NOT NULL);
+            CREATE TABLE event_supersessions (
+                old_event_id TEXT NOT NULL,
+                new_event_id TEXT NOT NULL DEFAULT '',
+                reason TEXT NOT NULL, observed_at TEXT NOT NULL,
+                PRIMARY KEY (old_event_id, reason));
+            PRAGMA user_version=1;
+            """
+        )
+        conn.execute(
+            "INSERT INTO review_runs VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                self.run_id, SERVER, PROJECT, 7,
+                self.record.binding_json, "d" * 64, "summary_only",
+                "marker-1", "42", "2026-12-25T00:00:00Z", "live-review",
+            ),
+        )
+        original = self.record.findings[0]
+        conn.execute(
+            "INSERT INTO findings VALUES(?,?,?,?)",
+            (self.run_id, original.finding_id,
+             original.canonical_json, original.digest),
+        )
+        conn.execute(
+            "INSERT INTO feedback_events VALUES"
+            "(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                "onedev:1@" + revision[:16], "onedev", "1", revision,
+                self.run_id, self.finding_id, "confirmed", "", "", "",
+                None, "", "11", "", "2026-12-25T00:00:00Z", "e" * 64,
+                "{}",
+            ),
+        )
+        conn.execute(
+            "INSERT INTO source_references VALUES(?,?,?,?,?,?)",
+            ("onedev:1@" + revision[:16], SERVER, PROJECT, 7, "70", "1"),
+        )
+        conn.execute(
+            "INSERT INTO event_supersessions VALUES(?,?,?,?)",
+            ("onedev:1@" + revision[:16], "", "deleted",
+             "2026-12-25T01:00:00Z"),
+        )
+        conn.commit()
+        conn.close()
+        with FeedbackStore(path) as migrated:
+            stats = migrated.stats()
+            self.assertEqual(stats["schema_version"], 2)
+            self.assertEqual(stats["comment_transitions"], 2)
+            self.assertEqual(stats["active_feedback_events"], 0)
+            self.assertEqual(
+                migrated.state_for(self.run_id, self.finding_id).status,
+                "unreviewed",
+            )
+            # Reappearance restores the migrated revision in scope.
+            result = migrated.ingest_comments(
+                [self.comment(1, 11, "confirmed")],
+                source="onedev", server=SERVER, project=PROJECT,
+                pr_number=7, allowlist=("11", "12"),
+                complete_listing=True,
+            )
+            self.assertEqual(result.duplicates, 1)
+            self.assertEqual(
+                migrated.state_for(self.run_id, self.finding_id).status,
+                "confirmed",
+            )
+            self.assertEqual(migrated.stats()["feedback_events"], 1)
+
+
 class FakeClient(object):
     def __init__(self, pages):
         self.pages = pages

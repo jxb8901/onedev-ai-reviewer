@@ -31,9 +31,13 @@ trusted config records it for the exact server/version.
   `userId`, never display name or comment claims), bounded
   validated pagination (non-advancing/duplicate pages and
   unverifiable authors fail closed, never silent truncation),
-  incremental checkpoint with overlap, duplicate-safe
-  idempotency, edits as append-only superseding revisions,
-  deletions as tombstones (restore on reappearance),
+  incremental checkpoint (complete listings reconciled in full;
+  overlap bounds partial listings only and never skips a known
+  feedback comment), duplicate-safe idempotency, comment identity
+  scoped by source/server/project/PR so identical comment IDs on
+  different servers never collide, edits/edit-aways/deletions/
+  restores as append-only state transitions (schema v2, v1 stores
+  migrated; only the latest transition is active),
   revocations/conflicts auditable, never silent
   last-writer-wins. Per-comment unauthorized/malformed/
   unknown/stale rejections are audited without storing content.

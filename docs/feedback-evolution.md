@@ -98,8 +98,17 @@ disposition. Missed findings deduplicate per author/content.
 `src/oar/feedback_store.py` (ADR-023) persists the #80 binding and
 canonical finding JSON unchanged in a local stdlib SQLite store:
 `review_runs`, `findings`, `feedback_events`, `missed_findings`,
-`source_references`, `event_supersessions`, `sync_checkpoints`,
-`collection_runs` and `collection_audit`. The store file is
+`source_references`, `comment_transitions`, `sync_checkpoints`,
+`collection_runs` and `collection_audit` (schema v2; a v1 store is
+migrated in place). Comment identity is scoped by (source, canonical
+server, project, PR, comment ID), so the same numeric comment ID on
+two servers -- or in a local import -- can never collide. Distinct
+content revisions are stored once; every observed state change
+(valid, invalid, non-feedback, unauthorized, deleted) is an
+append-only transition, and only a comment's latest transition can
+be active for derived state and stats. Editing back to an earlier
+revision reactivates it, and editing feedback away into ordinary,
+malformed or unknown text deactivates it without rewriting history. The store file is
 owner-only (`0600`), separate from per-PR JSON and approved
 knowledge/skill roots (both enforced), with schema migration
 (future/corrupt stores refused), a configured size bound enforced
@@ -125,12 +134,15 @@ ID, author ID and edit/delete observability. The collector
 validates bounded pagination (duplicate/non-advancing pages,
 unverifiable authors and bound overflow are incomplete, never
 silently truncated), then ingests one transaction per batch
-including the incremental checkpoint: re-sync reprocesses an
-overlap window behind the checkpoint idempotently, edits arrive
-as append-only superseding revisions, deletions as tombstones
-(restored if the comment reappears), and
+including the incremental checkpoint. Live sync collects a
+complete listing, which is reconciled in full: an edit anywhere,
+however far behind the checkpoint, is observed (the configured
+overlap window only bounds partial listings, and even there an
+already-known feedback comment is always reconciled). Edits,
+edit-aways, deletions and restores are append-only transitions;
 unauthorized/malformed/unknown/stale comments are audited without
-storing their content. Crash/restart therefore commits a whole
+storing their content, and removing an author from the allowlist
+deactivates their feedback on the next sync until restored. Crash/restart therefore commits a whole
 batch or none of it. Published/ambiguous live runs register
 identity, originals and publication outcome automatically when
 feedback is enabled; registration/sync failure is a visible local
