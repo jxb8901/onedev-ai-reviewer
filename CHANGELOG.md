@@ -4,6 +4,17 @@ All notable changes to OneDev AI Reviewer (OAR) are documented here.
 Public entries describe synthetic/mock capabilities only; live OneDev and
 gateway contracts remain unverified until internal probes succeed.
 
+## [0.2.0] — V0.2.0 formal release
+
+Maintainer manual acceptance of the 0.2.0-rc2 candidate passed and
+formal release was approved on 2026-12-25 (#51, epic #47). This is an
+identity-only bump from the accepted rc2 tree: VERSION, runtime
+`__version__`, changelog, README status, acceptance index and the
+[0.2.0 identity guide](docs/acceptance/0.2.0.md) are aligned to
+0.2.0, with no runtime behavior changes. Custom publication
+templates (#37, secondary/deferred) and the optional benchmark
+harness (#53, P4 non-gating) are not included and remain open.
+
 ## [0.2.0-rc2] — V0.2.0 release candidate 2
 
 Issues #74/#75/#76/#77/#79 in one PR (RC1 acceptance blockers under #51;
