@@ -154,9 +154,10 @@ deadline, so timeouts cannot accumulate past the caller's bound.
 The adapter performs only local object reads (`rev-parse`,
 `merge-base`, `ls-tree`, `cat-file`) and starts no network operation,
 so the #74 TLS policy is neither needed nor bypassed. No LLM or
-tool-controller wiring exists yet; that is #87/#88.
+#87 registers the bounded tools and #88 wires them into live review
+behind trusted opt-in policy (see below).
 
-## Bounded source tools (#87, 0.3.0.dev3)
+## Bounded source tools and source-aware review (#87/#88, 0.3.0.dev3/dev5)
 
 `oar.source_tools.build_source_tool_registry` registers
 `get_file_content`, `list_files` and `search_code` on the shared
@@ -167,4 +168,9 @@ budget is exceeded only complete records are returned and the result
 is explicitly truncated. Search reads blobs by full object id under
 the context file-size limit and the trusted entry/byte scan budgets.
 See [source-tools.md](source-tools.md) for exact contracts, bounds
-and truncation/omission semantics. Live-review wiring is #88.
+and truncation/omission semantics. #88 wires the tools into live
+review only when trusted `review.source_tools` / profile
+`source_tools` policy enables them (disabled by default) under
+explicit json/native with verified live capability; the immutable
+context is constructed from the verified review identity and any
+mismatch fails closed before LLM calls or writes.

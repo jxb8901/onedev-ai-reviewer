@@ -2197,6 +2197,10 @@ def _run_synthetic_review(args: argparse.Namespace) -> int:
             getattr(config, "review", None), "recovery", None
         ),
         profile_id=settings.profile_id or "",
+        # #88: synthetic mock has no immutable Git source context;
+        # an enabled trusted policy therefore fails closed in the
+        # engine instead of being silently ignored.
+        source_tools=settings.source_tools,
     )
     report = engine.run(review, model=selected.alias, publish=False)
     _emit_review_side_channel(
@@ -2317,6 +2321,7 @@ def _run_live_review(args: argparse.Namespace) -> int:
             on_reasoning=_reasoning_display_callback(args, known_secrets),
             tool_protocol=settings.tool_protocol,
             profile_id=settings.profile_id or "",
+            source_tools=settings.source_tools,
         )
     except LiveReviewError as exc:
         stage = getattr(exc, "stage", "live_review")

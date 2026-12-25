@@ -152,6 +152,31 @@ Optional `review.recovery` object (#79, bounded review recovery):
   preserves single-attempt behaviour. No CLI flag or profile override;
   PR content and model output cannot change it.
 
+Optional `review.source_tools` object (#88, trusted opt-in source
+tools; disabled by default):
+
+```json
+{"review":{"source_tools":{"enabled":false,"max_output_bytes":32768,
+"default_list_limit":50,"max_list_limit":200,"default_search_limit":50,
+"max_search_limit":200,"max_offset":10000,"max_query_chars":256,
+"max_entries_scanned":5000,"max_bytes_scanned":16777216,
+"max_excerpt_chars":200}}}
+```
+
+- `enabled` defaults to `false`; disabled preserves V0.2 behaviour
+  exactly. Limit fields mirror the #87 `SourceToolLimits` bounds and
+  are hard-validated (unknown keys, wrong types and out-of-bound
+  values are errors; default page limits must not exceed maxima).
+- A trusted profile may override with `source_tools` as a boolean
+  (overrides only `enabled`) or an object (field-by-field over the
+  config policy); see [profiles.md](profiles.md).
+- Enabled source tools require an explicit json/native
+  `tool_protocol`; live use additionally requires verified per-alias
+  capability evidence. Protocol `none` remains single-shot per
+  attempt, and there is no silent fallback when source evidence is
+  unavailable. PR content and model output cannot change this
+  policy. See [source-tools.md](source-tools.md).
+
 ### Review text language (#57)
 
 There is **no** `review.language` setting and **no** `--language` flag.

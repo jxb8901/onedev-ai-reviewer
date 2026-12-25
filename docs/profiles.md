@@ -109,6 +109,15 @@ Default `none` keeps review single-shot. Live `json` or `native`
 requires verified #30 evidence for the resolved alias. The controller
 never switches protocols.
 
+`source_tools` (#88) is an optional trusted opt-in override: a boolean
+(overrides only `enabled`, inheriting config limits) or an object with
+the same fields as `review.source_tools` (field-by-field over the
+config policy). It is disabled by default. Enabling it requires
+`tool_protocol` `json` or `native` (live use also requires verified
+capability evidence); enabled with `none` is a hard profile error and
+source tools are never silently dropped. See
+[source-tools.md](source-tools.md).
+
 CLI `--knowledge-root` / `--knowledge-mandatory` /
 `--knowledge-optional` and `--skill-root` / `--skill-mandatory` /
 `--skill-optional` remain explicit overrides above the profile.

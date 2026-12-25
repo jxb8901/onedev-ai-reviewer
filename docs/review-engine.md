@@ -51,13 +51,23 @@ until #13. Public examples stay synthetic.
    instruction. Stderr discloses `review_text: zh-TW Chinese only`.
    Default review stays single-shot with protocol `none`. When a
    trusted profile explicitly selects `json` or `native`, the shared
-   controller may retrieve optional skills by catalog ID. There is no
-   memory, no agent loop, and no translation call. Elapsed review time on the published comment is measured
+   controller may retrieve optional skills by catalog ID. When trusted
+   `review.source_tools` / profile `source_tools` policy additionally
+   enables source tools (#88, disabled by default), the same
+   controller offers `get_file_content` / `list_files` / `search_code`
+   over the fixed old merge-base / new source commits after the
+   complete diff and mandatory context; enabled-but-unavailable source
+   evidence fails closed with no silent fallback. There is no memory,
+   no agent loop, and no translation call. Elapsed review time on the published comment is measured
    from review start to result ready, excluding publication.
 4. Call the injected `LLMClient` through the shared tool
    controller (#54). Default protocol is `none`: one completion and
    no tools. Explicit json/native may offer `get_skill` /
-   `get_reference`. Live json/native still requires #30 evidence.
+   `get_reference`, plus the #88 source tools when trusted policy
+   enables them. Live json/native still requires #30 evidence.
+   Cumulative #79 budgets are shared across skill/source calls and
+   recovery attempts; attempt-local delivered evidence resets on
+   retry and undelivered evidence is never manifested or reused.
    The engine
    validates the response contract itself (an injected client
    returning a response object directly cannot bypass OAR-03
@@ -77,7 +87,14 @@ until #13. Public examples stay synthetic.
    coverage or invalid findings can never yield `COMPLETED`/`NO_FINDINGS`
    or publish. Optional finding `rule_ids` must match rule content
    actually supplied in that run (#52). Catalog-only or budget-omitted
-   rules cannot be cited. Generic findings are not force-mapped.
+   rules cannot be cited. Optional finding `source_refs` (#88, at most
+   8) must match actually delivered citable source evidence exactly
+   (side/full commit/path/range/digest); denied, absent, undelivered
+   or invented refs fail validation with zero writes. Related
+   unchanged source supports rationale only and never becomes the
+   finding location or inline anchor; missing optional evidence is a
+   #75 limitation (count only in publication). Generic findings are
+   not force-mapped.
    Optional `knowledge_suggestions` (#49) may accompany findings on the
    same completion. Targets must be approved skill or reference IDs.
    Invalid optional suggestions are isolated with sanitized rejection

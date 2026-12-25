@@ -89,6 +89,9 @@ _MARKDOWN = {
     "location_unlinked": "{location}（無法建立已驗證連結：{reason}）",
     "location_unverified_link": "{link}（來源推導連結，尚未實機驗證）",
     "rule_refs_label": "**規則引用：** {rules}",
+    # #88: verified related-source citations support rationale only;
+    # they are not the finding location or inline anchor.
+    "source_refs_label": "**相關來源證據（已驗證）：** {refs}",
     "recommendation_label": "**問題及建議：**",
     "no_summary": "（未記錄摘要）",
     "no_findings": "針對所審閱的差異未報告發現項。",

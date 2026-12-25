@@ -8,7 +8,9 @@ recovery may restart the whole attempt; see
 select `json` or `native`; the controller never switches protocols.
 Live json/native still requires verified per-alias #30 evidence.
 Unknown or unsupported evidence leaves live multi-turn blocked. Source
-tools are V0.3. Debug telemetry (#56) records controller calls.
+tools (#87) are wired into live review in #88 behind trusted opt-in
+policy through this same controller. Debug telemetry (#56) records
+controller calls.
 
 ## Scope
 
@@ -50,7 +52,16 @@ they are not silently truncated.
 
 The production review registry offers `get_skill` and `get_reference`
 when skills are configured and an explicit json/native protocol is
-selected. Arguments are catalog IDs only.
+selected. Arguments are catalog IDs only. When trusted
+`review.source_tools` / profile `source_tools` policy enables source
+tools (#88, disabled by default), the same registry additionally
+offers `get_file_content`, `list_files` and `search_code` over the
+immutable old merge-base / new source context; there is no separate
+agent or selector, and enabled source tools with protocol `none` or
+unverified live capability fail closed with no silent fallback.
+Delivered source evidence is staged per turn and committed to the
+source manifest only after a subsequent successful LLM completion,
+mirroring skill-supply delivery.
 
 ## Budgets
 
@@ -102,5 +113,7 @@ deferred.
 
 Synthetic tests cover native and JSON modes for `qwen` and `deepseek`,
 malformed/unknown/repeated calls, overflow, timeout, cancellation,
-redaction, no extra call when no tool is needed, and the preserved
-single-shot review path. These tests are not live gateway acceptance.
+redaction, no extra call when no tool is needed, the preserved
+single-shot review path, and #88 mixed skill+source round trips with
+cumulative budgets/recovery. These tests are not live gateway
+acceptance.

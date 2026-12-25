@@ -4,6 +4,51 @@ All notable changes to OneDev AI Reviewer (OAR) are documented here.
 Public entries describe synthetic/mock capabilities only; live OneDev and
 gateway contracts remain unverified until internal probes succeed.
 
+## [0.3.0.dev5] — V0.3.0 development delta 5
+
+Issue #88 (parent epic #85; related #40): integrate source-aware
+review, evidence validation and cumulative budgets on the `v0.3.0`
+integration branch. Merge order: #86 (`0.3.0.dev1`), #80
+(`0.3.0.dev2`), #87 (`0.3.0.dev3`), #81 (`0.3.0.dev4`), then this
+#88 delta (`0.3.0.dev5`); #89 integrated regression stacks on this
+delta and #90 human acceptance remains required. No live OneDev or
+gateway behaviour is claimed from synthetic tests.
+
+- Trusted opt-in policy: `review.source_tools` in config and a
+  boolean/object `source_tools` override in trusted profiles,
+  disabled by default so V0.2 behaviour is preserved exactly.
+  Enabled source tools require explicit json/native; live use still
+  requires verified per-alias capability evidence. Protocol `none`
+  remains single-shot per attempt, and enabled-but-unavailable
+  source evidence fails closed instead of silently falling back.
+- One shared controller: the complete verified diff, mandatory
+  instructions and skills are supplied first, then skill tools and
+  #87 source tools are offered through the existing #54/#55
+  controller (no separate agent/selector). Related classes, callers,
+  tests and config may be inspected only at the fixed old
+  merge-base / new source commits; full-repository review is never
+  claimed.
+- Cumulative budgets/recovery: #79 rounds, requests, input/output,
+  time, tool-result and serialized limits are shared across skill
+  and source calls and recovery attempts, with the final response
+  reserve retained. Attempt-local skill/source state resets on
+  retry; undelivered or failed-attempt evidence is never reused.
+- Evidence manifest/citations: only actually delivered evidence is
+  recorded (tool, side, full commit, path/range, digest, status and
+  truncation/exhaustiveness; no raw source). Finding `source_refs`
+  (at most 8) must match delivered citable evidence exactly;
+  denied/absent/undelivered/invented refs fail validation with zero
+  writes. Rule citations and changed-diff anchor safeguards are
+  unchanged: related unchanged source may support rationale in the
+  Traditional Chinese summary but never silently becomes the
+  finding location or inline PR anchor. Missing optional evidence
+  is a limitation (#75); incomplete required coverage remains
+  INCOMPLETE/UNDETERMINED with zero writes. Freshness, publication,
+  telemetry and canonical feedback identity are preserved, with
+  source refs bound into finding identity only when present.
+- Matching [delta acceptance guide](docs/acceptance/0.3.0.dev5.md).
+  This is not formal 0.3.0.
+
 ## [0.3.0.dev4] — V0.3.0 development delta 4
 
 Issue #81 (parent epic #85; related #40): authorized OneDev

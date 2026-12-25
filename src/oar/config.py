@@ -97,7 +97,39 @@ _INLINE_SERVER_MAX_CHARS = 512
 _INLINE_VERSION_RE = re.compile(
     r"^[0-9]+(\.[0-9]+){1,3}([.-][A-Za-z0-9._+-]+)?$"
 )
-_REVIEW_KEYS = frozenset({"instructions_file", "default_profile", "recovery"})
+_REVIEW_KEYS = frozenset(
+    {"instructions_file", "default_profile", "recovery", "source_tools"}
+)
+_SOURCE_TOOLS_KEYS = frozenset(
+    {
+        "enabled",
+        "max_output_bytes",
+        "default_list_limit",
+        "max_list_limit",
+        "default_search_limit",
+        "max_search_limit",
+        "max_offset",
+        "max_query_chars",
+        "max_entries_scanned",
+        "max_bytes_scanned",
+        "max_excerpt_chars",
+    }
+)
+# #88 source-tool bounds mirror oar.source_tools.SourceToolLimits
+# defaults/hard ceilings; config stays import-light and the limits
+# object re-validates on conversion, so drift fails closed.
+SOURCE_TOOLS_BOUNDS = {
+    "max_output_bytes": (32 * 1024, 512, 256 * 1024),
+    "default_list_limit": (50, 1, 500),
+    "max_list_limit": (200, 1, 500),
+    "default_search_limit": (50, 1, 500),
+    "max_search_limit": (200, 1, 500),
+    "max_offset": (10000, 0, 100000),
+    "max_query_chars": (256, 1, 1024),
+    "max_entries_scanned": (5000, 1, 20000),
+    "max_bytes_scanned": (16 * 1024 * 1024, 1, 64 * 1024 * 1024),
+    "max_excerpt_chars": (200, 16, 1000),
+}
 _FEEDBACK_KEYS = frozenset(
     {
         "enabled",
@@ -422,18 +454,98 @@ class RecoveryConfig:
 
 
 @dataclass(frozen=True)
+class SourceToolsConfig:
+    """Trusted opt-in source-tool policy (#88).
+
+    Disabled by default: the V0.2 review path (protocol ``none``
+    single-shot per attempt, or skill tools only under an explicit
+    json/native profile) is preserved exactly. Enabling source tools
+    additionally requires an explicit json/native ``tool_protocol``
+    with verified per-alias capability evidence for live review;
+    there is no silent fallback to skill-only or single-shot review.
+    A trusted profile may override individual fields (see
+    ``oar.profiles``); PR content and model output never can. Bounds
+    mirror :class:`oar.source_tools.SourceToolLimits` hard ceilings.
+    """
+
+    enabled: bool = False
+    max_output_bytes: int = 32 * 1024
+    default_list_limit: int = 50
+    max_list_limit: int = 200
+    default_search_limit: int = 50
+    max_search_limit: int = 200
+    max_offset: int = 10000
+    max_query_chars: int = 256
+    max_entries_scanned: int = 5000
+    max_bytes_scanned: int = 16 * 1024 * 1024
+    max_excerpt_chars: int = 200
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.enabled, bool):
+            raise ConfigError("review.source_tools.enabled: must be a boolean")
+        for name, (_default, minimum, maximum) in SOURCE_TOOLS_BOUNDS.items():
+            value = getattr(self, name)
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, int)
+                or not minimum <= value <= maximum
+            ):
+                raise ConfigError(
+                    "review.source_tools.{0}: must be an integer in "
+                    "{1}..{2}".format(name, minimum, maximum)
+                )
+        if self.default_list_limit > self.max_list_limit:
+            raise ConfigError(
+                "review.source_tools.default_list_limit must be "
+                "<= max_list_limit"
+            )
+        if self.default_search_limit > self.max_search_limit:
+            raise ConfigError(
+                "review.source_tools.default_search_limit must be "
+                "<= max_search_limit"
+            )
+
+    def to_limits(self):
+        """Convert to trusted SourceToolLimits (re-validated there)."""
+        from oar.source_tools import SourceToolLimits
+
+        return SourceToolLimits(
+            max_output_bytes=self.max_output_bytes,
+            default_list_limit=self.default_list_limit,
+            max_list_limit=self.max_list_limit,
+            default_search_limit=self.default_search_limit,
+            max_search_limit=self.max_search_limit,
+            max_offset=self.max_offset,
+            max_query_chars=self.max_query_chars,
+            max_entries_scanned=self.max_entries_scanned,
+            max_bytes_scanned=self.max_bytes_scanned,
+            max_excerpt_chars=self.max_excerpt_chars,
+        )
+
+    def redacted_summary(self) -> Dict[str, object]:
+        out = {"enabled": self.enabled}  # type: Dict[str, object]
+        for name in SOURCE_TOOLS_BOUNDS:
+            out[name] = getattr(self, name)
+        return out
+
+
+@dataclass(frozen=True)
 class ReviewConfig:
     """Trusted review instruction settings (#37). No language selector."""
 
     instructions_file: Optional[str] = None
     default_profile: Optional[str] = None
     recovery: RecoveryConfig = field(default_factory=RecoveryConfig)
+    source_tools: SourceToolsConfig = field(
+        default_factory=SourceToolsConfig
+    )
 
     def redacted_summary(self) -> Dict[str, object]:
         return {
             "instructions_file": self.instructions_file,
             "default_profile": self.default_profile,
             "recovery": self.recovery.redacted_summary(),
+            "source_tools": self.source_tools.redacted_summary(),
         }
 
 
@@ -1353,6 +1465,59 @@ def _parse_recovery(raw: object) -> RecoveryConfig:
     return RecoveryConfig(enabled=enabled, max_retries=max_retries)
 
 
+def parse_source_tools_config(raw, *, where, base=None):
+    # type: (object, str, object) -> SourceToolsConfig
+    """Parse a trusted source_tools object over an optional base.
+
+    ``raw`` may be ``None`` (base/defaults), a boolean (only the
+    ``enabled`` override, used by profiles) or an object whose
+    supplied fields override ``base`` field-by-field. Unknown keys,
+    wrong types and out-of-bound values fail closed.
+    """
+    if base is None:
+        base = SourceToolsConfig()
+    if raw is None:
+        return base
+    if isinstance(raw, bool):
+        values = {"enabled": raw}
+    elif isinstance(raw, dict):
+        _check_unknown(set(raw), _SOURCE_TOOLS_KEYS, where)
+        values = dict(raw)
+    else:
+        raise ConfigError(
+            "{0}: must be an object, boolean or null".format(where)
+        )
+    merged = {"enabled": base.enabled}
+    for name in SOURCE_TOOLS_BOUNDS:
+        merged[name] = getattr(base, name)
+    for key, value in values.items():
+        if key == "enabled":
+            if not isinstance(value, bool):
+                raise ConfigError(
+                    "{0}.enabled: must be a boolean".format(where)
+                )
+        else:
+            _default, minimum, maximum = SOURCE_TOOLS_BOUNDS[key]
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, int)
+                or not minimum <= value <= maximum
+            ):
+                raise ConfigError(
+                    "{0}.{1}: must be an integer in {2}..{3}".format(
+                        where, key, minimum, maximum
+                    )
+                )
+        merged[key] = value
+    try:
+        return SourceToolsConfig(**merged)
+    except ConfigError as exc:
+        # Re-label cross-field errors with the actual trusted source.
+        raise ConfigError(
+            str(exc).replace("review.source_tools", where, 1)
+        ) from exc
+
+
 def _parse_review(raw: object) -> ReviewConfig:
     where = "review"
     if raw is None:
@@ -1368,6 +1533,9 @@ def _parse_review(raw: object) -> ReviewConfig:
             raw.get("default_profile"), "{0}.default_profile".format(where)
         ),
         recovery=_parse_recovery(raw.get("recovery")),
+        source_tools=parse_source_tools_config(
+            raw.get("source_tools"), where="review.source_tools"
+        ),
     )
 
 
