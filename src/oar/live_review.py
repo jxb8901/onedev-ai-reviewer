@@ -23,6 +23,7 @@ from typing import Any, Callable, Mapping, Optional, Sequence, Tuple
 
 from oar.clients.git import (
     BareCacheLayout,
+    CommitIdentity,
     GitError,
     GitRepoConfig,
     GitRepository,
@@ -1093,7 +1094,9 @@ def _run_live_review_body(
 
     source_context = None
     if getattr(source_tools, "enabled", False):
-        from oar.diagnostics import CommitIdentity
+        # ImmutableSourceContext requires the Git client's identity
+        # type; the diagnostics CommitIdentity is a different class
+        # and would fail its isinstance check on every live run.
         from oar.source_context import (
             ImmutableSourceContext,
             SourceContextError,
@@ -1259,6 +1262,17 @@ def _run_live_review_body(
         from oar.compat import replace as _replace
         from oar.feedback_store import FeedbackStore, register_report_run
 
+        if not report.published and (
+            str(getattr(report, "publication_outcome", "") or "")
+            != "ambiguous"
+        ):
+            # Dry-run / definitely-unpublished: do not even open the
+            # store -- opening creates or migrates the SQLite file,
+            # which would be a write in a no-writes run (#89).
+            report = _replace(
+                report, feedback_registration="skipped:not-published"
+            )
+            return report
         try:
             forbidden = []
             knowledge_root = getattr(knowledge, "root", None)
