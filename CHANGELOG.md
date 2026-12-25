@@ -4,6 +4,116 @@ All notable changes to OneDev AI Reviewer (OAR) are documented here.
 Public entries describe synthetic/mock capabilities only; live OneDev and
 gateway contracts remain unverified until internal probes succeed.
 
+## [0.3.0.dev4] — V0.3.0 development delta 4
+
+Issue #81 (parent epic #85; related #40): authorized OneDev
+feedback collection and durable SQLite store, on the `v0.3.0`
+integration branch after #86 (`0.3.0.dev1`), #80
+(`0.3.0.dev2`) and #87 (`0.3.0.dev3`); version-identity
+entries reconciled against the merged dev3 delta on this
+same PR. Live OneDev comment collection is **not**
+claimed verified: sync fails closed until human acceptance
+probes the 16.5.8 comment read/pagination/author contract and
+trusted config records it for the exact server/version.
+
+- Store (`src/oar/feedback_store.py`, ADR-023): local stdlib
+  SQLite (the approved #81 exception to the no-DB rule; no
+  external service), owner-only file, schema migration with
+  future/corrupt refusal, size bound with batch rollback,
+  explicit retention prune (a `pruned` tombstone transition is
+  appended before deleting an expiring run, so pruning the latest
+  cross-run target never resurrects a superseded revision),
+  separate from per-PR JSON and
+  approved knowledge/skill roots. Persists review_runs,
+  findings, feedback events, missed_findings, source
+  references, publication identity/outcome, sync checkpoints,
+  collection runs and audit; no raw prompts/reasoning or
+  unnecessary source, counts-only stats, no public export.
+- Collection: explicit `oar feedback sync` with trusted
+  project-scoped numeric user-ID allowlist (author from the API
+  `userId`, never display name or comment claims), bounded
+  validated pagination (non-advancing/duplicate pages and
+  unverifiable authors fail closed, never silent truncation),
+  incremental checkpoint (complete listings reconciled in full;
+  overlap bounds partial listings only and never skips a known
+  feedback comment), duplicate-safe idempotency, comment identity
+  scoped by source/server/project/PR so identical comment IDs on
+  different servers never collide, edits/edit-aways/deletions/
+  restores as append-only state transitions (schema v2, v1 stores
+  migrated; only the latest transition is active),
+  revocations/conflicts auditable, never silent
+  last-writer-wins. Per-comment unauthorized/malformed/
+  unknown/stale rejections are audited without storing content.
+  One transaction per batch including checkpoint, so
+  crash/restart commits all or nothing.
+- Trusted local fallback: attested `oar feedback import`
+  (`oar.feedback_import.v1`, bounded strict schema, run identity
+  recomputed from the #80 binding/canonical findings,
+  allowlist enforced when configured, importer + file digest
+  provenance recorded).
+- Review integration: published/ambiguous live runs register
+  identity/originals/publication outcome automatically when
+  trusted `feedback` config is enabled (disabled by default);
+  registration failure is a visible local diagnostic
+  (`feedback_registration:`) and never changes the review or
+  publication outcome. No LLM calls, no active knowledge edits.
+- Matching [delta acceptance guide](docs/acceptance/0.3.0.dev4.md).
+  This is not formal 0.3.0: #88 integration, #89 integrated
+  regression and #90 human acceptance remain required.
+
+## [0.3.0.dev3] — V0.3.0 development build 3
+
+Issue #87 (parent epic #85; related #40), on the `v0.3.0`
+integration branch after #86 (`0.3.0.dev1`) and #80
+(`0.3.0.dev2`). Matching
+[delta acceptance guide](docs/acceptance/0.3.0.dev3.md). Human
+acceptance has not been executed; the checklist starts PENDING.
+Version note: reconciled against the merged `0.3.0.dev2` (#80)
+identity entries before merge; #81 follows as `0.3.0.dev4`.
+
+- Bounded source tools (`src/oar/source_tools.py`):
+  `get_file_content(side, path, optional line range)`,
+  `list_files(side, optional safe prefix, offset/limit)` and
+  `search_code(side, literal query, optional prefix, offset/limit)`
+  registered on the shared read-only tool registry/policy (#54) over
+  the #86 immutable source context. Explicit `old`/`new` side only;
+  no arbitrary regex, shell, glob, network, refs, working tree or
+  path access; no symbol index, parser or separate DB. The optional
+  file-diff convenience tool remains deferred (not a release gate).
+- Deterministic tree-order listing/pagination and literal
+  case-sensitive search (tree order, line, column; repeated
+  occurrences separate) with truthful `has_more`/`next_offset`,
+  `scan_complete`/`exhaustive`, attempted/readable/omitted counts
+  (attempted bytes include decode-denied blobs) and
+  `omitted_by_reason`. Binary, oversized, non-regular and
+  unsupported-encoding files are explicit omissions/denials; truncated
+  or non-exhaustive results are never exhaustive search.
+- Trusted `SourceToolLimits` with hard ceilings cap page/result
+  counts, offset, query length, entries/bytes scanned and excerpt
+  size. Every serialized result including JSON framing is validated
+  against the effective output cap and shrunk truthfully (whole
+  lines/entries/matches, shorter excerpts) rather than overflowing.
+  Evidence identity (side, full SHA, path, line range, digest) is
+  reused from #86; search match identity digests the exact full line
+  (computed once per line, not per match), and the search match loop
+  checks the overall deadline periodically, including at the page
+  limit, reporting overruns as truncated/timeout with partial
+  evidence.
+- `src/oar/source_context.py` gains bounded tree enumeration and
+  literal search; `src/oar/clients/git.py` gains a full-object-id
+  `tree_entries_at` primitive (one bounded `ls-tree -r -l -z` local
+  object read, literal prefix, partial output explicitly truncated).
+  No LLM, publication, configuration or CLI changes; live-review
+  wiring is #88.
+- Synthetic tests (`tests/test_source_tools.py`) cover registry
+  contract, old/new/range/rename/deletion, traversal/injection,
+  symlink/gitlink/binary/encoding denials, literal vs regex search,
+  repeated matches, huge results, entry/byte scan budgets,
+  deterministic pagination, excerpt/output framing bounds, timeout
+  (including long-line many-match and mock-clock deadline cases) and
+  sanitized Git failure, malformed entries and zero mutation, on
+  Python 3.6.8-compatible stdlib only.
+
 ## [0.3.0.dev2] — V0.3.0 development delta 2
 
 Issue #80 (parent epic #85; related #40): stable finding identity

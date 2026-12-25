@@ -155,3 +155,16 @@ The adapter performs only local object reads (`rev-parse`,
 `merge-base`, `ls-tree`, `cat-file`) and starts no network operation,
 so the #74 TLS policy is neither needed nor bypassed. No LLM or
 tool-controller wiring exists yet; that is #87/#88.
+
+## Bounded source tools (#87, 0.3.0.dev3)
+
+`oar.source_tools.build_source_tool_registry` registers
+`get_file_content`, `list_files` and `search_code` on the shared
+read-only tool registry (#54) over the #86 immutable source context.
+Tree enumeration uses one bounded `ls-tree -r -l -z --full-tree` local
+object read per call (literal pathspec prefix only); when the stdout
+budget is exceeded only complete records are returned and the result
+is explicitly truncated. Search reads blobs by full object id under
+the context file-size limit and the trusted entry/byte scan budgets.
+See [source-tools.md](source-tools.md) for exact contracts, bounds
+and truncation/omission semantics. Live-review wiring is #88.
