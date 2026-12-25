@@ -7,11 +7,11 @@ gateway contracts remain unverified until internal probes succeed.
 ## [0.3.0.dev4] — V0.3.0 development delta 4
 
 Issue #81 (parent epic #85; related #40): authorized OneDev
-feedback collection and durable SQLite store, stacked on #80
-(`0.3.0.dev2`). Merge order on `v0.3.0`: #86 (`0.3.0.dev1`),
-#80 (`0.3.0.dev2`), #87 (`0.3.0.dev3`), then this delta;
-version-identity files reconcile on this same PR if the dev3
-delta conflicts. Live OneDev comment collection is **not**
+feedback collection and durable SQLite store, on the `v0.3.0`
+integration branch after #86 (`0.3.0.dev1`), #80
+(`0.3.0.dev2`) and #87 (`0.3.0.dev3`); version-identity
+entries reconciled against the merged dev3 delta on this
+same PR. Live OneDev comment collection is **not**
 claimed verified: sync fails closed until human acceptance
 probes the 16.5.8 comment read/pagination/author contract and
 trusted config records it for the exact server/version.
@@ -60,6 +60,59 @@ trusted config records it for the exact server/version.
 - Matching [delta acceptance guide](docs/acceptance/0.3.0.dev4.md).
   This is not formal 0.3.0: #88 integration, #89 integrated
   regression and #90 human acceptance remain required.
+
+## [0.3.0.dev3] — V0.3.0 development build 3
+
+Issue #87 (parent epic #85; related #40), on the `v0.3.0`
+integration branch after #86 (`0.3.0.dev1`) and #80
+(`0.3.0.dev2`). Matching
+[delta acceptance guide](docs/acceptance/0.3.0.dev3.md). Human
+acceptance has not been executed; the checklist starts PENDING.
+Version note: reconciled against the merged `0.3.0.dev2` (#80)
+identity entries before merge; #81 follows as `0.3.0.dev4`.
+
+- Bounded source tools (`src/oar/source_tools.py`):
+  `get_file_content(side, path, optional line range)`,
+  `list_files(side, optional safe prefix, offset/limit)` and
+  `search_code(side, literal query, optional prefix, offset/limit)`
+  registered on the shared read-only tool registry/policy (#54) over
+  the #86 immutable source context. Explicit `old`/`new` side only;
+  no arbitrary regex, shell, glob, network, refs, working tree or
+  path access; no symbol index, parser or separate DB. The optional
+  file-diff convenience tool remains deferred (not a release gate).
+- Deterministic tree-order listing/pagination and literal
+  case-sensitive search (tree order, line, column; repeated
+  occurrences separate) with truthful `has_more`/`next_offset`,
+  `scan_complete`/`exhaustive`, attempted/readable/omitted counts
+  (attempted bytes include decode-denied blobs) and
+  `omitted_by_reason`. Binary, oversized, non-regular and
+  unsupported-encoding files are explicit omissions/denials; truncated
+  or non-exhaustive results are never exhaustive search.
+- Trusted `SourceToolLimits` with hard ceilings cap page/result
+  counts, offset, query length, entries/bytes scanned and excerpt
+  size. Every serialized result including JSON framing is validated
+  against the effective output cap and shrunk truthfully (whole
+  lines/entries/matches, shorter excerpts) rather than overflowing.
+  Evidence identity (side, full SHA, path, line range, digest) is
+  reused from #86; search match identity digests the exact full line
+  (computed once per line, not per match), and the search match loop
+  checks the overall deadline periodically, including at the page
+  limit, reporting overruns as truncated/timeout with partial
+  evidence.
+- `src/oar/source_context.py` gains bounded tree enumeration and
+  literal search; `src/oar/clients/git.py` gains a full-object-id
+  `tree_entries_at` primitive (one bounded `ls-tree -r -l -z` local
+  object read, literal prefix, partial output explicitly truncated).
+  No LLM, publication, configuration or CLI changes; live-review
+  wiring is #88.
+- Synthetic tests (`tests/test_source_tools.py`) cover registry
+  contract, old/new/range/rename/deletion, traversal/injection,
+  symlink/gitlink/binary/encoding denials, literal vs regex search,
+  repeated matches, huge results, entry/byte scan budgets,
+  deterministic pagination, excerpt/output framing bounds, timeout
+  (including long-line many-match and mock-clock deadline cases) and
+  sanitized Git failure, malformed entries and zero mutation, on
+  Python 3.6.8-compatible stdlib only.
 
 ## [0.3.0.dev2] — V0.3.0 development delta 2
 
