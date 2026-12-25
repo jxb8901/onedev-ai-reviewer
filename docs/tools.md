@@ -2,7 +2,9 @@
 
 Status: shared controller implemented for synthetic native and JSON
 round trips and for #55 skill retrieval. Default `oar review` stays
-**single-shot** with protocol `none`. A trusted profile may explicitly
+**single-shot per attempt** with protocol `none` (bounded #79
+recovery may restart the whole attempt; see
+[review-engine.md](review-engine.md)). A trusted profile may explicitly
 select `json` or `native`; the controller never switches protocols.
 Live json/native still requires verified per-alias #30 evidence.
 Unknown or unsupported evidence leaves live multi-turn blocked. Source

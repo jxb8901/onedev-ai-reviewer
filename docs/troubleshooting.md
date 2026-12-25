@@ -16,6 +16,9 @@ prompt bodies into public issues.
 | `check onedev: fail` TLS | Certificate/CA/verify | Cause chain names SSL errors; `--debug` for traceback; never paste tokens |
 | `check llm: fail` `finish_reason=length` | Doctor probe budget too small for reasoning models | Doctor uses `min(2048, max_output_tokens)`; length still fails closed (no retry) |
 | `check onedev: fail` | Auth/TLS/network/API | Inspect stage/http_status/path/content-type/TLS; full probe via `onedev-probe` |
+| `check git: fail` / live review `stage=ls_remote classification=tls` | Weak/expired/self-signed certificate, wrong CA or hostname mismatch on Git HTTPS | REST `tls.onedev` and Git now share one policy (#74); check the sanitized stderr, CA bundle and exact `OAR_ONEDEV_URL` origin. Permanent fix is a compliant server certificate + trusted CA. Do **not** set global `http.sslVerify=false`; a temporary approved exception is `tls.onedev.verify=false` in trusted config only, removed after the certificate is replaced |
+| `check git: fail` classification=authentication/authorization | Credential helper has no/expired credentials, or the account lacks project access | Verify noninteractive `credential.helper` (e.g. `store`) outside OAR; REST token validity does not prove Git credential validity |
+| `check git: fail` classification=dns/connectivity/timeout/missing_ref | DNS, firewall/proxy, slow remote, or wrong `--git-ref`/branch | Check name resolution and reachability to the exact origin, then the ref name; rerun the opt-in probe before a live review |
 
 Exit codes: `0` all non-skipped checks ok; `1` failed check; `2` config
 error or live-LLM unverified. Live probe success ≠ contract acceptance.
@@ -49,8 +52,8 @@ Capability/limits probes never run during `oar review`.
 | Observation | Likely cause | What to do |
 |---|---|---|
 | `INCOMPLETE` before LLM | Truncated/empty/unlabelled diff, oversized input, knowledge budget | Read stderr `bound_kind=` (`fixed_input` vs `adaptive_budget` vs `evidence`) and `reason=`. Fixed input bounds report `actual_bytes`/`limit_bytes` (engine caps such as diff 256KiB are independent of Git’s larger fetch budget). Adaptive overflow reports estimated prompt/mandatory tokens plus `context_length` / `effective_context` / `max_context_length` / `server_context_limit`, reserves, and `fits`. Do not assume adaptive overflow from a large PR alone. See [review-engine.md](review-engine.md) |
-| `FAILED` `LLMTimeoutError` / `llm.transport` | Model HTTP request hit configured timeout (default 60s) | Stderr shows `timeout_seconds=` (effective), `elapsed_ms=`, and `timeout_kind=` (`connect` / `read` / `unknown`; urllib often cannot distinguish). `retries=0` — no automatic retry. Raise per-model `timeout_seconds` in trusted config (≤600) and retest; not evidence of a gateway contract defect by itself |
-| `INCOMPLETE`/`FAILED` at `stage=validate` | Model JSON failed schema, coverage, or finding-evidence checks | Stderr shows `validation_kind=` (`schema` / `coverage` / `finding_evidence`), `rule=` (error code), `field_path=`, `expected=`, and safe `actual_type` / `actual_count` / `actual_shape` (plus key counts when relevant). Cause chain is redacted; raw model response and diffs are never dumped. Fail-closed — no automatic repair/retry. Compare another model on the same PR if needed |
+| `FAILED` `LLMTimeoutError` / `llm.transport` | Model HTTP request hit configured timeout (default 60s) | Stderr shows `timeout_seconds=` (effective), `elapsed_ms=`, and `timeout_kind=` (`connect` / `read` / `unknown`; urllib often cannot distinguish). `retries=0` at the adapter (timeouts are not recovery-eligible; see #79 in [review-engine.md](review-engine.md)). Raise per-model `timeout_seconds` in trusted config (≤600) and retest; not evidence of a gateway contract defect by itself |
+| `INCOMPLETE`/`FAILED` at `stage=validate` | Model JSON failed schema, coverage, or finding-evidence checks | Stderr shows `validation_kind=` (`schema` / `coverage` / `finding_evidence`), `rule=` (error code), `field_path=`, `expected=`, and safe `actual_type` / `actual_count` / `actual_shape` (plus key counts when relevant). Cause chain is redacted; raw model response and diffs are never dumped. Fail-closed — no repair; only malformed/empty JSON and model-declared incomplete coverage are eligible for bounded #79 recovery (default one shared retry), schema/finding-evidence failures are not. Compare another model on the same PR if needed |
 | `FAILED` + `UNDETERMINED` | Invalid model JSON, timeout, publisher error | Do not treat as no findings; check diagnostics |
 | `STALE` on publish | Source/target SHA moved | Re-run against current SHAs |
 | Synthetic `--publish` refused | Mock path must not write to OneDev (#33) | Use `--mode live` with `review --repo … --publish` |
@@ -87,7 +90,7 @@ Capability/limits probes never run during `oar review`.
 - Gateway: protocol unverified — never invent request shapes; return gaps to #4.
 - OneDev: provisional paths only; use `oar onedev-probe` for structured
   sanitized reports; return gaps to #3.
-- No silent TLS downgrade; `http://` requires explicit lab flags on probes.
+- No silent TLS downgrade for REST or Git; `http://` requires explicit lab flags on probes and is refused for Git under a trusted OneDev TLS policy.
 
 ## Getting a clean local signal
 

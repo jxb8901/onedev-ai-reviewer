@@ -123,7 +123,7 @@ class RuleIdCatalogTests(unittest.TestCase):
     def test_invalid_and_duplicate_rule_ids_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            write_skill(root, "one", meta={"rule_ids": ["Bad"]})
+            write_skill(root, "one", meta={"rule_ids": ["1Bad"]})  # #77: uppercase alone is valid
             with self.assertRaises(SkillError):
                 build_skill_catalog((str(root),))
         with tempfile.TemporaryDirectory() as tmp:
@@ -455,7 +455,11 @@ class FindingReferenceTests(unittest.TestCase):
                     "target_sha": review.target_sha,
                     "merge_base_sha": review.merge_base_sha,
                     "changed_paths": list(review.changed_paths),
+                    "changed_path_count": len(review.changed_paths),
                     "diff_evidence_source": review.diff_evidence_source,
+                    "diff_complete": review.diff_complete,
+                    "diff_truncated": review.diff_truncated,
+                    "diff_byte_length": review.diff_byte_length,
                 },
                 "requirements": review.requirements,
                 "knowledge": [

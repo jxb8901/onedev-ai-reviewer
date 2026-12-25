@@ -42,7 +42,11 @@
   },
   "review": {
     "instructions_file": null,
-    "default_profile": null
+    "default_profile": null,
+    "recovery": {
+      "enabled": true,
+      "max_retries": 1
+    }
   },
   "profiles": {
     "root": null,

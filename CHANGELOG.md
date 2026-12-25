@@ -4,6 +4,105 @@ All notable changes to OneDev AI Reviewer (OAR) are documented here.
 Public entries describe synthetic/mock capabilities only; live OneDev and
 gateway contracts remain unverified until internal probes succeed.
 
+## [0.2.0-rc2] — V0.2.0 release candidate 2
+
+Issues #74/#75/#76/#77/#79 in one PR (RC1 acceptance blockers under #51;
+related #40): align OneDev Git TLS policy and improve Git diagnostics /
+doctor (#74); clarify diff coverage semantics and diagnose incomplete
+reviews (#75); deterministic diff anchor resolution (#76); uppercase
+Rule IDs (#77). Live review
+previously failed before diff/LLM/publication at `ls-remote` (Git exit
+128, weak EE certificate) because REST used the configured
+`tls.onedev` policy while Git HTTPS used host defaults.
+
+- Scoped TLS: `ls-remote`, bare clone, controlled fetch and publish
+  freshness checks apply the trusted `tls.onedev` verify / `ca_file` /
+  `security_level` settings to the exact configured OneDev HTTPS
+  origin only, per subprocess, via URL-scoped
+  `git -c http.<origin>.sslVerify/sslCAInfo/sslCipherList` overrides.
+  Verification stays on by default; `verify=false` only when explicitly
+  configured (with warnings), never as an automatic downgrade or
+  insecure retry. Redirects are refused for the scoped origin and
+  submodule recursion is disabled, so the policy cannot leak to other
+  remotes. Global/system/repository Git config and OS crypto policy
+  are never mutated; the operator credential helper still applies and
+  REST tokens are never injected. `GIT_SSL_*` / `GIT_CONFIG*` /
+  askpass environment overrides are dropped. The permanent fix remains
+  replacing the weak server certificate with a compliant certificate
+  and trusted CA; any `verify=false` exception is temporary, approved
+  and must be removed afterwards.
+- Diagnostics: Git failures expose stage, exit status, command, safe
+  remote/ref and a bounded sanitized stderr excerpt, classified as
+  TLS / authentication / authorization / DNS / connectivity / timeout /
+  missing-ref / unknown where evidence permits. Credentials, URL
+  userinfo, tokens and sensitive query values never appear in normal,
+  debug or doctor output. Fail-closed review/publication is unchanged.
+- Doctor: explicit opt-in read-only `oar doctor --check git --project
+  <path> [--git-ref <ref>]` runs the same `ls-remote` policy path; it
+  is not part of the default/offline suite, makes no LLM calls and no
+  OneDev writes.
+- Synthetic tests cover verify=true/default, approved verify=false,
+  custom CA, unrelated-origin/redirect isolation, no persistent Git
+  config mutation, ls-remote/clone/fetch consistency, credential-helper
+  preservation, classification/redaction and the doctor probe.
+- Coverage semantics (#75): `complete` means every supplied changed
+  path/hunk in the evidence-gated diff was reviewed; missing external
+  context alone is not incomplete and is recorded as bounded
+  `coverage_limitations` (limitation text never published; the
+  summary labels coverage as supplied-diff completeness and shows
+  only a bounded limitation count, so full-context confidence is
+  not overstated). Model-declared incomplete
+  carries a structured `model_*` `coverage_reason`; engine sources are
+  distinguished (`diff_truncated`, `input_budget`, `tool_budget`,
+  `output_length`, …). Independently validated partial findings are
+  preserved for local viewing only, marked incomplete/unverified,
+  never published and never a passing verdict. Reports/diagnostics
+  expose coverage reason/limitation count, finish reason, reported
+  usage and bounded diff/prompt/context/output limit evidence.
+- Anchor resolution (#76): evidence must be verbatim contiguous whole
+  lines from the verified diff. A missing/invalid line with a unique
+  exact evidence match resolves deterministically; a valid line whose
+  evidence does not match exactly at that range, and ambiguous /
+  paraphrased / truncated / wrong-side evidence, fall back to a
+  verified file-only link with a bounded reason and provenance.
+  Empty/whitespace (or missing/non-string) production evidence is
+  invalid supplied evidence (`evidence_missing`), not legacy
+  absence; only internal `evidence=None` keeps line-only anchoring.
+  Unverified model lines are no longer re-displayed. Inline
+  eligibility/API gates are not weakened; inline comments print the
+  resolved anchor.
+- Uppercase Rule IDs (#77): rule ID validation is now
+  `[A-Za-z][A-Za-z0-9_-]{0,63}` with exact case-sensitive identity;
+  lowercase IDs remain valid and are never normalized. Skill, profile
+  and reference IDs stay lowercase. Exact duplicates and case-only
+  collisions are rejected with skill + ID diagnostics. The starter
+  knowledge guide's eight skills / 92 rules now use conventional
+  uppercase IDs (`GEN-001`, `SQL-001`, `JAVA-001`, …) and are
+  validated through the actual loader in tests. Deployed knowledge is
+  not rewritten automatically; older builds reject uppercase IDs.
+- Bounded review recovery (#79): trusted `review.recovery`
+  (`enabled` default true, `max_retries` default 1, hard-bounded
+  0..3) restarts the whole attempt under one shared allowance across
+  transport and validation failures, with no adapter/controller
+  internal retries. One unambiguous single JSON fenced object is
+  deterministically unwrapped before strict schema validation.
+  Eligible only: malformed/empty JSON, model-declared incomplete
+  coverage of the fully supplied diff, output length when the
+  cumulative budget permits, and transient HTTP 429/5xx with bounded
+  backoff. No retry for missing/truncated input, invalid config,
+  Git/auth, schema/finding-evidence failures, timeouts, exhausted
+  budget or publication. Restarts reuse the immutable diff/model/
+  profile/knowledge/prompt/protocol, roll back attempt-local tool
+  supplies/citations, preserve cumulative call/token/time accounting
+  checked before every call (unknown usage conservative), and only
+  the final validated complete result can publish (at most once;
+  dry-run zero writes). Sanitized per-attempt recovery telemetry.
+  Disabled preserves single-attempt behaviour.
+  Matching [delta acceptance guide](docs/acceptance/0.2.0-rc2.md).
+  This is not formal 0.2.0: #51 human acceptance/approval is still
+  required, RC1 stays immutable, and further fixes use rc3/rcN. No
+  live OneDev/Git success is claimed until human verification.
+
 ## [0.2.0-rc1] — V0.2.0 release candidate 1
 
 Release-candidate preparation for human acceptance #51 (parent #47),

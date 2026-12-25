@@ -17,6 +17,7 @@ Stdlib only; Python 3.6.8 compatible.
 
 from __future__ import print_function
 
+import copy
 import errno
 import fnmatch
 import hashlib
@@ -75,6 +76,8 @@ __all__ = [
     "supplied_rules_item",
     "finalize_skill_supplies",
     "reconcile_fitted_knowledge",
+    "restore_skill_attempt_state",
+    "snapshot_skill_attempt_state",
     "validate_rule_id",
     "validate_skill_id",
 ]
@@ -104,6 +107,8 @@ SKILL_TOOL_SYSTEM_INSTRUCTION = (
 )
 
 _ID_RE = re.compile(r"^[a-z][a-z0-9_-]{0,63}$")
+# Rule IDs allow conventional uppercase (#77); skill/reference IDs do not.
+_RULE_ID_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")
 _IMPORT_RE_TMPL = r"(^|[^A-Za-z0-9_]){0}([^A-Za-z0-9_]|$)"
 _SKILL_JSON_KEYS = frozenset(
     {
@@ -138,11 +143,36 @@ def validate_skill_id(value, *, what="skill id"):
     return value
 
 
-def validate_rule_id(value):
+def _safe_id_display(value):
     # type: (object) -> str
-    if not isinstance(value, str) or not _ID_RE.fullmatch(value):
+    """Bounded sanitized display of a trusted-config ID for diagnostics."""
+    if not isinstance(value, str):
+        return "<{0}>".format(type(value).__name__)
+    text = "".join(
+        ch if ch >= " " and ch != "\x7f" else "?" for ch in value
+    )
+    if len(text) > 80:
+        text = text[:77] + "..."
+    return repr(text)
+
+
+def validate_rule_id(value, *, skill_id=None):
+    # type: (object, Optional[str]) -> str
+    """Validate a rule ID (#77): uppercase allowed, case preserved.
+
+    Identity is exact and case-sensitive; IDs are never normalized.
+    Diagnostics name the declaring skill and the invalid ID (bounded
+    and sanitized) so operators can fix trusted ``skill.json``.
+    """
+    if not isinstance(value, str) or not _RULE_ID_RE.fullmatch(value):
+        where = (
+            " in skill {0!r}".format(skill_id) if skill_id else ""
+        )
         raise SkillError(
-            "rule id must match [a-z][a-z0-9_-]{0,63}",
+            "invalid rule id {0}{1}: must match "
+            "[A-Za-z][A-Za-z0-9_-]{{0,63}}".format(
+                _safe_id_display(value), where
+            ),
             stage="validate_id",
         )
     return value
@@ -856,8 +886,22 @@ def _load_one_skill(root_fd, directory, *, root_display, max_file_bytes):
             meta.get("rule_ids"),
             what="rule_ids",
             limit=MAX_RULE_IDS,
-            validator=_validate_rule_id,
+            validator=lambda v: validate_rule_id(v, skill_id=skill_id),
         )
+        _folded = {}
+        for _rule_id in rule_ids:
+            _key = _rule_id.lower()
+            if _key in _folded and _folded[_key] != _rule_id:
+                raise SkillError(
+                    "rule ids {0!r} and {1!r} in skill {2!r} collide "
+                    "when case is ignored; rule identity is "
+                    "case-sensitive and case-only duplicates are "
+                    "ambiguous".format(_folded[_key], _rule_id, skill_id),
+                    stage="catalog",
+                    path=directory,
+                    root=root_display,
+                )
+            _folded[_key] = _rule_id
         if REFERENCES_DIR in names:
             ref_st = _stat_at(skill_fd, REFERENCES_DIR)
             if stat.S_ISLNK(ref_st.st_mode) or not stat.S_ISDIR(ref_st.st_mode):
@@ -946,7 +990,7 @@ def build_skill_catalog(roots, *, max_file_bytes=DEFAULT_MAX_FILE_BYTES):
         return SkillCatalog(roots=(), entries=())
     entries = []  # type: List[SkillCatalogEntry]
     seen_ids = {}  # type: Dict[str, str]
-    seen_rules = {}  # type: Dict[str, str]
+    seen_rules = {}  # type: Dict[str, Tuple[str, str]]
     resolved_roots = []  # type: List[str]
     for root in roots:
         try:
@@ -1005,12 +1049,27 @@ def build_skill_catalog(roots, *, max_file_bytes=DEFAULT_MAX_FILE_BYTES):
                     )
                 seen_ids[entry.id] = root_display
                 for rule_id in entry.rule_ids:
-                    if rule_id in seen_rules:
+                    folded = rule_id.lower()
+                    if folded in seen_rules:
+                        other_id, other_skill = seen_rules[folded]
+                        if other_id == rule_id:
+                            raise SkillError(
+                                "duplicate rule id {0!r} declared by "
+                                "skills {1!r} and {2!r}".format(
+                                    rule_id, other_skill, entry.id
+                                ),
+                                stage="catalog",
+                            )
                         raise SkillError(
-                            "duplicate rule id {0!r}".format(rule_id),
+                            "rule ids {0!r} (skill {1!r}) and {2!r} "
+                            "(skill {3!r}) collide when case is "
+                            "ignored; rule identity is case-sensitive "
+                            "and case-only duplicates are ambiguous".format(
+                                other_id, other_skill, rule_id, entry.id
+                            ),
                             stage="catalog",
                         )
-                    seen_rules[rule_id] = entry.id
+                    seen_rules[folded] = (rule_id, entry.id)
                 entries.append(entry)
         finally:
             os.close(root_fd)
@@ -1829,6 +1888,40 @@ class SkillKnowledgeProvider:
         if self._last_manifest is not None:
             self._last_manifest.tool_results = tuple(self._tool_results)
 
+    def snapshot_attempt_state(self):
+        """Deep-copy attempt-local supply state for #79 recovery.
+
+        The catalog/content snapshot and the initially supplied items
+        are the immutable attempt baseline; dynamic retrievals, tool
+        results and manifest mutations during one attempt must not
+        leak citations or supplies into a restarted attempt.
+        """
+        return {
+            "items": copy.deepcopy(self._items),
+            "manifest": copy.deepcopy(self._last_manifest),
+            "tool_results": copy.deepcopy(self._tool_results),
+            "pending": copy.deepcopy(self._pending),
+            "prior_items": copy.deepcopy(self._prior_items),
+        }
+
+    def restore_attempt_state(self, snapshot):
+        """Restore the baseline captured by :meth:`snapshot_attempt_state`.
+
+        The snapshot itself is deep-copied again so it stays pristine
+        if a further retry needs the same baseline.
+        """
+        if not isinstance(snapshot, dict):
+            return
+        self._items = copy.deepcopy(snapshot.get("items") or ())
+        self._last_manifest = copy.deepcopy(snapshot.get("manifest"))
+        self._tool_results = copy.deepcopy(
+            snapshot.get("tool_results") or []
+        )
+        self._pending = copy.deepcopy(snapshot.get("pending") or [])
+        self._prior_items = copy.deepcopy(
+            snapshot.get("prior_items") or ()
+        )
+
     def _would_fit_optional(self, extra_items, nbytes):
         # type: (Sequence[KnowledgeItem], int) -> bool
         used = 0
@@ -2301,6 +2394,33 @@ def finalize_skill_supplies(provider, delivered):
         abort()
 
 
+def snapshot_skill_attempt_state(provider):
+    # type: (Any) -> Any
+    """Capture attempt-local skill supply state, or None if unsupported."""
+    snapshot = getattr(provider, "snapshot_attempt_state", None)
+    if callable(snapshot):
+        return snapshot()
+    skill_provider = skill_provider_from(provider)
+    if skill_provider is not None:
+        return {"skills_only": skill_provider.snapshot_attempt_state()}
+    return None
+
+
+def restore_skill_attempt_state(provider, snapshot):
+    # type: (Any, Any) -> None
+    """Restore a snapshot from :func:`snapshot_skill_attempt_state`."""
+    if snapshot is None:
+        return
+    restore = getattr(provider, "restore_attempt_state", None)
+    if callable(restore):
+        restore(snapshot)
+        return
+    if isinstance(snapshot, dict) and "skills_only" in snapshot:
+        skill_provider = skill_provider_from(provider)
+        if skill_provider is not None:
+            skill_provider.restore_attempt_state(snapshot["skills_only"])
+
+
 def build_skill_tool_registry(provider, max_result_bytes=None):
     # type: (SkillKnowledgeProvider, Optional[int]) -> Any
     from oar.diagnostics import ExecutionStatus
@@ -2624,6 +2744,32 @@ class CombinedKnowledgeProvider:
         # type: () -> None
         if self.skills is not None:
             self.skills.abort_pending_supplies()
+            self.sync_from_skills()
+
+    def snapshot_attempt_state(self):
+        """Baseline for #79 recovery (see SkillKnowledgeProvider)."""
+        return {
+            "skills": (
+                self.skills.snapshot_attempt_state()
+                if self.skills is not None
+                else None
+            ),
+            "manifest": copy.deepcopy(self._last_manifest),
+            "knowledge_items": copy.deepcopy(self._knowledge_items),
+        }
+
+    def restore_attempt_state(self, snapshot):
+        if not isinstance(snapshot, dict):
+            return
+        if self.skills is not None and snapshot.get("skills") is not None:
+            self.skills.restore_attempt_state(snapshot["skills"])
+        self._knowledge_items = copy.deepcopy(
+            snapshot.get("knowledge_items") or ()
+        )
+        self._last_manifest = copy.deepcopy(snapshot.get("manifest"))
+        # Re-align the combined manifest with the restored skill
+        # manifest so digests/citations describe the baseline only.
+        if self.skills is not None and self._last_manifest is not None:
             self.sync_from_skills()
 
 

@@ -109,7 +109,7 @@ Approved baseline; implementation details and feasibility remain subject to test
 ## ADR-016: Git content access
 **Status:** Accepted
 
-**Decision:** Normal clone/fetch, bare cache later, immutable commit reads; no OneDev internal storage.
+**Decision:** Normal clone/fetch, bare cache later, immutable commit reads; no OneDev internal storage. Amendment (#74): Git HTTPS clone/fetch/`ls-remote` use the trusted OneDev TLS policy scoped per subprocess to the exact origin (see ADR-019); failures carry classified sanitized diagnostics and an opt-in doctor probe reuses the same path.
 
 **Consequence:** Keep the implementation within the approved baseline; verify relevant failure modes and document limitations before release.
 
@@ -130,7 +130,7 @@ Approved baseline; implementation details and feasibility remain subject to test
 ## ADR-019: Legacy runtime and configurable HTTPS transport
 **Status:** Accepted
 
-**Decision:** RHEL 8.10, Python 3.6.8, Git 2.43.7, distribution OpenSSL 1.1.1k; stdlib-only runtime, ordinary-user offline installation, no bundled interpreter. Independent per-service SSL contexts; verification on by default, custom CA supported, explicit approved verify=false and optional security level, warnings in doctor/logs, no automatic downgrade or OS policy change. Never forward credentials across origins. Single OpenAI-compatible adapter with configurable endpoint, per-alias credentials and no model discovery dependency.
+**Decision:** RHEL 8.10, Python 3.6.8, Git 2.43.7, distribution OpenSSL 1.1.1k; stdlib-only runtime, ordinary-user offline installation, no bundled interpreter. Independent per-service SSL contexts; verification on by default, custom CA supported, explicit approved verify=false and optional security level, warnings in doctor/logs, no automatic downgrade or OS policy change. Never forward credentials across origins. The OneDev settings also govern Git HTTPS subprocesses for the exact configured origin only (#74), without mutating global Git or OS policy. Single OpenAI-compatible adapter with configurable endpoint, per-alias credentials and no model discovery dependency.
 
 **Consequence:** Actual Python 3.6.8 tests and maintained Python tests required; vendor security patch status and live integration must be verified. Initial context/output configuration is not a verified service limit. Track #29; no private deployment data in public repository.
 

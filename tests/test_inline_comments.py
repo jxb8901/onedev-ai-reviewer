@@ -145,6 +145,25 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(item.to_row, 1)
         self.assertEqual(plan.skipped[0][0], 2)
 
+    def test_empty_supplied_evidence_skipped_inline(self):
+        # #76: empty/whitespace/None production evidence is invalid
+        # supplied evidence, not legacy line-only absence.
+        for evidence in ("", "   ", None):
+            finding = Finding(
+                severity="major",
+                path="app.py",
+                line=2,
+                message="問題：合成缺陷。",
+                evidence=evidence,
+            )
+            plan = build_inline_plan(
+                make_report(findings=(finding,)), max_comments=20
+            )
+            self.assertEqual(plan.items, (), repr(evidence))
+            self.assertEqual(
+                plan.skipped, ((1, "evidence_missing"),), repr(evidence)
+            )
+
     def test_cap_leaves_extra_findings_out_of_inline_plan(self):
         extra = Finding(
             severity="info",

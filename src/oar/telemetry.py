@@ -498,6 +498,8 @@ class CallRecord(object):
     alias: str = ""
     protocol: str = "none"
     call_index: int = 0
+    # #79 recovery attempt (1-based) this call belongs to.
+    attempt: int = 1
     tool_calls: int = 0
     tool_names: Tuple[str, ...] = ()
     elapsed_ms: Optional[int] = None
@@ -532,6 +534,7 @@ class CallRecord(object):
             "alias": self.alias,
             "protocol": self.protocol,
             "call_index": self.call_index,
+            "attempt": self.attempt,
             "tool_calls": self.tool_calls,
             "tool_names": list(self.tool_names),
             "elapsed_ms": self.elapsed_ms,
@@ -591,6 +594,10 @@ class TelemetrySnapshot(object):
     capability: Dict[str, str] = field(default_factory=dict)
     calls: Tuple[Dict[str, object], ...] = ()
     validation: str = ""
+    # #79 sanitized per-attempt recovery records (allowlisted labels
+    # and counters only; never prompts, bodies or tool payloads).
+    recovery_attempts: Tuple[Dict[str, object], ...] = ()
+    recovery_retries: int = 0
 
     def public_dict(self):
         # type: () -> Dict[str, object]
@@ -614,6 +621,10 @@ class TelemetrySnapshot(object):
             "capability": dict(self.capability),
             "calls": [dict(item) for item in self.calls],
             "validation": self.validation,
+            "recovery_attempts": [
+                dict(item) for item in self.recovery_attempts
+            ],
+            "recovery_retries": self.recovery_retries,
         }
 
 
@@ -650,6 +661,11 @@ class TelemetrySession(object):
         self.max_output_tokens = max_output_tokens
         self._context = {}  # type: Dict[str, Any]
         self._categories = {}  # type: Dict[str, int]
+        # #79: current recovery attempt stamped on each call record,
+        # plus one sanitized record per finished attempt. Cumulative
+        # call/token/time accounting above is never reset by a retry.
+        self.current_attempt = 1
+        self._recovery_attempts = []  # type: List[Dict[str, object]]
 
     def set_budget_context(
         self,
@@ -694,8 +710,12 @@ class TelemetrySession(object):
         # type: (Optional[int], Optional[int], Optional[str]) -> int
         call_index = len(self._calls) + 1
         proto = protocol if isinstance(protocol, str) and protocol else self.protocol
+        attempt = self.current_attempt
+        if isinstance(attempt, bool) or not isinstance(attempt, int) or attempt < 1:
+            attempt = 1
         self._open = {
             "call_index": call_index,
+            "attempt": attempt,
             "started": self._clock(),
             "estimated_input": estimated_input,
             "sent_max_tokens": sent_max_tokens,
@@ -806,6 +826,7 @@ class TelemetrySession(object):
             alias=self.alias,
             protocol=str(opened.get("protocol") or self.protocol),
             call_index=int(opened["call_index"]),
+            attempt=int(opened.get("attempt") or 1),
             tool_calls=self._tool_calls,
             tool_names=tuple(self._tool_names),
             elapsed_ms=elapsed_ms,
@@ -844,6 +865,129 @@ class TelemetrySession(object):
         self.validation = status if isinstance(status, str) else ""
         if self._calls:
             self._calls[-1].validation = self.validation
+
+    # Allowlisted #79 recovery labels. Anything else is dropped so a
+    # caller can never smuggle model text into telemetry.
+    _RECOVERY_OUTCOMES = frozenset(
+        {"completed", "failed", "incomplete", "stale"}
+    )
+    _RECOVERY_SHAPES = frozenset(
+        {
+            "",
+            "none",
+            "empty",
+            "json_object",
+            "json_array",
+            "json_scalar",
+            "fenced_json",
+            "text",
+        }
+    )
+    _RECOVERY_REASONS = frozenset(
+        {
+            "",
+            "malformed_json",
+            "empty_response",
+            "incomplete_coverage",
+            "output_length",
+            "transient_http",
+            "permanent",
+            "budget_exhausted",
+            "allowance_exhausted",
+            "disabled",
+        }
+    )
+
+    def record_recovery_attempt(
+        self,
+        attempt,
+        outcome,
+        reason="",
+        will_retry=False,
+        http_status=None,
+        finish_reason="",
+        validation_rule="",
+        response_shape="",
+        response_length=None,
+        backoff_ms=0,
+        llm_calls=None,
+        accounted_input_tokens=None,
+        accounted_output_tokens=None,
+        elapsed_ms=None,
+    ):
+        # type: (...) -> Dict[str, object]
+        """Record one sanitized recovery attempt (#79).
+
+        Only allowlisted labels and non-negative counters are kept;
+        identifiers pass through ``public_identifier`` redaction and
+        no prompt/response/tool content is accepted at all.
+        """
+        def _counter(value):
+            parsed = _nonneg_int(value)
+            return parsed
+
+        record = {
+            "attempt": attempt
+            if isinstance(attempt, int)
+            and not isinstance(attempt, bool)
+            and attempt >= 1
+            else 1,
+            "outcome": outcome
+            if outcome in self._RECOVERY_OUTCOMES
+            else "failed",
+            "reason": reason if reason in self._RECOVERY_REASONS else "permanent",
+            "will_retry": bool(will_retry),
+            "http_status": http_status
+            if isinstance(http_status, int)
+            and not isinstance(http_status, bool)
+            and 100 <= http_status <= 599
+            else None,
+            "finish_reason": public_identifier(
+                finish_reason if isinstance(finish_reason, str) else "",
+                secrets_list=self._secrets,
+            ),
+            "validation_rule": public_identifier(
+                validation_rule if isinstance(validation_rule, str) else "",
+                secrets_list=self._secrets,
+            ),
+            # Allowlisted shape label + byte length only (#79);
+            # raw response content is never accepted here.
+            "response_shape": response_shape
+            if response_shape in self._RECOVERY_SHAPES
+            else "",
+            "response_length": _counter(response_length),
+            "backoff_ms": _counter(backoff_ms) or 0,
+            "llm_calls": _counter(llm_calls),
+            "accounted_input_tokens": _counter(accounted_input_tokens),
+            "accounted_output_tokens": _counter(accounted_output_tokens),
+            "elapsed_ms": _counter(elapsed_ms),
+        }  # type: Dict[str, object]
+        self._recovery_attempts.append(record)
+        self._write(
+            "review_recovery: attempt={0} outcome={1} reason={2} "
+            "will_retry={3} http_status={4} finish_reason={5} "
+            "validation_rule={6} response_shape={9} "
+            "response_length={10} backoff_ms={7} calls={8}".format(
+                record["attempt"],
+                record["outcome"],
+                record["reason"] or "-",
+                "true" if record["will_retry"] else "false",
+                record["http_status"]
+                if record["http_status"] is not None
+                else "-",
+                record["finish_reason"] or "-",
+                record["validation_rule"] or "-",
+                record["backoff_ms"],
+                record["llm_calls"]
+                if record["llm_calls"] is not None
+                else "-",
+                record["response_shape"] or "-",
+                record["response_length"]
+                if record["response_length"] is not None
+                else "-",
+            )
+        )
+        return record
 
     def _emit_call(self, record):
         # type: (CallRecord) -> None
@@ -1020,6 +1164,12 @@ class TelemetrySession(object):
             capability=self.capability.public_dict(),
             calls=tuple(item.public_dict(secrets_list=self._secrets) for item in self._calls),
             validation=self.validation,
+            recovery_attempts=tuple(
+                dict(item) for item in self._recovery_attempts
+            ),
+            recovery_retries=sum(
+                1 for item in self._recovery_attempts if item.get("will_retry")
+            ),
         )
 
     def render_summary(self):

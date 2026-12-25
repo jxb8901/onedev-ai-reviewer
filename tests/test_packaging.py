@@ -130,7 +130,7 @@ class OfflineTarballTests(unittest.TestCase):
                     sys.executable,
                     str(BUILDER),
                     "--version",
-                    "0.1.0-ci",
+                    "0.2.0-rc2-ci.0123456789ab",
                     "--dist-dir",
                     str(Path(tmp) / "dist-ci"),
                 ],
@@ -572,3 +572,22 @@ class OfflineTarballTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CiVersionTests(unittest.TestCase):
+    def test_ci_version_derives_from_runtime_and_source_commit(self) -> None:
+        import importlib.util
+        from unittest import mock
+
+        spec = importlib.util.spec_from_file_location("oar_builder", BUILDER)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        sha = "a" * 40
+        with mock.patch.dict(os.environ, {"SOURCE_COMMIT": sha}):
+            self.assertEqual(
+                module._ci_version(),
+                "{}-ci.{}".format(module._read_runtime_version(), sha[:12]),
+            )
+        with mock.patch.dict(os.environ, {"SOURCE_COMMIT": ""}):
+            with self.assertRaises(SystemExit):
+                module._ci_version()

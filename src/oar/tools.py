@@ -75,6 +75,7 @@ class ToolControllerError(Exception):
         protocol="",
         llm_calls=0,
         tool_calls=0,
+        rounds=0,
         finish_reason="",
         request_id="",
         actual_model="",
@@ -88,6 +89,7 @@ class ToolControllerError(Exception):
         self.protocol = protocol if isinstance(protocol, str) else ""
         self.llm_calls = llm_calls
         self.tool_calls = tool_calls
+        self.rounds = rounds if isinstance(rounds, int) and not isinstance(rounds, bool) and rounds >= 0 else 0
         self.finish_reason = finish_reason if isinstance(finish_reason, str) else ""
         self.request_id = request_id if isinstance(request_id, str) else ""
         self.actual_model = actual_model if isinstance(actual_model, str) else ""
@@ -104,6 +106,7 @@ class ToolControllerError(Exception):
             "protocol": self.protocol,
             "llm_calls": self.llm_calls,
             "tool_calls": self.tool_calls,
+            "rounds": self.rounds,
         }  # type: Dict[str, object]
         request_id = public_identifier(self.request_id, secrets_list=secrets_list)
         if request_id:
@@ -133,7 +136,6 @@ class ToolLimits(object):
         for name in (
             "max_llm_calls",
             "max_tool_calls",
-            "max_rounds",
             "max_result_bytes",
             "max_cumulative_input_tokens",
             "max_cumulative_output_tokens",
@@ -142,6 +144,14 @@ class ToolLimits(object):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
                 raise ValueError("{0} must be a positive integer".format(name))
+        # max_rounds=0 is explicit: a final no-tool response only;
+        # any tool turn fails the round budget without executing.
+        if (
+            isinstance(self.max_rounds, bool)
+            or not isinstance(self.max_rounds, int)
+            or self.max_rounds < 0
+        ):
+            raise ValueError("max_rounds must be a non-negative integer")
         if (
             isinstance(self.max_total_seconds, bool)
             or not isinstance(self.max_total_seconds, (int, float))
@@ -205,6 +215,7 @@ class ControllerResult(object):
     llm_calls: int
     tool_calls: int
     tool_names: Tuple[str, ...] = ()
+    rounds: int = 0
 
     def public_dict(self, secrets_list=None):
         # type: (Optional[Sequence[str]]) -> Dict[str, object]
@@ -212,6 +223,7 @@ class ControllerResult(object):
             "protocol": self.protocol,
             "llm_calls": self.llm_calls,
             "tool_calls": self.tool_calls,
+            "rounds": self.rounds,
             "tool_names": list(self.tool_names),
             "finish_reason": public_identifier(
                 self.response.finish_reason, secrets_list=secrets_list
@@ -488,6 +500,13 @@ class ToolController(object):
         self._model_max_output_tokens = model_max_output_tokens
         self._telemetry = telemetry
         self._capability = capability
+        self._rounds_used = 0
+
+    @property
+    def rounds_used(self):
+        # type: () -> int
+        """Actual tool rounds consumed by the current/last run."""
+        return self._rounds_used
 
     @property
     def protocol(self):
@@ -554,6 +573,7 @@ class ToolController(object):
         llm_calls = 0
         tool_calls = 0
         rounds = 0
+        self._rounds_used = 0
         input_used = 0
         output_used = 0
         seen_calls = set()  # type: set
@@ -665,6 +685,7 @@ class ToolController(object):
                     started, llm_calls, tool_calls, rounds, output_used, response
                 )
                 rounds += 1
+                self._rounds_used = rounds
                 if rounds > self._limits.max_rounds:
                     raise self._fail(
                         "tool round budget exhausted",
@@ -730,6 +751,7 @@ class ToolController(object):
                     started, llm_calls, tool_calls, rounds, output_used, response
                 )
                 rounds += 1
+                self._rounds_used = rounds
                 if rounds > self._limits.max_rounds:
                     raise self._fail(
                         "tool round budget exhausted",
@@ -759,6 +781,7 @@ class ToolController(object):
                 llm_calls=llm_calls,
                 tool_calls=tool_calls,
                 tool_names=tuple(executed_names),
+                rounds=rounds,
             )
 
     def _complete_with_telemetry(
@@ -967,6 +990,7 @@ class ToolController(object):
             exc.protocol = self._protocol
             exc.llm_calls = llm_calls
             exc.tool_calls = tool_calls
+            exc.rounds = self._rounds_used
             raise
         self._guard_cancel_and_time(started, llm_calls, tool_calls)
         seen_calls.add(fingerprint)
@@ -1036,6 +1060,7 @@ class ToolController(object):
                 protocol=self._protocol,
                 llm_calls=llm_calls,
                 tool_calls=tool_calls,
+                rounds=self._rounds_used,
             ) from exc
         if not plan.fits:
             raise self._fail(
@@ -1102,6 +1127,7 @@ class ToolController(object):
             protocol=self._protocol,
             llm_calls=llm_calls,
             tool_calls=tool_calls,
+            rounds=self._rounds_used,
             finish_reason=finish_reason,
             request_id=request_id,
             actual_model=actual_model,

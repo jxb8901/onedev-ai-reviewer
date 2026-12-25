@@ -74,6 +74,7 @@ __all__ = [
     "digest_knowledge",
     "measure_prompt_bytes",
     "prompt_fits_context",
+    "unwrap_single_json_fence",
 ]
 
 MAX_TITLE_CHARS = 500
@@ -100,14 +101,44 @@ CONTEXT_SAFETY_MARGIN_TOKENS = 512
 _SHA_RE = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 _SEVERITIES = frozenset({"critical", "major", "minor", "info"})
 _RESULT_KEYS = frozenset({"version", "summary", "coverage", "findings"})
-_RESULT_OPTIONAL_KEYS = frozenset({"knowledge_suggestions"})
+_RESULT_OPTIONAL_KEYS = frozenset(
+    {"knowledge_suggestions", "coverage_reason", "coverage_limitations"}
+)
 _FINDING_KEYS = frozenset({"severity", "path", "line", "message", "evidence"})
 _FINDING_OPTIONAL_KEYS = frozenset({"rule_ids", "id"})
 MAX_FINDING_ID_CHARS = 128
 _FINDING_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
-_RULE_ID_RE = re.compile(r"^[a-z][a-z0-9_-]{0,63}$")
+_RULE_ID_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")  # #77
 MAX_FINDING_RULE_IDS = 32
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+# #75 coverage semantics: structured reason taxonomy. The model may
+# emit only model_* reasons; the engine sets the rest. Limitations are
+# orthogonal to completeness (missing external context alone is not
+# incomplete) and are never published.
+MODEL_COVERAGE_REASONS = frozenset(
+    {
+        "model_supplied_diff_unreadable",
+        "model_supplied_diff_apparently_truncated",
+        "model_mandatory_context_missing",
+        "model_unable_to_review_all_supplied_diff",
+        "model_other",
+    }
+)
+ENGINE_COVERAGE_REASONS = frozenset(
+    {
+        "diff_truncated",
+        "diff_evidence_incomplete",
+        "input_budget",
+        "mandatory_context_incomplete",
+        "tool_budget",
+        "output_length",
+        "unspecified",
+    }
+)
+COVERAGE_REASONS = MODEL_COVERAGE_REASONS | ENGINE_COVERAGE_REASONS
+MAX_COVERAGE_LIMITATIONS = 8
+MAX_COVERAGE_LIMITATION_CHARS = 200
 
 
 class Verdict(str, Enum):
@@ -271,6 +302,8 @@ class ValidatedResult:
     summary: str = field(repr=False)
     findings: Tuple[Finding, ...] = ()
     coverage: str = "complete"
+    coverage_reason: str = ""
+    coverage_limitations: Tuple[str, ...] = field(default=(), repr=False)
     knowledge_suggestions: Tuple[Any, ...] = ()
     suggestion_rejections: Tuple[str, ...] = ()
     suggestion_source_indices: Tuple[int, ...] = ()
@@ -314,6 +347,9 @@ class ReviewError(Exception):
         self.model = model if isinstance(model, str) else ""
         # Allowlisted numeric/label diagnostics (fixed bound vs adaptive).
         self.diag_extra = dict(diag_extra) if diag_extra else {}
+        # #75: validated partial result for model-declared incomplete
+        # coverage (local display only; never publishable).
+        self.partial_result = None  # type: Optional[ValidatedResult]
 
 
 def _no_duplicates(pairs: List[Tuple[str, object]]) -> Dict[str, object]:
@@ -380,7 +416,8 @@ class BasicStructuralValidator:
     Failures attach allowlisted ``diag_extra`` so operators can see
     validation_kind (schema / coverage / finding_evidence), rule code,
     field path, expected constraint, and safe actual type/count — never
-    raw model bodies or enterprise diffs. Fail-closed; no repair/retry.
+    raw model bodies or enterprise diffs. Fail-closed; no repair.
+    Bounded recovery (#79) lives in the engine, not the validator.
     """
 
     def validate(self, content: str, review: ReviewInput) -> ValidatedResult:
@@ -508,18 +545,75 @@ class BasicStructuralValidator:
                 ),
             )
         coverage_val = raw["coverage"]
-        if coverage_val != "complete":
+        if coverage_val not in ("complete", "incomplete"):
             raise fail(
-                "coverage: model reported incomplete coverage",
-                rule="coverage_complete",
-                validation_kind="coverage",
+                "schema: model output coverage must be complete or incomplete",
+                rule="coverage_enum",
+                validation_kind="schema",
                 field_path="coverage",
-                expected="complete",
+                expected="complete|incomplete",
                 actual_type=_json_type_name(coverage_val),
-                # Enum-like field: type only — do not treat value length
-                # as a meaningful count.
-                status=ExecutionStatus.INCOMPLETE,
             )
+        coverage_reason = raw.get("coverage_reason", "")
+        if coverage_reason is None:
+            coverage_reason = ""
+        if not isinstance(coverage_reason, str) or (
+            coverage_reason and coverage_reason not in MODEL_COVERAGE_REASONS
+        ):
+            raise fail(
+                "schema: coverage_reason must be a model_* reason code",
+                rule="coverage_reason_enum",
+                validation_kind="schema",
+                field_path="coverage_reason",
+                expected="model_*_reason",
+                actual_type=_json_type_name(coverage_reason),
+            )
+        if coverage_val == "complete" and coverage_reason:
+            raise fail(
+                "schema: complete coverage must not carry a coverage_reason",
+                rule="coverage_reason_complete",
+                validation_kind="schema",
+                field_path="coverage_reason",
+                expected="empty_when_complete",
+                actual_type="str",
+            )
+        if coverage_val == "incomplete" and not coverage_reason:
+            coverage_reason = "unspecified"
+        raw_limitations = raw.get("coverage_limitations", [])
+        if raw_limitations is None:
+            raw_limitations = []
+        if (
+            not isinstance(raw_limitations, list)
+            or len(raw_limitations) > MAX_COVERAGE_LIMITATIONS
+        ):
+            raise fail(
+                "schema: coverage_limitations must be a bounded list",
+                rule="coverage_limitations_list",
+                validation_kind="schema",
+                field_path="coverage_limitations",
+                expected="array:len<=0..{0}".format(MAX_COVERAGE_LIMITATIONS),
+                actual_type=_json_type_name(raw_limitations),
+            )
+        coverage_limitations = []  # type: List[str]
+        for lim_index, limitation in enumerate(raw_limitations):
+            if (
+                not isinstance(limitation, str)
+                or not limitation.strip()
+                or len(limitation) > MAX_COVERAGE_LIMITATION_CHARS
+                or _CONTROL_RE.search(limitation) is not None
+            ):
+                raise fail(
+                    "schema: coverage limitation is invalid",
+                    rule="coverage_limitation_text",
+                    validation_kind="schema",
+                    field_path="coverage_limitations[{0}]".format(lim_index),
+                    expected="bounded_text",
+                    actual_type=_json_type_name(limitation),
+                    actual_count=(
+                        len(limitation) if isinstance(limitation, str) else None
+                    ),
+                )
+            coverage_limitations.append(limitation)
         findings_raw = raw["findings"]
         if not isinstance(findings_raw, list) or len(findings_raw) > MAX_FINDINGS:
             raise fail(
@@ -681,7 +775,7 @@ class BasicStructuralValidator:
                                 len(rule_id) if isinstance(rule_id, str) else None
                             ),
                         )
-                    if rule_id in seen_rules:
+                    if rule_id.lower() in seen_rules:
                         raise fail(
                             "schema: finding rule_ids contain a duplicate",
                             rule="finding_rule_id_duplicate",
@@ -691,7 +785,7 @@ class BasicStructuralValidator:
                             actual_type="str",
                             actual_count=len(rule_id),
                         )
-                    seen_rules.add(rule_id)
+                    seen_rules.add(rule_id.lower())
                     parsed_rules.append(rule_id)
                 rule_ids = tuple(parsed_rules)
             findings.append(
@@ -726,13 +820,35 @@ class BasicStructuralValidator:
                 raw["knowledge_suggestions"],
                 finding_ids=[item.id for item in assigned],
             )
-        return ValidatedResult(
+        result = ValidatedResult(
             summary=summary,
             findings=assigned,
+            coverage=coverage_val,
+            coverage_reason=coverage_reason,
+            coverage_limitations=tuple(coverage_limitations),
             knowledge_suggestions=suggestions,
             suggestion_rejections=rejections,
             suggestion_source_indices=source_indices,
         )
+        if coverage_val != "complete":
+            # #75: findings above are fully validated; preserve them as
+            # a local-only partial result. Never publishable.
+            err = fail(
+                "coverage: model reported incomplete coverage",
+                rule="coverage_complete",
+                validation_kind="coverage",
+                field_path="coverage",
+                expected="complete",
+                actual_type="str",
+                status=ExecutionStatus.INCOMPLETE,
+            )
+            err.diag_extra["coverage_reason"] = coverage_reason
+            err.diag_extra["coverage_limitation_count"] = len(
+                coverage_limitations
+            )
+            err.partial_result = result
+            raise err
+        return result
 
 
 @dataclass(frozen=True)
@@ -803,6 +919,19 @@ class ReviewReport:
     summary: str = field(default="", repr=False)
     findings: Tuple[Finding, ...] = ()
     coverage: str = ""
+    coverage_reason: str = ""
+    coverage_limitations: Tuple[str, ...] = field(default=(), repr=False)
+    # #75 bounded size/limit evidence (never raw source).
+    diff_byte_length: Optional[int] = None
+    changed_path_count: Optional[int] = None
+    prompt_bytes: Optional[int] = None
+    context_length: Optional[int] = None
+    max_context_length: Optional[int] = None
+    server_context_limit: Optional[int] = None
+    effective_context: Optional[int] = None
+    output_reserve_tokens: Optional[int] = None
+    max_output_tokens: Optional[int] = None
+    sent_max_tokens: Optional[int] = None
     knowledge_names: Tuple[str, ...] = ()
     knowledge_digest: str = ""
     knowledge_skipped: Tuple[str, ...] = ()
@@ -843,6 +972,10 @@ class ReviewReport:
     )
     # Sanitized #56 telemetry. Never includes prompts, tools or reasoning.
     telemetry: Optional[Any] = field(default=None, repr=False, compare=False)
+    # #79 recovery: attempts actually run and retries actually used.
+    # Per-attempt sanitized detail rides on the telemetry snapshot.
+    recovery_attempts: int = 1
+    recovery_retries: int = 0
 
     @property
     def exit_code(self) -> int:
@@ -862,6 +995,12 @@ class ReviewReport:
             f"findings: {len(self.findings)}",
             f"published: {str(self.published).lower()}",
         ]
+        if self.recovery_retries:
+            lines.append(
+                "recovery: attempts={0} retries={1}".format(
+                    self.recovery_attempts, self.recovery_retries
+                )
+            )
         if self.publication_outcome:
             lines.append(
                 "publication_outcome: {0}".format(
@@ -916,6 +1055,64 @@ class ReviewReport:
                         _escape_line(getattr(item, "receipt_id", "") or ""),
                     )
                 )
+        if self.coverage_reason:
+            lines.append(
+                "coverage_reason: {0}".format(
+                    _escape_line(self.coverage_reason)
+                )
+            )
+        limitations = tuple(getattr(self, "coverage_limitations", ()) or ())
+        if limitations:
+            lines.append(
+                "coverage_limitations: {0}".format(len(limitations))
+            )
+            for limitation in limitations:
+                lines.append(
+                    "coverage_limitation: {0}".format(
+                        _escape_line(limitation)
+                    )
+                )
+        if self.coverage == "incomplete" and self.findings:
+            lines.append(
+                "partial_findings: incomplete/unverified, local only, "
+                "not publishable"
+            )
+        limit_bits = []
+        for label, value in (
+            ("diff_bytes", self.diff_byte_length),
+            ("changed_paths", self.changed_path_count),
+            ("prompt_bytes", self.prompt_bytes),
+            ("context_length", self.context_length),
+            ("max_context_length", self.max_context_length),
+            ("server_context_limit", self.server_context_limit),
+            ("effective_context", self.effective_context),
+            ("output_reserve_tokens", self.output_reserve_tokens),
+            ("max_output_tokens", self.max_output_tokens),
+            ("sent_max_tokens", self.sent_max_tokens),
+        ):
+            if isinstance(value, int) and not isinstance(value, bool):
+                limit_bits.append("{0}={1}".format(label, value))
+        if limit_bits:
+            lines.append("limits: " + " ".join(limit_bits))
+        if self.finish_reason:
+            lines.append(
+                "finish_reason: {0}".format(
+                    _escape_line(self.finish_reason)
+                )
+            )
+        usage = self.usage
+        if usage is not None and (
+            getattr(usage, "prompt_tokens", None) is not None
+            or getattr(usage, "completion_tokens", None) is not None
+            or getattr(usage, "total_tokens", None) is not None
+        ):
+            lines.append(
+                "reported_usage: prompt={0} completion={1} total={2}".format(
+                    getattr(usage, "prompt_tokens", None),
+                    getattr(usage, "completion_tokens", None),
+                    getattr(usage, "total_tokens", None),
+                )
+            )
         if self.summary:
             lines.append(f"summary: {_escape_line(self.summary)}")
         for finding in self.findings:
@@ -1024,8 +1221,30 @@ _SYSTEM_PROMPT = (
     "metadata alone is not supply. Omit rule_ids for generic findings "
     "and do not invent citations or force a mapping. Supplied rules "
     "are coverage evidence, not proof of reasoning or compliance. "
-    "Report coverage incomplete rather than "
-    "guessing when the diff or requirements are insufficient."
+    "Coverage semantics (#75): complete means you reviewed every "
+    "supplied changed path and hunk in the supplied diff, which the "
+    "engine supplies only after its completeness evidence gate "
+    "(see identity.diff_complete). Missing external context alone "
+    "-- unchanged files, callers, tests, linked issues, requirements "
+    "detail, or optional knowledge/skills not supplied -- is NOT "
+    "incomplete: report complete, record each material limitation in "
+    "optional coverage_limitations (array of at most 8 short strings), "
+    "and do not invent findings or claim full-repository correctness. "
+    "Report incomplete only when the supplied diff itself cannot be "
+    "fully reviewed (unreadable, apparently truncated, mandatory "
+    "context missing, or you could not review all of it); then still "
+    "return every valid finding you found, set coverage_reason to one "
+    "of model_supplied_diff_unreadable, "
+    "model_supplied_diff_apparently_truncated, "
+    "model_mandatory_context_missing, "
+    "model_unable_to_review_all_supplied_diff or model_other, and "
+    "list coverage_limitations. Never force complete. Evidence "
+    "(#76) must be verbatim contiguous whole lines copied exactly "
+    "from the supplied diff (no paraphrase, no ellipsis, no diff "
+    "+/-/space prefix); put explanation in message, and set line to "
+    "null when you cannot reliably identify the source line rather "
+    "than inventing one. Copy rule_ids exactly, including case, "
+    "from the supplied citable rule IDs (#77)."
 )
 
 _SYSTEM_PROMPT = _SYSTEM_PROMPT + " " + SUGGESTION_SYSTEM_INSTRUCTION
@@ -1073,7 +1292,11 @@ def measure_prompt_bytes(
             "target_sha": review.target_sha,
             "merge_base_sha": review.merge_base_sha,
             "changed_paths": list(review.changed_paths),
+            "changed_path_count": len(review.changed_paths),
             "diff_evidence_source": review.diff_evidence_source,
+            "diff_complete": bool(getattr(review, "diff_complete", False)),
+            "diff_truncated": bool(getattr(review, "diff_truncated", False)),
+            "diff_byte_length": getattr(review, "diff_byte_length", None),
         },
         "requirements": review.requirements,
         "knowledge": [
@@ -1177,6 +1400,469 @@ def _verdict(findings: Tuple[Finding, ...]) -> Verdict:
     return Verdict.NO_FINDINGS
 
 
+# ---------------------------------------------------------------------------
+# Bounded review recovery (#79)
+# ---------------------------------------------------------------------------
+# One shared extra-attempt allowance across transport and validation
+# failures. The adapter and tool controller never retry internally, so
+# there is no nested amplification: total attempts are at most
+# ``1 + max_retries`` and cumulative call/token/time accounting (and,
+# for tool protocols, the existing cumulative controller caps) is
+# shared across attempts instead of being refreshed per attempt.
+
+RECOVERY_REASONS = frozenset(
+    {
+        "malformed_json",
+        "empty_response",
+        "incomplete_coverage",
+        "output_length",
+        "transient_http",
+    }
+)
+# Bounded exponential backoff for transient HTTP only (seconds).
+RECOVERY_BACKOFF_BASE_SECONDS = 0.5
+RECOVERY_BACKOFF_MAX_SECONDS = 8.0
+
+_FENCE_RE = re.compile(
+    r"\A```[ \t]*(?:json)?[ \t]*\r?\n(.*?)\r?\n?```[ \t]*\Z",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def unwrap_single_json_fence(content):
+    # type: (object) -> Optional[str]
+    """Return the inner text of an unambiguous single JSON fence.
+
+    Deterministic and narrow (#79): the whole (stripped) content must
+    be exactly one fenced block, tagged ``json`` or untagged, whose
+    body is a single JSON object. Prose around the fence, multiple
+    fences, other language tags, arrays/scalars and bodies that do
+    not parse as one object are *not* unwrapped; strict schema
+    validation then applies to the original text unchanged. This is
+    not repair: duplicate keys / nonstandard constants inside the
+    object still fail the strict validator.
+    """
+    if not isinstance(content, str):
+        return None
+    text = content.strip()
+    if not text.startswith("```") or not text.endswith("```"):
+        return None
+    # Exactly two fence markers: an inner fence makes it ambiguous.
+    if text.count("```") != 2:
+        return None
+    match = _FENCE_RE.match(text)
+    if match is None:
+        return None
+    inner = match.group(1).strip()
+    if not inner.startswith("{") or not inner.endswith("}"):
+        return None
+    try:
+        parsed = json.loads(
+            inner,
+            object_pairs_hook=_no_duplicates,
+            parse_constant=_reject_constant,
+        )
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    return inner
+
+
+def _recovery_reason(exc):
+    # type: (ReviewError) -> str
+    """Classify a failure for #79 eligibility; ``""`` means no retry.
+
+    Eligible only: malformed/empty model JSON, model-declared
+    incomplete coverage of the fully supplied diff, output-length
+    truncation, and transient HTTP 429/5xx. Everything else --
+    missing/truncated input, invalid config, Git/auth, schema or
+    finding-evidence violations, tool/budget exhaustion, timeouts,
+    other 4xx, publication -- is permanent for this run.
+    """
+    diag = getattr(exc, "diag_extra", None) or {}
+    rule = str(diag.get("rule") or "")
+    tool_reason = str(diag.get("tool_reason") or "")
+    cause = getattr(exc, "__cause__", None)
+    cause_name = type(cause).__name__ if cause is not None else ""
+    http_status = getattr(exc, "http_status", None)
+    if http_status is None and cause is not None:
+        http_status = getattr(cause, "http_status", None)
+    finish_reason = getattr(exc, "finish_reason", "") or ""
+    if not finish_reason and cause is not None:
+        finish_reason = getattr(cause, "finish_reason", "") or ""
+
+    # Publication / input / config / Git stages never retry. The
+    # attempt loop only wraps llm+validate, but stay explicit.
+    if exc.stage not in ("llm", "llm.parse", "llm.transport", "validate", "tools"):
+        return ""
+    if tool_reason in (
+        "llm_call_budget",
+        "tool_call_budget",
+        "tool_round_budget",
+        "input_token_budget",
+        "output_token_budget",
+        "final_response_reserve",
+        "response_budget_overflow",
+        "timeout",
+        "cancelled",
+        "mandatory_overflow",
+        "invalid_budget",
+        "missing_model_output_cap",
+        "empty_registry",
+    ):
+        return ""
+    # Model-declared incomplete coverage: validated partial result.
+    partial = getattr(exc, "partial_result", None)
+    if partial is not None and getattr(partial, "coverage", "") == "incomplete":
+        reason = getattr(partial, "coverage_reason", "") or ""
+        if reason in MODEL_COVERAGE_REASONS or reason in ("", "unspecified"):
+            return "incomplete_coverage"
+        return ""
+    if rule == "coverage_complete" and diag.get("validation_kind") == "coverage":
+        cov_reason = str(diag.get("coverage_reason") or "")
+        if cov_reason in MODEL_COVERAGE_REASONS or cov_reason in (
+            "",
+            "unspecified",
+        ):
+            return "incomplete_coverage"
+        return ""
+    if (
+        finish_reason == "length"
+        or rule == "output_length"
+        or cause_name == "TruncatedResponseError"
+    ):
+        return "output_length"
+    if isinstance(http_status, int) and not isinstance(http_status, bool):
+        if http_status == 429 or 500 <= http_status <= 599:
+            return "transient_http"
+        return ""
+    if cause_name == "EmptyResponseError" or rule == "empty_content":
+        return "empty_response"
+    # Adapter MalformedResponseError (gateway envelope/usage) is a
+    # protocol failure, not malformed model JSON: permanent.
+    if rule == "json_parse" or tool_reason == "malformed_json_tool":
+        return "malformed_json"
+    # Injected oar.result validator: only its malformed/empty payload
+    # failures are eligible, never schema/coverage detail failures.
+    if cause_name == "ValidationError":
+        text = str(cause).lower()
+        if "payload is empty" in text:
+            return "empty_response"
+        if "malformed or truncated json" in text:
+            return "malformed_json"
+    return ""
+
+
+def _response_shape_length(response):
+    # type: (Any) -> Any
+    """Sanitized response shape + byte length for #79 telemetry.
+
+    Shape is an allowlisted label only; length is the UTF-8 byte
+    count of the content. Raw content never leaves this helper.
+    No response (transport failure) is ``("none", None)``.
+    """
+    if response is None:
+        return "none", None
+    content = getattr(response, "content", None)
+    if not isinstance(content, str):
+        return "none", None
+    length = len(content.encode("utf-8", "replace"))
+    text = content.strip()
+    if not text:
+        return "empty", length
+    if unwrap_single_json_fence(content) is not None or text.startswith("```"):
+        return "fenced_json", length
+    try:
+        parsed = json.loads(text)
+    except (ValueError, RecursionError):
+        return "text", length
+    if isinstance(parsed, dict):
+        return "json_object", length
+    if isinstance(parsed, list):
+        return "json_array", length
+    return "json_scalar", length
+
+
+class _RecoveryBudgetError(Exception):
+    """Cumulative recovery budget would be exceeded by the next call."""
+
+    def __init__(self, bound_name):
+        # type: (str) -> None
+        super(_RecoveryBudgetError, self).__init__(
+            "cumulative recovery budget exhausted ({0})".format(bound_name)
+        )
+        self.bound_name = bound_name
+
+
+class _RecoveryBudget(object):
+    """Cumulative call/token/time accounting shared across attempts.
+
+    Checked before *every* LLM call (including tool-loop calls) via
+    :class:`_BudgetedClient`. Unknown usage is accounted
+    conservatively: estimated input bytes and the sent output cap.
+    Tool protocols keep their existing cumulative controller caps
+    (calls/tools/input/output/time) across attempts; protocol
+    ``none`` is capped at the per-call bounds times the attempt
+    allowance, which is the hard bound the extra attempts may spend.
+    """
+
+    def __init__(
+        self,
+        *,
+        protocol,
+        allowance,
+        output_fallback_tokens,
+        started,
+    ):
+        # type: (str, int, int, float) -> None
+        from oar.tools import ToolLimits
+
+        defaults = ToolLimits()
+        self.protocol = protocol
+        self.allowance = allowance
+        self.attempts_allowed = 1 + allowance
+        self.output_fallback_tokens = max(1, int(output_fallback_tokens))
+        self.started = started
+        self.calls = 0
+        self.tool_calls = 0
+        # Actual cumulative tool rounds, tracked independently of
+        # tool calls (one native round may carry several calls).
+        self.rounds = 0
+        self.accounted_input = 0
+        self.accounted_output = 0
+        self._reported_prompt = 0
+        self._reported_completion = 0
+        self._reported_total = 0
+        self._prompt_complete = True
+        self._completion_complete = True
+        self._total_complete = True
+        if protocol == "none":
+            self.max_calls = self.attempts_allowed
+            self.max_tool_calls = 0
+            # Set lazily from the first call's estimate/sent cap so a
+            # large-but-legal first prompt is never blocked by a cap
+            # invented for recovery; retries must fit the same bound.
+            self.max_input_tokens = None  # type: Optional[int]
+            self.max_output_tokens = None  # type: Optional[int]
+            self.max_total_seconds = None  # type: Optional[float]
+            self.final_output_reserve_tokens = self.output_fallback_tokens
+            self.max_rounds = 0
+        else:
+            self.max_calls = defaults.max_llm_calls
+            self.max_tool_calls = defaults.max_tool_calls
+            self.max_input_tokens = defaults.max_cumulative_input_tokens
+            self.max_output_tokens = defaults.max_cumulative_output_tokens
+            self.max_total_seconds = float(defaults.max_total_seconds)
+            self.final_output_reserve_tokens = (
+                defaults.final_output_reserve_tokens
+            )
+            self.max_rounds = defaults.max_rounds
+
+    def elapsed_seconds(self):
+        # type: () -> float
+        return max(0.0, time.monotonic() - self.started)
+
+    def check_before_call(self, estimated_input, sent_max_tokens):
+        # type: (int, Optional[int]) -> None
+        sent = sent_max_tokens
+        if sent is None or sent <= 0:
+            sent = self.output_fallback_tokens
+        if self.max_input_tokens is None:
+            self.max_input_tokens = self.attempts_allowed * max(
+                1, int(estimated_input)
+            )
+        if self.max_output_tokens is None:
+            self.max_output_tokens = self.attempts_allowed * int(sent)
+        if self.calls + 1 > self.max_calls:
+            raise _RecoveryBudgetError("llm_calls")
+        if self.accounted_input + int(estimated_input) > self.max_input_tokens:
+            raise _RecoveryBudgetError("input_tokens")
+        if self.accounted_output + int(sent) > self.max_output_tokens:
+            raise _RecoveryBudgetError("output_tokens")
+        if (
+            self.max_total_seconds is not None
+            and self.elapsed_seconds() >= self.max_total_seconds
+        ):
+            raise _RecoveryBudgetError("total_seconds")
+
+    def record_call(self, estimated_input, sent_max_tokens, response):
+        # type: (int, Optional[int], Any) -> None
+        """Account one finished/failed call; unknown usage is conservative."""
+        sent = sent_max_tokens
+        if sent is None or sent <= 0:
+            sent = self.output_fallback_tokens
+        usage = getattr(response, "usage", None) if response is not None else None
+        prompt = getattr(usage, "prompt_tokens", None)
+        completion = getattr(usage, "completion_tokens", None)
+        total = getattr(usage, "total_tokens", None)
+        for value in (prompt, completion, total):
+            if value is not None and (
+                isinstance(value, bool)
+                or not isinstance(value, int)
+                or value < 0
+            ):
+                prompt = completion = total = None
+                break
+        self.calls += 1
+        self.accounted_input += prompt if prompt is not None else int(
+            estimated_input
+        )
+        self.accounted_output += (
+            completion if completion is not None else int(sent)
+        )
+        if prompt is None:
+            self._prompt_complete = False
+        else:
+            self._reported_prompt += prompt
+        if completion is None:
+            self._completion_complete = False
+        else:
+            self._reported_completion += completion
+        call_total = total
+        if call_total is None and prompt is not None and completion is not None:
+            call_total = prompt + completion
+        if call_total is None:
+            self._total_complete = False
+        else:
+            self._reported_total += call_total
+
+    def cumulative_usage(self):
+        # type: () -> Usage
+        """Reported usage summed across attempts; unknown stays unknown."""
+        if not self.calls:
+            return Usage()
+        return Usage(
+            prompt_tokens=self._reported_prompt
+            if self._prompt_complete
+            else None,
+            completion_tokens=self._reported_completion
+            if self._completion_complete
+            else None,
+            total_tokens=self._reported_total
+            if self._total_complete
+            else None,
+        )
+
+    def permits_next_attempt(self, estimated_input, sent_max_tokens):
+        # type: (int, Optional[int]) -> bool
+        """True when a restarted attempt can start within budget."""
+        sent = sent_max_tokens
+        if sent is None or sent <= 0:
+            sent = self.output_fallback_tokens
+        if self.calls + 1 > self.max_calls:
+            return False
+        if self.protocol != "none":
+            # Exhausted rounds alone still permit a restarted
+            # attempt, but only as an explicit final no-tool
+            # response: remaining_tool_limits grants max_rounds=0
+            # and any tool turn then fails without executing.
+            if self.tool_calls >= self.max_tool_calls:
+                return False
+            if (
+                self.max_total_seconds is not None
+                and self.elapsed_seconds() >= self.max_total_seconds
+            ):
+                return False
+            if (
+                self.max_output_tokens is not None
+                and self.accounted_output >= self.max_output_tokens
+            ):
+                return False
+        if (
+            self.max_input_tokens is not None
+            and self.accounted_input + int(estimated_input)
+            > self.max_input_tokens
+        ):
+            return False
+        if self.protocol == "none":
+            if (
+                self.max_output_tokens is not None
+                and self.accounted_output + int(sent) > self.max_output_tokens
+            ):
+                return False
+        return True
+
+    def remaining_tool_limits(self, max_result_bytes):
+        # type: (int) -> Any
+        """Controller limits reduced by cumulative use (tool protocols).
+
+        Returns ``None`` when no further tool-protocol call fits.
+        """
+        from oar.tools import ToolLimits
+
+        if self.protocol == "none":
+            return None
+        remaining_calls = self.max_calls - self.calls
+        remaining_tools = self.max_tool_calls - self.tool_calls
+        remaining_input = int(self.max_input_tokens or 0) - self.accounted_input
+        remaining_output = (
+            int(self.max_output_tokens or 0) - self.accounted_output
+        )
+        remaining_seconds = float(self.max_total_seconds or 0) - (
+            self.elapsed_seconds()
+        )
+        # Rounds are actual cumulative rounds, never inferred from
+        # tool calls and never refreshed: exhaustion yields an
+        # explicit max_rounds=0 (final no-tool response only).
+        remaining_rounds = max(0, self.max_rounds - self.rounds)
+        if (
+            remaining_calls <= 0
+            or remaining_tools <= 0
+            or remaining_input <= 0
+            or remaining_output <= 0
+            or remaining_seconds <= 0
+        ):
+            return None
+        return ToolLimits(
+            max_llm_calls=remaining_calls,
+            max_tool_calls=remaining_tools,
+            max_rounds=remaining_rounds,
+            max_total_seconds=remaining_seconds,
+            max_result_bytes=max_result_bytes,
+            max_cumulative_input_tokens=remaining_input,
+            max_cumulative_output_tokens=remaining_output,
+            final_output_reserve_tokens=min(
+                self.final_output_reserve_tokens, remaining_output
+            ),
+        )
+
+
+class _BudgetedClient(object):
+    """LLM client wrapper enforcing the cumulative recovery budget.
+
+    The check runs before every delegated call, including calls the
+    tool controller makes inside one attempt. Failed calls are
+    accounted conservatively (unknown usage). No retry happens here.
+    """
+
+    def __init__(self, inner, budget):
+        # type: (Any, _RecoveryBudget) -> None
+        self._inner = inner
+        self._budget = budget
+
+    def complete(self, request):
+        # type: (Any) -> Any
+        from oar.tools import estimate_request_tokens
+
+        estimated = estimate_request_tokens(
+            request.messages, getattr(request, "tools", ()) or ()
+        )
+        sent = getattr(request, "max_tokens", None)
+        self._budget.check_before_call(estimated, sent)
+        try:
+            response = self._inner.complete(request)
+        except Exception:
+            self._budget.record_call(estimated, sent, None)
+            raise
+        self._budget.record_call(estimated, sent, response)
+        return response
+
+    def __getattr__(self, name):
+        # type: (str) -> Any
+        return getattr(self._inner, name)
+
+
 class ReviewEngine:
     """One review run; injected clients, no memory or agent loop."""
 
@@ -1202,6 +1888,8 @@ class ReviewEngine:
         on_reasoning=None,  # type: Optional[Any]
         tool_protocol="none",  # type: str
         max_output_tokens=None,  # type: Optional[int]
+        recovery=None,  # type: Optional[Any]
+        recovery_sleeper=None,  # type: Optional[Any]
     ):
         # type: (...) -> None
         if context_limit_tokens is not None and (
@@ -1267,6 +1955,34 @@ class ReviewEngine:
         ):
             raise ValueError("max_output_tokens must be a positive integer or None")
         self._max_output_tokens = max_output_tokens
+        # #79 bounded recovery. ``recovery`` is the trusted
+        # review.recovery config (oar.config.RecoveryConfig); None
+        # means the trusted defaults (enabled, one extra attempt).
+        # The hard bound is enforced here as well as in config
+        # parsing so no caller can widen the allowance.
+        from oar.config import MAX_RECOVERY_RETRIES, RecoveryConfig
+
+        if recovery is None:
+            recovery = RecoveryConfig()
+        enabled = getattr(recovery, "enabled", None)
+        max_retries = getattr(recovery, "max_retries", None)
+        if not isinstance(enabled, bool) or (
+            isinstance(max_retries, bool)
+            or not isinstance(max_retries, int)
+            or not 0 <= max_retries <= MAX_RECOVERY_RETRIES
+        ):
+            raise ValueError(
+                "recovery must be a RecoveryConfig with max_retries "
+                "in 0..{0}".format(MAX_RECOVERY_RETRIES)
+            )
+        self._recovery_enabled = enabled
+        self._recovery_max_retries = max_retries
+        self._recovery_allowance = max_retries if enabled else 0
+        if recovery_sleeper is not None and not callable(recovery_sleeper):
+            raise ValueError("recovery_sleeper must be callable or None")
+        self._recovery_sleeper = (
+            recovery_sleeper if recovery_sleeper is not None else time.sleep
+        )
         # Credential values the caller knows (e.g. read via api_key_env)
         # so diagnostics can redact them; never rendered anywhere.
         from oar.diagnostics import expand_credential_secrets
@@ -1364,6 +2080,19 @@ class ReviewEngine:
             requested_model=model,
             diff_evidence_source=review.diff_evidence_source,
             diff=review.diff,
+            diff_byte_length=(
+                review.diff_byte_length
+                if isinstance(review.diff_byte_length, int)
+                else len(review.diff.encode("utf-8", "replace"))
+            ),
+            changed_path_count=len(review.changed_paths),
+            context_length=self._context_limit_tokens,
+            max_context_length=self._max_context_length,
+            server_context_limit=self._server_context_limit,
+            output_reserve_tokens=self._output_reserve_tokens or None,
+            max_output_tokens=self._max_output_tokens,
+            recovery_attempts=1,
+            recovery_retries=0,
         )
         attribution: Dict[str, Any] = {}
         # Wall time from review start to result ready, excluding publication.
@@ -1427,12 +2156,94 @@ class ReviewEngine:
                         budget_extra.setdefault("bound_kind", bound_kind)
             elif getattr(exc, "diag_extra", None):
                 budget_extra = dict(exc.diag_extra)
+            if attribution.get("recovery_retries"):
+                if budget_extra is None:
+                    budget_extra = {}
+                budget_extra.setdefault(
+                    "recovery_attempts",
+                    attribution.get("recovery_attempts", 1),
+                )
+                budget_extra.setdefault(
+                    "recovery_retries", attribution.get("recovery_retries", 0)
+                )
+                reason = _recovery_reason(exc)
+                if reason:
+                    budget_extra.setdefault("recovery_reason", reason)
             run_telemetry = getattr(self, "_run_telemetry", None)
+            partial = getattr(exc, "partial_result", None)
             if run_telemetry is not None and exc.stage == "validate":
-                run_telemetry.mark_validation("failed")
+                run_telemetry.mark_validation(
+                    "incomplete" if partial is not None else "failed"
+                )
+            # #75: structured coverage reason for every incomplete
+            # source; limitation text stays local-only.
+            reason = ""
+            diag = getattr(exc, "diag_extra", None) or {}
+            if partial is not None:
+                reason = (
+                    getattr(partial, "coverage_reason", "") or "unspecified"
+                )
+            elif diag.get("coverage_reason") in COVERAGE_REASONS:
+                reason = str(diag["coverage_reason"])
+            elif exc.finish_reason == "length" or diag.get("rule") == (
+                "output_length"
+            ):
+                reason = "output_length"
+            elif bound_kind == "evidence":
+                reason = (
+                    "diff_truncated"
+                    if diag.get("bound_name") == "diff_truncated"
+                    else "diff_evidence_incomplete"
+                )
+            elif bound_kind in ("fixed_input", "adaptive_budget"):
+                reason = "input_budget"
+            elif bound_kind == "knowledge":
+                reason = "mandatory_context_incomplete"
+            elif diag.get("tool_reason"):
+                reason = "tool_budget"
+            if exc.status is ExecutionStatus.INCOMPLETE and reason:
+                session.set_coverage(CoverageInfo(
+                    mandatory_complete=False,
+                    truncated=reason in ("diff_truncated", "output_length"),
+                    detail="incomplete: {0}".format(reason),
+                    reason=reason,
+                    limitation_count=len(
+                        getattr(partial, "coverage_limitations", ()) or ()
+                    ),
+                ))
+                attribution.setdefault("coverage", "incomplete")
+                attribution["coverage_reason"] = reason
             self._record_failure(
                 session, exc, attribution, budget_extra=budget_extra
             )
+            extra = {}
+            if partial is not None:
+                session.add_redaction_context(
+                    prompts=(
+                        partial.summary,
+                        *(f.message for f in partial.findings),
+                        *(f.evidence for f in partial.findings),
+                        *tuple(
+                            getattr(partial, "coverage_limitations", ())
+                            or ()
+                        ),
+                    )
+                )
+                extra = {
+                    "summary": partial.summary,
+                    "findings": partial.findings,
+                    "coverage": "incomplete",
+                    "coverage_reason": reason or "unspecified",
+                    "coverage_limitations": tuple(
+                        getattr(partial, "coverage_limitations", ()) or ()
+                    ),
+                    "knowledge_suggestions": tuple(
+                        getattr(partial, "knowledge_suggestions", ()) or ()
+                    ),
+                    "suggestion_rejections": tuple(
+                        getattr(partial, "suggestion_rejections", ()) or ()
+                    ),
+                }
             return finish(
                 exc.status,
                 Verdict.UNDETERMINED,
@@ -1440,6 +2251,7 @@ class ReviewEngine:
                 trusted_failure_diagnostic=self._trusted_failure_text(
                     exc, session
                 ),
+                **extra
             )
 
         try:
@@ -1497,6 +2309,18 @@ class ReviewEngine:
                 prompts=tuple(k.content for k in knowledge)
             )
             prompt = self._build_prompt(review, knowledge, limit)
+            attribution["prompt_bytes"] = measure_prompt_bytes(
+                review,
+                knowledge,
+                self._extra_system,
+                tool_protocol=self._tool_protocol,
+            )
+            if self._last_budget is not None:
+                _bp = self._last_budget.public_dict()
+                if isinstance(_bp.get("effective_context"), int):
+                    attribution["effective_context"] = _bp[
+                        "effective_context"
+                    ]
             from oar.telemetry import estimate_review_categories
 
             categories = estimate_review_categories(
@@ -1553,35 +2377,202 @@ class ReviewEngine:
                 ),
             )
             session.add_redaction_context(prompts=(prompt,))
-            response = self._call_llm(
-                model,
-                prompt,
-                run_id,
-                attribution,
-                session,
-                system_prompt=system_prompt,
+            # ---- Bounded recovery attempt loop (#79) ----
+            # The diff, model, profile/extra system, knowledge,
+            # prompt and protocol are fixed before the loop and are
+            # reused verbatim on every attempt; knowledge is never
+            # reloaded. Attempt-local tool supplies/citations are
+            # rolled back to the pre-attempt baseline before a retry,
+            # while cumulative call/token/time accounting (budget
+            # tracker + telemetry) is preserved. Only the final
+            # validated complete result can complete or publish, and
+            # publication below runs at most once.
+            from oar.skills import (
+                restore_skill_attempt_state,
+                snapshot_skill_attempt_state,
             )
-            knowledge = self._refresh_supplied_knowledge(
-                knowledge, attribution, session
+            from oar.tools import estimate_request_tokens
+
+            allowance = self._recovery_allowance
+            budget = None
+            if self._recovery_enabled:
+                budget = _RecoveryBudget(
+                    protocol=self._tool_protocol,
+                    allowance=allowance,
+                    output_fallback_tokens=max(
+                        1,
+                        self._max_output_tokens
+                        or self._output_reserve_tokens
+                        or 1,
+                    ),
+                    started=started,
+                )
+            self._recovery_budget = budget
+            initial_knowledge = knowledge
+            initial_attribution = dict(attribution)
+            initial_citable = self._citable_rule_ids
+            initial_rule_digest = self._rule_digest
+            initial_supplied = self._supplied_rule_ids
+            skill_snapshot = snapshot_skill_attempt_state(self._knowledge)
+            estimated_initial = estimate_request_tokens(
+                (Message("system", system_prompt), Message("user", prompt)),
+                (),
             )
-            session.set_model(
-                actual_model=attribution.get("actual_model", ""),
-                request_id=attribution.get("request_id", ""),
+            sent_initial = (
+                self._max_output_tokens
+                if self._tool_protocol == "none"
+                else None
             )
-            session.record_stage(
-                "llm", ExecutionStatus.COMPLETED, message="response received",
-                request_id=attribution.get("request_id", ""),
-                actual_model=attribution.get("actual_model", ""),
-            )
-            self._refresh_citable_rules(knowledge)
-            attribution.update(
-                rule_digest=self._rule_digest,
-                supplied_rule_ids=self._supplied_rule_ids,
-            )
-            result = self._validate(response, review)
-            run_telemetry = getattr(self, "_run_telemetry", None)
-            if run_telemetry is not None:
-                run_telemetry.mark_validation("ok")
+            attempt = 0
+            retries_used = 0
+            while True:
+                attempt += 1
+                response = None
+                attribution["recovery_attempts"] = attempt
+                attribution["recovery_retries"] = retries_used
+                run_telemetry = getattr(self, "_run_telemetry", None)
+                if run_telemetry is not None:
+                    run_telemetry.current_attempt = attempt
+                    if attempt > 1:
+                        # Validation outcome is attempt-local; call
+                        # and token accounting stays cumulative.
+                        run_telemetry.validation = ""
+                try:
+                    response = self._call_llm(
+                        model,
+                        prompt,
+                        run_id,
+                        attribution,
+                        session,
+                        system_prompt=system_prompt,
+                        budget=budget,
+                    )
+                    knowledge = self._refresh_supplied_knowledge(
+                        knowledge, attribution, session
+                    )
+                    session.set_model(
+                        actual_model=attribution.get("actual_model", ""),
+                        request_id=attribution.get("request_id", ""),
+                    )
+                    session.record_stage(
+                        "llm",
+                        ExecutionStatus.COMPLETED,
+                        message="response received (attempt {0})".format(
+                            attempt
+                        ),
+                        request_id=attribution.get("request_id", ""),
+                        actual_model=attribution.get("actual_model", ""),
+                    )
+                    self._refresh_citable_rules(knowledge)
+                    attribution.update(
+                        rule_digest=self._rule_digest,
+                        supplied_rule_ids=self._supplied_rule_ids,
+                    )
+                    result = self._validate(response, review)
+                except ReviewError as exc:
+                    reason = (
+                        _recovery_reason(exc)
+                        if self._recovery_enabled
+                        else ""
+                    )
+                    will_retry = False
+                    backoff_ms = 0
+                    if reason and retries_used < allowance and budget is not None:
+                        if reason == "transient_http":
+                            delay = min(
+                                RECOVERY_BACKOFF_MAX_SECONDS,
+                                RECOVERY_BACKOFF_BASE_SECONDS
+                                * (2 ** retries_used),
+                            )
+                            backoff_ms = int(delay * 1000)
+                            self._recovery_sleeper(delay)
+                        # Budget is re-checked after any backoff and
+                        # again before every call in the next attempt.
+                        will_retry = budget.permits_next_attempt(
+                            estimated_initial, sent_initial
+                        )
+                    run_telemetry = getattr(self, "_run_telemetry", None)
+                    if run_telemetry is not None:
+                        diag = getattr(exc, "diag_extra", None) or {}
+                        run_telemetry.record_recovery_attempt(
+                            attempt,
+                            "incomplete"
+                            if exc.status is ExecutionStatus.INCOMPLETE
+                            else "failed",
+                            reason=reason
+                            or (
+                                "disabled"
+                                if not self._recovery_enabled
+                                else "permanent"
+                            ),
+                            will_retry=will_retry,
+                            http_status=exc.http_status,
+                            finish_reason=exc.finish_reason,
+                            validation_rule=str(diag.get("rule") or ""),
+                            response_shape=_response_shape_length(response)[0],
+                            response_length=_response_shape_length(response)[1],
+                            backoff_ms=backoff_ms if will_retry else 0,
+                            llm_calls=budget.calls if budget else None,
+                            accounted_input_tokens=(
+                                budget.accounted_input if budget else None
+                            ),
+                            accounted_output_tokens=(
+                                budget.accounted_output if budget else None
+                            ),
+                            elapsed_ms=int(
+                                (time.monotonic() - started) * 1000
+                            ),
+                        )
+                    if not will_retry:
+                        if budget is not None:
+                            # Cumulative reported usage across attempts;
+                            # unknown stays unknown.
+                            attribution["usage"] = budget.cumulative_usage()
+                        raise
+                    retries_used += 1
+                    # Reset attempt-local state; preserve cumulative
+                    # accounting, redaction context and the immutable
+                    # prompt/knowledge baseline.
+                    restore_skill_attempt_state(
+                        self._knowledge, skill_snapshot
+                    )
+                    knowledge = initial_knowledge
+                    self._citable_rule_ids = initial_citable
+                    self._rule_digest = initial_rule_digest
+                    self._supplied_rule_ids = initial_supplied
+                    self._last_controller_result = None
+                    preserved_attempts = attempt
+                    attribution.clear()
+                    attribution.update(initial_attribution)
+                    attribution["recovery_attempts"] = preserved_attempts
+                    attribution["recovery_retries"] = retries_used
+                    continue
+                # Validated complete result for this attempt.
+                if budget is not None:
+                    attribution["usage"] = budget.cumulative_usage()
+                run_telemetry = getattr(self, "_run_telemetry", None)
+                if run_telemetry is not None:
+                    run_telemetry.mark_validation("ok")
+                    run_telemetry.record_recovery_attempt(
+                        attempt,
+                        "completed",
+                        reason="",
+                        will_retry=False,
+                        finish_reason=str(
+                            attribution.get("finish_reason", "") or ""
+                        ),
+                        response_shape=_response_shape_length(response)[0],
+                        response_length=_response_shape_length(response)[1],
+                        llm_calls=budget.calls if budget else None,
+                        accounted_input_tokens=(
+                            budget.accounted_input if budget else None
+                        ),
+                        accounted_output_tokens=(
+                            budget.accounted_output if budget else None
+                        ),
+                        elapsed_ms=int((time.monotonic() - started) * 1000),
+                    )
+                break
             session.add_redaction_context(
                 prompts=(
                     result.summary,
@@ -1614,6 +2605,9 @@ class ReviewEngine:
             session.set_coverage(CoverageInfo(
                 mandatory_complete=True, truncated=False,
                 detail=detail,
+                limitation_count=len(
+                    getattr(result, "coverage_limitations", ()) or ()
+                ),
             ))
         except ReviewError as exc:
             return fail(exc)
@@ -1627,6 +2621,10 @@ class ReviewEngine:
             summary=result.summary,
             findings=result.findings,
             coverage=result.coverage,
+            coverage_reason=getattr(result, "coverage_reason", "") or "",
+            coverage_limitations=tuple(
+                getattr(result, "coverage_limitations", ()) or ()
+            ),
             knowledge_suggestions=tuple(
                 getattr(result, "knowledge_suggestions", ()) or ()
             ),
@@ -1861,6 +2859,31 @@ class ReviewEngine:
                 attribution.get("actual_model", "") or exc.actual_model
             )
 
+    def _sync_recovery_tool_calls(self, budget, controller=None, rounds_base=0):
+        # type: (Optional[_RecoveryBudget], Any, int) -> None
+        """Fold cumulative tool calls and actual rounds into budget.
+
+        Rounds come from the controller that ran this attempt
+        (success, controller error and transport error alike), so
+        a restarted attempt never regains a spent round. Idempotent
+        for a given attempt via ``rounds_base``.
+        """
+        if budget is None:
+            return
+        if controller is not None:
+            used = getattr(controller, "rounds_used", None)
+            if isinstance(used, int) and not isinstance(used, bool) and used >= 0:
+                budget.rounds = max(budget.rounds, rounds_base + used)
+        telemetry = getattr(self, "_run_telemetry", None)
+        if telemetry is None:
+            return
+        try:
+            tool_calls = telemetry.snapshot().tool_calls
+        except Exception:
+            return
+        if isinstance(tool_calls, int) and tool_calls > budget.tool_calls:
+            budget.tool_calls = tool_calls
+
     def _call_llm(
         self,
         model: str,
@@ -1869,6 +2892,7 @@ class ReviewEngine:
         attribution: Dict[str, Any],
         session: DiagnosticSession,
         system_prompt: Optional[str] = None,
+        budget=None,  # type: Optional[_RecoveryBudget]
     ) -> Any:
         # Default matches measure_prompt_bytes / session redaction: fixed
         # Traditional Chinese system prompt (#57), never the bare English
@@ -1880,6 +2904,8 @@ class ReviewEngine:
                 self._extra_system, tool_protocol=self._tool_protocol
             )
         )
+        controller = None
+        rounds_base = budget.rounds if budget is not None else 0
         try:
             # Shared controller (#54/#55). Protocol none stays single-shot
             # with no tools. json/native are used only when explicitly
@@ -1901,7 +2927,7 @@ class ReviewEngine:
             protocol = self._tool_protocol or PROTOCOL_NONE
             registry = ToolRegistry()
             limits = None
-            budget = None
+            budget_settings = None
             model_cap = self._max_output_tokens
             skill_provider = None
             if protocol != PROTOCOL_NONE:
@@ -1915,7 +2941,7 @@ class ReviewEngine:
                     )
                     limits = ToolLimits(max_result_bytes=result_limit)
                 if self._context_limit_tokens is not None:
-                    budget = BudgetSettings(
+                    budget_settings = BudgetSettings(
                         context_length=self._context_limit_tokens,
                         max_context_length=self._max_context_length,
                         server_context_limit=self._server_context_limit,
@@ -1926,20 +2952,38 @@ class ReviewEngine:
                         ),
                         output_reserve_tokens=max(1, self._output_reserve_tokens),
                     )
+            if protocol != PROTOCOL_NONE and budget is not None:
+                # #79: controller caps are cumulative across attempts,
+                # reduced by everything earlier attempts already spent.
+                result_limit = 32 * 1024
+                if skill_provider is not None:
+                    result_limit = max(
+                        result_limit,
+                        skill_provider.spec.max_file_bytes + 2048,
+                    )
+                limits = budget.remaining_tool_limits(result_limit)
+                if limits is None:
+                    raise _RecoveryBudgetError("tool_budget")
             llm = self._llm
+            if budget is not None:
+                # Checked before every call, tool-loop calls included.
+                llm = _BudgetedClient(llm, budget)
             if protocol != PROTOCOL_NONE:
-                llm = _SkillDeliveryClient(self._llm, self._knowledge)
+                llm = _SkillDeliveryClient(llm, self._knowledge)
             controller = ToolController(
                 llm,
                 protocol=protocol,
                 registry=registry,
                 limits=limits,
-                budget=budget,
+                budget=budget_settings,
                 telemetry=getattr(self, "_run_telemetry", None),
                 capability=self._capability,
                 model_max_output_tokens=model_cap,
             )
             try:
+                attribution["max_output_tokens"] = model_cap
+                if protocol == PROTOCOL_NONE:
+                    attribution["sent_max_tokens"] = model_cap
                 result = controller.run(
                     model=model,
                     messages=(
@@ -1947,6 +2991,9 @@ class ReviewEngine:
                         Message("user", prompt),
                     ),
                     run_id=run_id,
+                    max_tokens=(
+                        model_cap if protocol == PROTOCOL_NONE else None
+                    ),
                 )
             except Exception:
                 # Abort only the still-pending batch. Earlier turns that
@@ -1987,7 +3034,27 @@ class ReviewEngine:
                 # Known response value: redact from diagnostics even
                 # if a later stage echoes it in an exception.
                 session.add_redaction_context(prompts=(content,))
+        except _RecoveryBudgetError as exc:
+            self._sync_recovery_tool_calls(budget, controller, rounds_base)
+            raise ReviewError(
+                "cumulative recovery budget exhausted; no further "
+                "LLM call was made",
+                stage="budget",
+                status=ExecutionStatus.INCOMPLETE,
+                model=model,
+                diag_extra={
+                    "bound_kind": "adaptive_budget",
+                    "bound_name": exc.bound_name,
+                    "rule": "recovery_budget_exhausted",
+                    "coverage_reason": (
+                        "tool_budget"
+                        if self._tool_protocol != "none"
+                        else "input_budget"
+                    ),
+                },
+            ) from exc
         except ToolControllerError as exc:
+            self._sync_recovery_tool_calls(budget, controller, rounds_base)
             raise ReviewError(
                 "tool controller failed ({0})".format(exc.reason or "error"),
                 stage=exc.stage or "tools",
@@ -1997,8 +3064,14 @@ class ReviewEngine:
                 actual_model=exc.actual_model,
                 request_id=exc.request_id,
                 model=model,
+                diag_extra=(
+                    {"tool_reason": exc.reason, "coverage_reason": "tool_budget"}
+                    if exc.status is ExecutionStatus.INCOMPLETE
+                    else {"tool_reason": exc.reason}
+                ),
             ) from exc
         except LLMError as exc:
+            self._sync_recovery_tool_calls(budget, controller, rounds_base)
             attribution.update(
                 actual_model=exc.actual_model,
                 request_id=exc.request_id,
@@ -2023,8 +3096,10 @@ class ReviewEngine:
                 model=exc.model or model,
             ) from exc
         except ReviewError:
+            self._sync_recovery_tool_calls(budget, controller, rounds_base)
             raise
         except Exception as exc:
+            self._sync_recovery_tool_calls(budget, controller, rounds_base)
             raise self._normalize(exc, stage="llm") from exc
 
         # Engine validates the injected response contract itself; a
@@ -2032,6 +3107,7 @@ class ReviewEngine:
         # the OAR-03/OAR-29 success policy (stop; usage optional).
         from oar.llm import RESPONSE_MODES
 
+        self._sync_recovery_tool_calls(budget, controller, rounds_base)
         attribution.update(
             actual_model=actual if isinstance(actual, str) else "",
             mode=mode if isinstance(mode, str) else "",
@@ -2043,6 +3119,7 @@ class ReviewEngine:
         def contract_error(
             message,  # type: str
             status=ExecutionStatus.FAILED,  # type: ExecutionStatus
+            rule="",  # type: str
         ):
             # type: (...) -> ReviewError
             return ReviewError(
@@ -2053,15 +3130,29 @@ class ReviewEngine:
                 actual_model=attribution["actual_model"],
                 request_id=attribution["request_id"],
                 model=model,
+                diag_extra={"rule": rule} if rule else None,
             )
 
         if not isinstance(content, str) or not content.strip():
-            raise contract_error("LLM response content is empty or not text")
+            # Empty content with finish_reason=length is truncation,
+            # not an empty JSON result; classify it as output length.
+            if attribution["finish_reason"] == "length":
+                raise contract_error(
+                    "LLM response truncated (finish_reason=length); "
+                    "coverage is incomplete",
+                    status=ExecutionStatus.INCOMPLETE,
+                    rule="output_length",
+                )
+            raise contract_error(
+                "LLM response content is empty or not text",
+                rule="empty_content",
+            )
         if attribution["finish_reason"] == "length":
             raise contract_error(
                 "LLM response truncated (finish_reason=length); "
                 "coverage is incomplete",
                 status=ExecutionStatus.INCOMPLETE,
+                rule="output_length",
             )
         if attribution["finish_reason"] not in SUCCESS_FINISH_REASONS:
             raise contract_error(
@@ -2102,10 +3193,23 @@ class ReviewEngine:
         return response
 
     def _validate(self, response: Any, review: ReviewInput) -> ValidatedResult:
+        partial_error = None
+        content = response.content
+        if self._recovery_enabled and isinstance(content, str):
+            # #79 deterministic unwrap of one unambiguous JSON fence;
+            # strict schema validation still applies to the inner
+            # object. Disabled recovery preserves prior behaviour.
+            unwrapped = unwrap_single_json_fence(content)
+            if unwrapped is not None:
+                content = unwrapped
         try:
-            result = self._validator.validate(response.content, review)
-        except ReviewError:
-            raise
+            result = self._validator.validate(content, review)
+        except ReviewError as exc:
+            if getattr(exc, "partial_result", None) is None:
+                raise
+            # #75: revalidate partial findings below before preserving.
+            partial_error = exc
+            result = exc.partial_result
         except Exception as exc:
             # OAR-08 ValidationError: preserve field path / trusted detail
             # without importing oar.result (keep engine free of cycles).
@@ -2141,18 +3245,44 @@ class ReviewEngine:
             findings = result.findings
         except Exception as exc:
             raise self._normalize(exc, stage="validate") from exc
-        if coverage != "complete":
+        if coverage not in ("complete", "incomplete"):
             raise ReviewError(
-                "coverage: validated result coverage is not complete",
+                "schema: validated result coverage is invalid",
                 stage="validate",
-                status=ExecutionStatus.INCOMPLETE,
                 diag_extra={
-                    "validation_kind": "coverage",
-                    "rule": "engine_coverage_complete",
+                    "validation_kind": "schema",
+                    "rule": "engine_coverage_enum",
                     "field_path": "coverage",
-                    "expected": "complete",
+                    "expected": "complete|incomplete",
                     "actual_type": _json_type_name(coverage),
                     "actual_shape": _safe_actual_shape(coverage),
+                },
+            )
+        # Validate reason/limitations shape for injected validators.
+        _reason = getattr(result, "coverage_reason", "") or ""
+        _limitations = getattr(result, "coverage_limitations", ()) or ()
+        if (
+            not isinstance(_reason, str)
+            or (_reason and _reason not in COVERAGE_REASONS)
+            or (coverage == "complete" and _reason)
+            or not isinstance(_limitations, tuple)
+            or len(_limitations) > MAX_COVERAGE_LIMITATIONS
+            or any(
+                not isinstance(item, str)
+                or not item.strip()
+                or len(item) > MAX_COVERAGE_LIMITATION_CHARS
+                or _CONTROL_RE.search(item) is not None
+                for item in _limitations
+            )
+        ):
+            raise ReviewError(
+                "schema: validated coverage reason/limitations invalid",
+                stage="validate",
+                diag_extra={
+                    "validation_kind": "schema",
+                    "rule": "engine_coverage_reason",
+                    "field_path": "coverage_reason",
+                    "expected": "bounded_reason_limitations",
                 },
             )
         if (
@@ -2303,7 +3433,7 @@ class ReviewEngine:
                             "actual_type": _json_type_name(rule_id),
                         },
                     )
-                if rule_id in seen_rules:
+                if rule_id.lower() in seen_rules:
                     raise ReviewError(
                         "schema: validated finding rule_ids contain a duplicate",
                         stage="validate",
@@ -2316,7 +3446,7 @@ class ReviewEngine:
                             "actual_count": len(rule_id),
                         },
                     )
-                seen_rules.add(rule_id)
+                seen_rules.add(rule_id.lower())
                 if rule_id not in self._citable_rule_ids:
                     raise ReviewError(
                         "finding_evidence: finding rule id was not in supplied "
@@ -2333,6 +3463,23 @@ class ReviewEngine:
                     )
         suggestions = tuple(getattr(result, "knowledge_suggestions", ()) or ())
         result = self._enforce_knowledge_suggestions(result, findings, suggestions)
+        if coverage != "complete":
+            err = ReviewError(
+                "coverage: validated result coverage is not complete",
+                stage="validate",
+                status=ExecutionStatus.INCOMPLETE,
+                diag_extra={
+                    "validation_kind": "coverage",
+                    "rule": "coverage_complete",
+                    "field_path": "coverage",
+                    "expected": "complete",
+                    "actual_type": "str",
+                    "coverage_reason": _reason or "unspecified",
+                    "coverage_limitation_count": len(_limitations),
+                },
+            )
+            err.partial_result = result
+            raise err
         return result
 
     def _refresh_approved_suggestion_targets(self):
@@ -2410,6 +3557,10 @@ class ReviewEngine:
                 summary=result.summary,
                 findings=tuple(findings),
                 coverage=result.coverage,
+                coverage_reason=getattr(result, "coverage_reason", "") or "",
+                coverage_limitations=tuple(
+                    getattr(result, "coverage_limitations", ()) or ()
+                ),
                 knowledge_suggestions=tuple(parsed),
                 suggestion_rejections=rejections,
             )
@@ -3410,7 +4561,17 @@ class ReviewEngine:
                     "target_sha": review.target_sha,
                     "merge_base_sha": review.merge_base_sha,
                     "changed_paths": list(review.changed_paths),
+                    "changed_path_count": len(review.changed_paths),
                     "diff_evidence_source": review.diff_evidence_source,
+                    "diff_complete": bool(
+                        getattr(review, "diff_complete", False)
+                    ),
+                    "diff_truncated": bool(
+                        getattr(review, "diff_truncated", False)
+                    ),
+                    "diff_byte_length": getattr(
+                        review, "diff_byte_length", None
+                    ),
                 },
                 "requirements": review.requirements,
                 "knowledge": [

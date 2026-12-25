@@ -22,8 +22,12 @@ CHINESE_LOCALE_INSTRUCTION = (
     "recommendation, using this shape in the same message string: "
     "問題：… then a blank line then 建議：…. If no reliable fix can "
     "be inferred, say so honestly in Traditional Chinese and do not "
-    "invent a change. Write every reviewer-authored evidence "
-    "explanation in Traditional Chinese. Keep original code snippets, "
+    "invent a change. Evidence must be verbatim contiguous whole "
+    "lines copied exactly from the supplied diff (#76); explanation "
+    "belongs in the message, never paraphrased into evidence. "
+    "coverage_limitations are Traditional Chinese; the coverage "
+    "and coverage_reason enum values stay English (#75). "
+    "Keep original code snippets, "
     "identifiers, paths and literal source excerpts unchanged; do not "
     "translate code or rewrite identifiers. Do not add English "
     "translations of reviewer prose, duplicated English headings, a "
@@ -88,8 +92,15 @@ _MARKDOWN = {
     "unknown_severity": "未知",
     "unknown_path": "未知路徑",
     "not_recorded": "未記錄",
-    "coverage_complete": "完整",
+    # #75: "complete" is diff coverage only, never a claim of full
+    # external-context confidence. Limitation text is never
+    # published; only a bounded count indication is shown.
+    "coverage_complete": "完整（所提供差異）",
     "coverage_incomplete": "不完整",
+    "coverage_limitations_note": (
+        "；另有 {count} 項涵蓋限制"
+        "（完整上下文信心受限，詳情不公開）"
+    ),
     "field_truncated_marker": "[已截斷]",
     "section_summary": "摘要",
     "section_usage": "用量",

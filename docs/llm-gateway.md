@@ -127,7 +127,10 @@ oar doctor --debug         # trusted local traceback chains (redacted)
 The LLM check sends **one** synthetic ping and uses a bounded model-aware
 `max_tokens` budget: `min(2048, configured max_output_tokens)` (not a
 hardcoded 16). Length/`finish_reason=length` fails closed with no
-retry/fallback; review-engine budgets are unchanged. Doctor output reports
+retry/fallback in the doctor probe; the review engine's bounded #79
+recovery (transient HTTP 429/5xx and eligible validation failures,
+one shared allowance, cumulative budgets) is documented in
+[review-engine.md](review-engine.md) and does not apply to probes. Doctor output reports
 effective `request_max_tokens`, actual model, finish reason, and usage
 when supplied. Transport/parse failures include trusted local diagnostics
 (endpoint/method/status/TLS, redacted cause chain; optional `--debug`

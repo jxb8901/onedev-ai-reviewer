@@ -74,7 +74,7 @@ from oar.skills import (
     build_skill_catalog,
     manifest_to_summary as skill_manifest_to_summary,
 )
-from oar.doctor import CHECK_NAMES, run_doctor_suite
+from oar.doctor import CHECK_NAMES, DEFAULT_CHECK_NAMES, run_doctor_suite
 from oar.live_review import LiveReviewAdapters, LiveReviewError, run_live_review
 from oar.llm import MockLLMClient
 from oar.result import (
@@ -246,7 +246,9 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "limit to one check (repeatable): "
             + ", ".join(CHECK_NAMES)
-            + " (default: all)"
+            + " (default: "
+            + ", ".join(DEFAULT_CHECK_NAMES)
+            + "; git is opt-in only)"
         ),
     )
     doctor.add_argument(
@@ -286,7 +288,21 @@ def build_parser() -> argparse.ArgumentParser:
     doctor.add_argument(
         "--git",
         default="git",
-        help="trusted git executable for the prereq check (default: git)",
+        help="trusted git executable for prereq/git checks (default: git)",
+    )
+    doctor.add_argument(
+        "--project",
+        default=None,
+        help=(
+            "OneDev project path for the opt-in git check "
+            "(--check git --project group/name); read-only ls-remote "
+            "with the trusted OneDev TLS policy, no LLM or writes"
+        ),
+    )
+    doctor.add_argument(
+        "--git-ref",
+        default="refs/heads/main",
+        help="ref for the opt-in git check (default: refs/heads/main)",
     )
     doctor.add_argument(
         "--debug",
@@ -1228,6 +1244,13 @@ def _run_doctor_probe(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 2
+    if getattr(args, "project", None) is not None:
+        print(
+            "error: --project cannot be combined with --probe-capabilities "
+            "or --probe-limits",
+            file=sys.stderr,
+        )
+        return 2
     try:
         config, alias = load_probe_config(args.config, args.model)
         _refuse_unsafe_probe_output(args.output, config)
@@ -1414,7 +1437,19 @@ def _run_doctor(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 2
-    checks = tuple(args.checks) if args.checks else CHECK_NAMES
+    checks = tuple(args.checks) if args.checks else DEFAULT_CHECK_NAMES
+    if getattr(args, "project", None) is not None and "git" not in checks:
+        print(
+            "error: --project requires --check git",
+            file=sys.stderr,
+        )
+        return 2
+    if "git" in checks and not getattr(args, "project", None):
+        print(
+            "error: --check git requires --project <project-path>",
+            file=sys.stderr,
+        )
+        return 2
     try:
         report = run_doctor_suite(
             checks=checks,
@@ -1424,6 +1459,8 @@ def _run_doctor(args: argparse.Namespace) -> int:
             connect_onedev=args.connect,
             git_executable=args.git,
             debug=bool(getattr(args, "debug", False)),
+            git_project=getattr(args, "project", None),
+            git_ref=getattr(args, "git_ref", "refs/heads/main"),
         )
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -2089,6 +2126,9 @@ def _run_synthetic_review(args: argparse.Namespace) -> int:
         on_reasoning=_reasoning_display_callback(args, known_secrets),
         tool_protocol=settings.tool_protocol,
         max_output_tokens=selected.model.max_output_tokens,
+        recovery=getattr(
+            getattr(config, "review", None), "recovery", None
+        ),
     )
     report = engine.run(review, model=selected.alias, publish=False)
     _emit_review_side_channel(

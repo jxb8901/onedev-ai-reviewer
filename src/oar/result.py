@@ -52,7 +52,27 @@ MAX_FINDINGS = 500
 MAX_PATH_CHARS = 512
 MAX_FINDING_ID_CHARS = 128
 MAX_FINDING_RULE_IDS = 32
-_RULE_ID_RE = re.compile(r"^[a-z][a-z0-9_-]{0,63}$")
+MAX_COVERAGE_OMITTED = 32
+MAX_COVERAGE_LIMITATIONS = 8
+MAX_COVERAGE_LIMITATION_CHARS = 200
+# #75 structured coverage reasons (model_* + engine; see reviewer).
+COVERAGE_REASONS = frozenset(
+    {
+        "model_supplied_diff_unreadable",
+        "model_supplied_diff_apparently_truncated",
+        "model_mandatory_context_missing",
+        "model_unable_to_review_all_supplied_diff",
+        "model_other",
+        "diff_truncated",
+        "diff_evidence_incomplete",
+        "input_budget",
+        "mandatory_context_incomplete",
+        "tool_budget",
+        "output_length",
+        "unspecified",
+    }
+)
+_RULE_ID_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")  # #77
 
 
 class Verdict(str, Enum):
@@ -91,7 +111,7 @@ _TOP_KEYS = frozenset(
     }
 )
 _COVERAGE_KEYS = frozenset(
-    {"mandatory_complete", "truncated", "omitted", "detail"}
+    {"mandatory_complete", "truncated", "omitted", "detail", "reason", "limitations"}
 )
 _FINDING_KEYS = frozenset(
     {
@@ -161,21 +181,31 @@ class Coverage:
     truncated: bool = False
     omitted: Tuple[str, ...] = ()
     detail: str = ""
+    # #75 additive optional fields; empty values omitted on serialize
+    # so legacy payloads stay byte-stable.
+    reason: str = ""
+    limitations: Tuple[str, ...] = ()
 
     def implies_incomplete(self) -> bool:
         return (
             not self.mandatory_complete
             or self.truncated
             or bool(self.omitted)
+            or bool(self.reason)
         )
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        out = {
             "mandatory_complete": self.mandatory_complete,
             "truncated": self.truncated,
             "omitted": list(self.omitted),
             "detail": self.detail,
         }
+        if self.reason:
+            out["reason"] = self.reason
+        if self.limitations:
+            out["limitations"] = list(self.limitations)
+        return out
 
 
 @dataclass(frozen=True)
@@ -428,8 +458,8 @@ def _parse_coverage(raw: object) -> Coverage:
     )
     truncated = _require_bool(obj["truncated"], field_path="coverage.truncated")
     omitted_raw = obj.get("omitted", [])
-    if not isinstance(omitted_raw, list):
-        raise ValidationError("must be an array", path="coverage.omitted")
+    if not isinstance(omitted_raw, list) or len(omitted_raw) > MAX_COVERAGE_OMITTED:
+        raise ValidationError("must be a bounded array", path="coverage.omitted")
     omitted: List[str] = []
     for i, item in enumerate(omitted_raw):
         omitted.append(
@@ -442,11 +472,39 @@ def _parse_coverage(raw: object) -> Coverage:
     detail = _optional_str(
         obj, "detail", field_path="coverage.detail", max_chars=500
     )
+    reason = _optional_str(
+        obj, "reason", field_path="coverage.reason", max_chars=64
+    )
+    if reason and reason not in COVERAGE_REASONS:
+        raise ValidationError("unknown coverage reason", path="coverage.reason")
+    limitations_raw = obj.get("limitations", [])
+    if (
+        not isinstance(limitations_raw, list)
+        or len(limitations_raw) > MAX_COVERAGE_LIMITATIONS
+    ):
+        raise ValidationError(
+            "must be a bounded array", path="coverage.limitations"
+        )
+    limitations = []
+    for i, item in enumerate(limitations_raw):
+        text = _require_str(
+            item,
+            field_path="coverage.limitations[{0}]".format(i),
+            max_chars=MAX_COVERAGE_LIMITATION_CHARS,
+        )
+        if any(ord(c) < 0x20 or ord(c) == 0x7F for c in text):
+            raise ValidationError(
+                "must not contain control characters",
+                path="coverage.limitations[{0}]".format(i),
+            )
+        limitations.append(text)
     return Coverage(
         mandatory_complete=mandatory,
         truncated=truncated,
         omitted=tuple(omitted),
         detail=detail,
+        reason=reason,
+        limitations=tuple(limitations),
     )
 
 
@@ -545,9 +603,9 @@ def _parse_finding(raw: object, *, index: int) -> Finding:
                         else f"value_len={len(rule_id)}"
                     ),
                 )
-            if rule_id in seen_rules:
+            if rule_id.lower() in seen_rules:
                 raise ValidationError("duplicate rule id", path=field_path)
-            seen_rules.add(rule_id)
+            seen_rules.add(rule_id.lower())
             parsed_rules.append(rule_id)
         rule_ids = tuple(parsed_rules)
 
@@ -685,6 +743,11 @@ def parse_review_result(payload: object) -> ReviewResult:
             raise ValidationError(
                 "COMPLETED forbids omitted mandatory context",
                 path="coverage.omitted",
+            )
+        if coverage.reason:
+            raise ValidationError(
+                "COMPLETED forbids a coverage reason",
+                path="coverage.reason",
             )
 
     expected = expected_verdict(execution_status, findings, coverage)
@@ -972,7 +1035,9 @@ def console_summary(result: ReviewResult) -> str:
             "coverage "
             f"mandatory_complete={result.coverage.mandatory_complete} "
             f"truncated={result.coverage.truncated} "
-            f"omitted={len(result.coverage.omitted)}"
+            f"omitted={len(result.coverage.omitted)} "
+            f"reason={result.coverage.reason or '-'} "
+            f"limitations={len(result.coverage.limitations)}"
         ),
         f"empty_completed={result.is_empty_completed()}",
     ]

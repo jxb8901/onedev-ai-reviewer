@@ -161,3 +161,16 @@ tool call, the run stays single-shot.
   catalog skill IDs or approved `skill_id/reference_id` pairs. Humans
   edit skills; the engine never writes them. See
   [suggestions.md](suggestions.md).
+
+## Rule ID case (#77)
+
+Rule IDs match `[A-Za-z][A-Za-z0-9_-]{0,63}`: conventional uppercase
+IDs such as `SQL-001` and `JAVA-001` are accepted, existing lowercase
+IDs remain valid, and identity is exact and case-sensitive (never
+normalized). Skill, profile and reference IDs remain lowercase-only.
+Exact duplicate rule IDs and case-only collisions (for example
+`SQL-001` with `sql-001`) within the loaded catalog are rejected with
+diagnostics naming the skill and ID. Citations and suggestions must
+copy the declared case exactly. Deployed knowledge is not rewritten
+automatically; older builds reject uppercase rule IDs, so a downgrade
+requires lowercase knowledge.

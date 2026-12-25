@@ -117,3 +117,13 @@ knowledge (architecture). The review engine additionally checks targets
 against the approved run catalog and supplied rule IDs. Aligning OAR-07’s
 temporary validator onto this schema is an integration step, not scope
 expansion here.
+
+## Coverage reason and limitations (#75)
+
+Canonical `coverage` gains additive optional `reason` (structured
+code; see review-engine doc) and `limitations` (at most 8 bounded
+strings). Legacy payloads without them remain valid and serialize
+byte-stably; `COMPLETED` forbids a non-empty reason but allows
+limitations. `coverage.truncated=true` is still always rejected; the
+reason code carries the truncation/output-length distinction.
+Limitations are local diagnostics and are never published.

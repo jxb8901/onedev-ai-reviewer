@@ -34,3 +34,16 @@ Synthetic tests: anchors and side/line validation, renames/deletes/binary paths,
 
 ## Revised product direction (epic #47)
 OAR is a lightweight, policy-controlled, knowledge-driven, auditable advisory review engine, not a replacement for OneDev native AI agents. P0 #37 trusted profiles/instructions (templates secondary), #48 knowledge selection/manifest, #52 stable rule IDs and validated finding references, #53 lightweight A/B benchmark. P1 #42 navigation, #30 opt-in probe, #49 suggestions; P2 #43 native inline only if supported and selected, not a mandatory release feature when maintainer defers it. This supersedes inline-first ordering. #50/#51 mandatory delivery/acceptance; V0.1.0 unchanged. Baseline pilot after V0.1.0 acceptance before major investment; repeat with knowledge and use results to decide scope. See [benchmark protocol](review-benchmark.md). Supplied evidence is not proof of model reasoning or compliance. V0.3 memory and V0.4 bounded source expansion remain core; reuse native CI rather than duplicate platform automation.
+
+Anchor resolution (#76) is deterministic: verbatim contiguous
+evidence may resolve a missing/invalid line only on a unique exact
+match within the verified file and eligible side. Ambiguous,
+paraphrased, truncated, conflicting or wrong-side evidence falls back
+to a verified file-only summary link with a bounded reason; such
+findings are skipped for inline comments. Empty/whitespace (or
+missing/non-string) production evidence is invalid supplied evidence
+(`evidence_missing`) with the same file-only fallback -- only an
+internal `evidence=None` call keeps legacy line-only anchoring, and
+production publication/inline paths never synthesize it. Inline
+eligibility and API gates are unchanged, and inline comments print
+the resolved anchor.
