@@ -138,9 +138,9 @@ oar review --project group/name --pr-number 128 \
 | Live missing credentials | Set `OAR_ONEDEV_*` and model `api_key_env` |
 | Package contains `.git` / `.env` | Fail the release; fix builder exclusions |
 
-No formal v0.1.0 until explicit human approval after #13.
+Formal v0.1.0 was approved by the maintainer after #13 manual acceptance of 0.1.0.dev2.
 
 ## Mandatory version-specific acceptance (#40)
 This guide is the reusable baseline, not a substitute for `docs/acceptance/<version>.md` shipped with every operator package. See [release acceptance policy](release-acceptance-policy.md). Each delivered fix or improvement receives a fresh immutable version, full combined automated regression, updated delta steps/checklist (new package verification, essential smoke, changed and affected cases), actual results and human confirmation. Previously accepted unaffected evidence may be reused only after documented impact assessment and human approval. Keep outstanding cases and the full cumulative release gate in #13, not duplicated in each version guide; CI and delta acceptance do not constitute formal release approval.
 
-For 0.1.0.dev2 see [the seven-case delta checklist](acceptance/0.1.0.dev2.md). The previous 0.1.0.dev1 guide remains historical. The strict builder option is `--acceptance` with SOURCE_COMMIT and matching tracked VERSION/runtime/changelog/checklist. The main CI version-change job verifies the install and uploads the retained package/checksum/guide after all regression jobs pass. Do not substitute an ordinary PR artifact for this handoff.
+For formal 0.1.0 see [the release identity checklist](acceptance/0.1.0.md); the accepted 0.1.0.dev2 seven-case delta checklist and the 0.1.0.dev1 guide remain historical. The strict builder option is `--acceptance` with SOURCE_COMMIT and matching tracked VERSION/runtime/changelog/checklist. The main CI version-change job verifies the install and uploads the retained package/checksum/guide after all regression jobs pass. Do not substitute an ordinary PR artifact for this handoff.
