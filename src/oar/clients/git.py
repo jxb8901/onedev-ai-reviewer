@@ -2009,6 +2009,83 @@ class GitRepository:
         rel = validate_repo_relative_path(path)
         return self._ls_tree_entry(commit, rel) is not None
 
+    # --- immutable source-context primitives (#86) ---------------------
+    # These accept only full object ids (never refs or short ids) so the
+    # source adapter cannot be redirected to an arbitrary revision.
+    # All reads are local object reads: no fetch, no checkout, no
+    # working-tree access, bounded output and a caller deadline.
+
+    def tree_entry_at(self, commit_sha, path, timeout_s=None):
+        # type: (str, str, Optional[float]) -> Optional[Tuple[str, str, str]]
+        """Exact ``(type, mode, object_id)`` tree entry, or ``None``."""
+        if not isinstance(commit_sha, str) or not is_full_sha(commit_sha.strip()):
+            raise GitError(
+                "commit must be a full object id", stage="validate_sha"
+            )
+        rel = validate_repo_relative_path(path)
+        return self._ls_tree_entry(
+            commit_sha.strip().lower(), rel, timeout_s=timeout_s
+        )
+
+    def blob_header(self, blob_sha, timeout_s=None):
+        # type: (str, Optional[float]) -> Tuple[str, Optional[int]]
+        """``(object_type, size)`` for a full object id; size for blobs."""
+        if not isinstance(blob_sha, str) or not is_full_sha(blob_sha.strip()):
+            raise GitError(
+                "blob must be a full object id", stage="validate_sha"
+            )
+        blob = blob_sha.strip().lower()
+        out = self._run(
+            ["cat-file", "-t", blob],
+            stage="cat_file_type",
+            max_stdout_bytes=self._config.max_meta_bytes,
+            timeout_s=timeout_s,
+        )
+        obj_type = out.stdout.strip()
+        if obj_type not in ("blob", "tree", "commit", "tag"):
+            raise GitError(
+                "unexpected cat-file object type",
+                stage="cat_file_type",
+                repo_path=str(self._path),
+            )
+        if obj_type != "blob":
+            return (obj_type, None)
+        out = self._run(
+            ["cat-file", "-s", blob],
+            stage="cat_file_size",
+            max_stdout_bytes=self._config.max_meta_bytes,
+            timeout_s=timeout_s,
+        )
+        text = out.stdout.strip()
+        if not text.isdigit():
+            raise GitError(
+                "unexpected cat-file object size",
+                stage="cat_file_size",
+                repo_path=str(self._path),
+            )
+        return (obj_type, int(text))
+
+    def read_blob_id(self, blob_sha, max_bytes, timeout_s=None):
+        # type: (str, int, Optional[float]) -> bytes
+        """Read a blob by full object id under a hard byte bound."""
+        if not isinstance(blob_sha, str) or not is_full_sha(blob_sha.strip()):
+            raise GitError(
+                "blob must be a full object id", stage="validate_sha"
+            )
+        if (
+            not isinstance(max_bytes, int)
+            or isinstance(max_bytes, bool)
+            or max_bytes < 0
+        ):
+            raise GitError("max_bytes must be a non-negative int", stage="read_blob")
+        out = self._run(
+            ["cat-file", "blob", blob_sha.strip().lower()],
+            stage="read_blob",
+            max_stdout_bytes=max_bytes,
+            timeout_s=timeout_s,
+        )
+        return out.stdout_bytes
+
     # --- internals ---------------------------------------------------------
 
     def _reject_unsupported_repo(self) -> None:
@@ -2039,8 +2116,9 @@ class GitRepository:
             )
 
     def _ls_tree_entry(
-        self, commit: str, rel_path: str
-    ) -> Optional[Tuple[str, str, str]]:
+        self, commit, rel_path, timeout_s=None
+    ):
+        # type: (str, str, Optional[float]) -> Optional[Tuple[str, str, str]]
         # Literal pathspec so glob/magic characters cannot widen the match.
         pathspec = f":(literal){rel_path}"
         out = self._run(
@@ -2048,6 +2126,7 @@ class GitRepository:
             stage="ls_tree",
             check=False,
             max_stdout_bytes=self._config.max_meta_bytes,
+            timeout_s=timeout_s,
         )
         if out.returncode != 0:
             raise GitError(
@@ -2060,13 +2139,23 @@ class GitRepository:
             )
         if not out.stdout_bytes:
             return None
-        raw = out.stdout_bytes.split(b"\0", 1)[0]
-        if not raw:
-            return None
+        # Exactly one NUL-terminated entry for an exact literal path;
+        # extra or unterminated records are malformed, never ignored.
+        records = out.stdout_bytes.split(b"\0")
+        if len(records) != 2 or records[1] != b"" or not records[0]:
+            raise GitError(
+                "unexpected ls-tree format",
+                stage="ls_tree",
+                repo_path=str(self._path),
+            )
+        raw = records[0]
         try:
             meta, name_b = raw.split(b"\t", 1)
             mode_b, type_b, sha_b = meta.split(b" ", 2)
-        except ValueError as exc:
+            mode = mode_b.decode("ascii")
+            obj_type = type_b.decode("ascii")
+            object_id = sha_b.decode("ascii")
+        except (ValueError, UnicodeDecodeError) as exc:
             raise GitError(
                 "unexpected ls-tree format",
                 stage="ls_tree",
@@ -2080,11 +2169,7 @@ class GitRepository:
                 stage="ls_tree",
                 repo_path=str(self._path),
             )
-        return (
-            type_b.decode("ascii"),
-            mode_b.decode("ascii"),
-            sha_b.decode("ascii"),
-        )
+        return (obj_type, mode, object_id)
 
     def _name_status(
         self,
@@ -2203,7 +2288,22 @@ class GitRepository:
         command: Optional[str] = None,
         remote: Optional[str] = None,
         ref: Optional[str] = None,
+        timeout_s: Optional[float] = None,
     ) -> "_GitCommandResult":
+        if timeout_s is not None and (
+            not isinstance(timeout_s, (int, float))
+            or isinstance(timeout_s, bool)
+            or not math.isfinite(float(timeout_s))
+            or float(timeout_s) <= 0
+        ):
+            raise GitError(
+                "timeout_s must be a finite positive number", stage=stage
+            )
+        effective_timeout = (
+            float(self._config.timeout_s)
+            if timeout_s is None
+            else min(float(self._config.timeout_s), float(timeout_s))
+        )
         git = self._config.git_executable
         argv = [git, "-c", "core.hooksPath=/dev/null", *args]
         env = _network_git_env(network_env)
@@ -2244,7 +2344,7 @@ class GitRepository:
                 terminated_for_budget,
             ) = _communicate_bounded(
                 proc,
-                timeout_s=float(self._config.timeout_s),
+                timeout_s=effective_timeout,
                 max_stdout_bytes=max_stdout_bytes,
                 max_stderr_bytes=self._config.max_stderr_bytes,
             )
