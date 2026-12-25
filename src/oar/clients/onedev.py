@@ -1196,6 +1196,61 @@ class OneDevClient:
             rows.append(item)
         return rows
 
+    def get_pull_request_comments_page(
+        self,
+        request_id: int,
+        *,
+        offset: int = 0,
+        count: int = 100,
+    ) -> List[Dict[str, Any]]:
+        """One bounded page of PR comments for feedback sync (#81).
+
+        Uses ``offset``/``count`` query parameters, mirroring the PR
+        query endpoint. This pagination/author contract is provisional
+        until a human probe verifies it on the actual 16.5.8 host and
+        trusted config records the verified contract; the collector
+        validates every row and fails closed on a non-advancing page.
+        """
+        if (
+            isinstance(request_id, bool)
+            or not isinstance(request_id, int)
+            or request_id <= 0
+            or isinstance(offset, bool)
+            or not isinstance(offset, int)
+            or offset < 0
+            or isinstance(count, bool)
+            or not isinstance(count, int)
+            or count < 1
+            or count > 1000
+        ):
+            raise OneDevError(
+                "Malformed comment page request",
+                stage="onedev_pr_comments_page",
+                path="/pulls/{requestId}/comments",
+            )
+        value = self.request(
+            "GET",
+            "/pulls/{0}/comments".format(request_id),
+            query={"offset": offset, "count": count},
+            stage="onedev_pr_comments_page",
+        )
+        if not isinstance(value, list):
+            raise OneDevError(
+                "Unexpected comments payload",
+                stage="onedev_pr_comments_page",
+                path="/pulls/{requestId}/comments",
+            )
+        rows = []  # type: List[Dict[str, Any]]
+        for item in value:
+            if not isinstance(item, dict):
+                raise OneDevError(
+                    "Malformed comment row",
+                    stage="onedev_pr_comments_page",
+                    path="/pulls/{requestId}/comments",
+                )
+            rows.append(item)
+        return rows
+
     def get_fixed_issue_ids(self, request_id: int) -> List[int]:
         value = self.request(
             "GET",

@@ -963,6 +963,10 @@ class ReviewReport:
     publication_outcome: str = ""
     publication_detail: str = ""
     publication_marker: str = ""
+    # #81 local feedback-store registration status for this run
+    # (registered/duplicate/skipped:*/failed:*); local diagnostic
+    # only, never published, never changes the review outcome.
+    feedback_registration: str = ""
     inline_receipts: Tuple[Any, ...] = ()
     inline_planned: int = 0
     inline_created: int = 0
@@ -1042,6 +1046,12 @@ class ReviewReport:
             lines.append(
                 "publication_marker: {0}".format(
                     _escape_line(self.publication_marker)
+                )
+            )
+        if self.feedback_registration:
+            lines.append(
+                "feedback_registration: {0}".format(
+                    _escape_line(self.feedback_registration)
                 )
             )
         if self.publication_outcome in (

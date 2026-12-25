@@ -9,7 +9,8 @@ OAR-09 adds the publisher library, OAR-10 adds ``knowledge-load``,
 OAR-11 expands ``doctor`` with prerequisites, config and optional OneDev
 checks plus offline packaging, #33 wires live ``review`` (project +
 PR number, trusted config/model, dry-run default, explicit ``--publish``),
-#54 adds the shared tool controller, #48 adds
+#54 adds the shared tool controller, #81 adds ``feedback``
+sync/import/stats/prune, #48 adds
 ``skill-catalog`` / ``skill-load``, and #55 adds catalog-ID skill
 retrieval on an explicit json/native protocol.
 """
@@ -905,6 +906,72 @@ def build_parser() -> argparse.ArgumentParser:
             "override does not fall back"
         ),
     )
+    feedback = subparsers.add_parser(
+        "feedback",
+        help=(
+            "Authorized human feedback collection (#81): explicit sync, "
+            "trusted local import, counts-only stats, retention prune. "
+            "No LLM calls; no knowledge edits; no public export."
+        ),
+        description=(
+            "Collect /oar-feedback comments into the local SQLite "
+            "feedback store from trusted config (feedback.enabled, "
+            "store_path, project allowlist). Live sync fails closed "
+            "unless trusted config records an operator-verified OneDev "
+            "comment contract for the exact server and version; the "
+            "attested local import is the fallback route."
+        ),
+    )
+    feedback_sub = feedback.add_subparsers(dest="feedback_command")
+    fb_sync = feedback_sub.add_parser(
+        "sync",
+        help="Sync authorized feedback for one PR from OneDev (explicit)",
+    )
+    fb_sync.add_argument("--config", default=None,
+                         help="trusted JSON config path (feedback section)")
+    fb_sync.add_argument("--project", required=True, help="project path")
+    fb_sync.add_argument("--pr-number", required=True, type=int,
+                         help="PR number (UI number)")
+    fb_sync.add_argument("--allow-http", action="store_true",
+                         help="lab only: allow http OneDev base URL")
+    fb_sync.add_argument("--timeout", type=float, default=30.0,
+                         help="HTTP timeout seconds (default 30)")
+    fb_import = feedback_sub.add_parser(
+        "import",
+        help="Import attested local feedback/run records (provenance kept)",
+    )
+    fb_import.add_argument("--config", default=None,
+                           help="trusted JSON config path (feedback section)")
+    fb_import.add_argument("--input", required=True, type=Path,
+                           help="oar.feedback_import.v1 JSON file")
+    fb_import.add_argument(
+        "--attested-by",
+        required=True,
+        help="operator identity attesting author IDs in the file",
+    )
+    fb_stats = feedback_sub.add_parser(
+        "stats", help="Counts-only feedback store statistics (no export)"
+    )
+    fb_stats.add_argument("--config", default=None,
+                          help="trusted JSON config path (feedback section)")
+    fb_prune = feedback_sub.add_parser(
+        "prune",
+        help="Explicit retention prune of expired runs (operator only)",
+    )
+    fb_prune.add_argument("--config", default=None,
+                          help="trusted JSON config path (feedback section)")
+    fb_prune.add_argument(
+        "--retention-days",
+        type=int,
+        default=None,
+        help="override trusted feedback.retention_days",
+    )
+    fb_prune.add_argument(
+        "--confirm",
+        action="store_true",
+        help="required: confirm irreversible retention deletion",
+    )
+
     return parser
 
 
@@ -2364,6 +2431,238 @@ def _run_validate_result(args: argparse.Namespace) -> int:
     return 0
 
 
+def _feedback_store_from_config(config):
+    """Open the configured feedback store or raise ValueError."""
+    from oar.feedback_store import FeedbackStore
+
+    feedback_cfg = getattr(config, "feedback", None)
+    if feedback_cfg is None or not getattr(feedback_cfg, "enabled", False):
+        raise ValueError(
+            "feedback collection is disabled in trusted config "
+            "(feedback.enabled/store_path/allowlist required)"
+        )
+    forbidden = []
+    knowledge_root = getattr(getattr(config, "knowledge", None), "root", None)
+    if knowledge_root:
+        forbidden.append(knowledge_root)
+    for root in tuple(
+        getattr(getattr(config, "skills", None), "roots", ()) or ()
+    ):
+        forbidden.append(root)
+    return FeedbackStore(
+        feedback_cfg.store_path,
+        max_store_bytes=feedback_cfg.max_store_bytes,
+        forbidden_roots=forbidden,
+    )
+
+
+def _run_feedback(args: argparse.Namespace) -> int:
+    from oar.feedback_store import FeedbackStoreError
+
+    command = getattr(args, "feedback_command", None)
+    if command is None:
+        print(
+            "error: feedback requires sync|import|stats|prune",
+            file=sys.stderr,
+        )
+        return 2
+    try:
+        config = load_config(args.config)
+        if command == "sync":
+            return _run_feedback_sync(args, config)
+        if command == "import":
+            return _run_feedback_import(args, config)
+        if command == "stats":
+            with _feedback_store_from_config(config) as store:
+                stats = store.stats()
+            sys.stdout.write(
+                json.dumps(stats, indent=2, sort_keys=True) + "\n"
+            )
+            return 0
+        if command == "prune":
+            if not args.confirm:
+                print(
+                    "error: feedback prune requires --confirm",
+                    file=sys.stderr,
+                )
+                return 2
+            retention = args.retention_days
+            if retention is None:
+                retention = config.feedback.retention_days
+            with _feedback_store_from_config(config) as store:
+                removed = store.prune_expired(retention)
+            sys.stdout.write(
+                "feedback_prune removed_runs={0} retention_days={1}\n".format(
+                    removed, retention
+                )
+            )
+            return 0
+    except FeedbackStoreError as exc:
+        print(
+            "error: feedback {0} failed code={1}: {2}".format(
+                command, exc.code, safe_message(exc, limit=300)
+            ),
+            file=sys.stderr,
+        )
+        return 2
+    except (ConfigError, ValueError, OSError) as exc:
+        print(
+            "error: feedback {0} failed: {1}".format(
+                command, safe_message(exc, limit=300)
+            ),
+            file=sys.stderr,
+        )
+        return 2
+    print("error: unknown feedback command", file=sys.stderr)
+    return 2
+
+
+def _run_feedback_import(args: argparse.Namespace, config: Config) -> int:
+    import hashlib
+
+    from oar.feedback_store import (
+        MAX_IMPORT_BYTES,
+        import_records,
+        parse_import_payload,
+    )
+
+    with args.input.open("rb") as handle:
+        raw = handle.read(MAX_IMPORT_BYTES + 1)
+    runs, entries = parse_import_payload(raw)
+    allowlists = {
+        project: config.feedback.allowlist_for(project)
+        for project in config.feedback.allowlist
+    }
+    with _feedback_store_from_config(config) as store:
+        results = import_records(
+            store,
+            runs,
+            entries,
+            attested_by=args.attested_by,
+            file_digest=hashlib.sha256(raw).hexdigest(),
+            allowlists=allowlists,
+        )
+        if not results:
+            sys.stdout.write(
+                "feedback_import registered_runs={0} batches=0\n".format(
+                    len(runs)
+                )
+            )
+        for result in results:
+            sys.stdout.write(
+                "feedback_import "
+                + " ".join(
+                    "{0}={1}".format(key, value)
+                    for key, value in sorted(result.to_dict().items())
+                )
+                + "\n"
+            )
+    return 0
+
+
+def _run_feedback_sync(args: argparse.Namespace, config: Config) -> int:
+    """Explicit OneDev feedback sync; fail-closed contract gate (#81).
+
+    No LLM call, no knowledge access, no review side effects. Any
+    failure leaves the checkpoint untouched (single transaction).
+    """
+    from oar.clients.onedev import OneDevError
+    from oar.clients.onedev_probe import ENV_BASE_URL
+    from oar.config import normalize_inline_server
+    from oar.feedback import normalize_server_id
+    from oar.feedback_store import (
+        FeedbackStoreError,
+        collect_onedev_comments,
+    )
+    from oar.live_review import LiveReviewError, build_onedev_client
+
+    feedback_cfg = config.feedback
+    if not feedback_cfg.enabled:
+        raise ValueError(
+            "feedback collection is disabled in trusted config"
+        )
+    contract = feedback_cfg.verified_contract
+    if contract is None:
+        raise FeedbackStoreError(
+            "unverified_contract",
+            "no operator-verified OneDev comment contract is recorded "
+            "in trusted config; live sync fails closed. Verify the "
+            "16.5.8 comment read/pagination/author contract in human "
+            "acceptance, record feedback.verified_contract, or use "
+            "the attested local import",
+        )
+    allowlist = feedback_cfg.allowlist_for(args.project)
+    if allowlist is None:
+        raise FeedbackStoreError(
+            "unauthorized",
+            "no trusted feedback allowlist is configured for this "
+            "project; sync fails closed",
+        )
+    base_url = (os.environ.get(ENV_BASE_URL) or "").strip()
+    if normalize_inline_server(base_url) != contract.server:
+        raise FeedbackStoreError(
+            "unverified_contract",
+            "configured OneDev server does not match the verified "
+            "feedback contract server",
+        )
+    try:
+        client = build_onedev_client(
+            config,
+            os.environ,
+            allow_http=bool(args.allow_http),
+            timeout_s=float(args.timeout),
+        )
+        actual_version = client.read_server_version()
+        if str(actual_version).strip() != contract.version:
+            raise FeedbackStoreError(
+                "unverified_contract",
+                "OneDev server version does not match the verified "
+                "feedback contract version; sync fails closed",
+            )
+        project_id = client.get_project_id(args.project)
+        pr_row = client.find_pull_request_by_number(
+            args.project, args.pr_number, expected_project_id=project_id
+        )
+        request_id = int(pr_row["id"])
+        comments = collect_onedev_comments(
+            client,
+            request_id=request_id,
+            max_comments=feedback_cfg.max_comments_per_sync,
+        )
+    except FeedbackStoreError:
+        raise
+    except (OneDevError, LiveReviewError, KeyError, TypeError, ValueError) as exc:
+        stage = getattr(exc, "stage", "onedev")
+        raise FeedbackStoreError(
+            "collection_failed",
+            "OneDev feedback read failed stage={0} ({1}); checkpoint "
+            "unchanged".format(stage, type(exc).__name__),
+        )
+    with _feedback_store_from_config(config) as store:
+        result = store.ingest_comments(
+            comments,
+            source="onedev",
+            server=normalize_server_id(base_url),
+            project=args.project,
+            pr_number=args.pr_number,
+            allowlist=allowlist,
+            provenance="onedev verified_contract version={0}".format(
+                contract.version
+            ),
+            complete_listing=True,
+            overlap_comments=feedback_cfg.overlap_comments,
+        )
+    sys.stdout.write(
+        "feedback_sync "
+        + " ".join(
+            "{0}={1}".format(key, value)
+            for key, value in sorted(result.to_dict().items())
+        )
+        + "\n"
+    )
+    return 0
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -2388,6 +2687,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return _run_skill_load(args)
     if args.command == "review":
         return _run_review(args)
+    if args.command == "feedback":
+        return _run_feedback(args)
     parser.error(f"unknown command: {args.command}")
     return 2
 

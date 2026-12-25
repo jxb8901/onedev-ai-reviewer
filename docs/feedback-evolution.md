@@ -1,11 +1,13 @@
 # Human feedback and continuous knowledge evolution
 
 Approved direction. #80 (stable identity and feedback protocol) is
-implemented in `0.3.0.dev2`; authorized collection/storage is #81,
-memory/analytics #82, evolution #83/#84. No active knowledge is
-edited by any of this.
+implemented in `0.3.0.dev2`; authorized collection/storage (#81)
+is implemented in `0.3.0.dev4` (stacked on #80; live sync
+fail-closed until the OneDev contract probe is recorded, see
+below); memory/analytics #82, evolution #83/#84. No active
+knowledge is edited by any of this.
 
-## Feedback contract (V0.3, #80 implemented; #81 collection)
+## Feedback contract (V0.3, #80 identity; #81 collection)
 
 `src/oar/feedback.py` is the canonical identity/protocol contract
 that #81 (collection/SQLite), #82 (memory/analytics) and #88
@@ -91,22 +93,55 @@ last-writer-wins, adjudication is a later authorized step);
 all-revoked is `revoked`; severity is an orthogonal dimension to
 disposition. Missed findings deduplicate per author/content.
 
-### Still #81 (not implemented here)
+### Collection and storage (#81 implemented, 0.3.0.dev4)
 
-Verify OneDev 16.5.8 comment read/pagination/author identity and
-authorization in the live environment before enabling sync.
-Trusted project-scoped reviewer/maintainer allowlist; never trust
-display name or comment claims. Fail closed on unverifiable
-identity, offer trusted local CLI import with provenance.
-Incremental collection with overlap/checkpoint, idempotency,
-edits/deletions/revocations, transactional crash recovery. SQLite
-stdlib local store separate from existing per-PR JSON and skill
-roots; verify Python 3.6.8 sqlite availability. Logical
-review_runs, findings, feedback, missed_findings,
-knowledge_candidates, knowledge_revisions, evaluations — the
-#80 binding/canonical JSON is the row identity to persist.
-Minimize sensitive data, no raw prompts/reasoning or public
-export; access/retention/size controls. No automatic promotion.
+`src/oar/feedback_store.py` (ADR-023) persists the #80 binding and
+canonical finding JSON unchanged in a local stdlib SQLite store:
+`review_runs`, `findings`, `feedback_events`, `missed_findings`,
+`source_references`, `event_supersessions`, `sync_checkpoints`,
+`collection_runs` and `collection_audit`. The store file is
+owner-only (`0600`), separate from per-PR JSON and approved
+knowledge/skill roots (both enforced), with schema migration
+(future/corrupt stores refused), a configured size bound enforced
+inside the batch transaction, and explicit operator retention
+prune (`oar feedback prune --confirm`; never automatic). No raw
+prompts/reasoning or unnecessary source is stored; `oar feedback
+stats` emits counts only and there is no public export.
+
+Authorization comes only from trusted config: a project-scoped
+allowlist of numeric OneDev user IDs. The author ID is read from
+the API `userId` field (sync) or attested by the importing
+operator (local import, with importer identity and file digest
+recorded as provenance; a configured allowlist is still
+enforced). Display names and claims inside comment text are never
+read for authorization.
+
+Live sync is explicit (`oar feedback sync --project … --pr-number
+…`) and **fails closed** until trusted config records an
+operator-verified contract (`feedback.verified_contract`: exact
+server origin + exact version) after human acceptance probes the
+actual OneDev 16.5.8 PR comment read/pagination, stable comment
+ID, author ID and edit/delete observability. The collector
+validates bounded pagination (duplicate/non-advancing pages,
+unverifiable authors and bound overflow are incomplete, never
+silently truncated), then ingests one transaction per batch
+including the incremental checkpoint: re-sync reprocesses an
+overlap window behind the checkpoint idempotently, edits arrive
+as append-only superseding revisions, deletions as tombstones
+(restored if the comment reappears), and
+unauthorized/malformed/unknown/stale comments are audited without
+storing their content. Crash/restart therefore commits a whole
+batch or none of it. Published/ambiguous live runs register
+identity, originals and publication outcome automatically when
+feedback is enabled; registration/sync failure is a visible local
+diagnostic and never changes a review outcome. No LLM calls, no
+active knowledge changes.
+
+Trusted local fallback: `oar feedback import --input file.json
+--attested-by <operator>` with the bounded strict
+`oar.feedback_import.v1` schema (run records whose identity is
+recomputed from the #80 binding/canonical findings, plus feedback
+records with attested author/comment IDs and PR context).
 
 ## Memory (V0.4, #82)
 Retrieve only authorized, adjudicated, relevant evidence by project/scope/path/rule; exclude revoked/conflicting/unverified records. Optional bounded context, immutable snapshot, no extra review LLM calls, no override of mandatory enterprise policy. Candidate store isolated from active knowledge. Feedback coverage, precision on adjudicated findings, false discovery proportion, severity accuracy, known-defect recall on labeled corpus; distinguish model/profile/knowledge revision, tokens and latency. Unreviewed findings are not true positives.
@@ -114,4 +149,5 @@ Retrieve only authorized, adjudicated, relevant evidence by project/scope/path/r
 ## Evolution (V0.5 #83, V0.6 #84)
 Separate opt-in batch pipeline: collect -> consolidate -> validate -> evaluate -> approve -> publish -> monitor/rollback. Candidates preserve source evidence and stable rule IDs; scope general/enterprise/project/memory. Compare old/new on matched model/profile/diff, human-labeled positive/negative/edge and independent held-out cases; no critical security/transaction regression; insufficient evidence blocks promotion. Human-approved internal Git PR, separate read/write credentials, immutable pinned revisions, stale-base rejection, atomic activation and rollback audit. V0.6 default disabled, allowlisted low-risk non-semantic edits/verified reference additions only; semantic/security/transaction/severity/exception/deletion changes always human approval. No automatic application code edits or PR merges.
 
-Proposed CLI (not implemented): oar feedback sync/stats, oar evolve analyze/evaluate/propose; reuse existing planned knowledge publish/rollback commands. Cron/Control-M, no daemon, external DB, vector DB or framework. Separate bounded evolution budgets, failure independent of normal review. #40 unique offline package/checksum/delta acceptance, Python 3.6.8 and maintained Python tests, human acceptance each phase.
+Implemented CLI: `oar feedback sync/import/stats/prune` (#81).
+Proposed later: oar evolve analyze/evaluate/propose; reuse existing planned knowledge publish/rollback commands. Cron/Control-M, no daemon, external DB, vector DB or framework. Separate bounded evolution budgets, failure independent of normal review. #40 unique offline package/checksum/delta acceptance, Python 3.6.8 and maintained Python tests, human acceptance each phase.
