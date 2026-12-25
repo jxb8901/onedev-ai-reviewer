@@ -1,12 +1,12 @@
 """OneDev AI Reviewer (OAR).
 
-V0.3.0 development package (0.3.0.dev1, issue #86): adds the immutable
-read-only source context over the verified PR repository and captured
-merge-base/source commits (explicit old/new side only, bounded
-absent/denied/truncated/complete results with shared evidence
-identity) as the prerequisite for #87/#88.  No LLM, tool-controller,
-publication or CLI behaviour changes yet; review remains as in
-0.2.0-rc2.  Builds on the 0.2.0.dev2 tool controller
+V0.3.0 development package (0.3.0.dev3, issue #87, stacked on #86
+0.3.0.dev1): adds bounded read-only source tools
+(get_file_content/list_files/search_code) on the shared tool registry
+over the immutable source context, with truthful truncation/
+continuation, explicit binary/omitted/denied reporting and serialized
+output framing bounds.  Library-level only; live-review wiring is
+#88 and review behaviour remains as in 0.2.0-rc2.  Builds on the 0.2.0.dev2 tool controller
 (#54), the 0.2.0.dev3 skill registry (#48), the 0.2.0.dev4 trusted
 project profiles (#37), the 0.2.0.dev5 LLM observability/debug CLI
 (#56), the 0.2.0.dev6 read-only skill retrieval tools (#55), the
@@ -28,6 +28,6 @@ adds classified sanitized Git diagnostics plus an opt-in doctor Git
 remote/ref check.
 """
 
-__version__ = "0.3.0.dev1"
+__version__ = "0.3.0.dev3"
 
 __all__ = ["__version__"]

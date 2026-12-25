@@ -1507,6 +1507,59 @@ def _rename_arg(rename_detection: bool) -> str:
     return "-M" if rename_detection else "--no-renames"
 
 
+def _parse_ls_tree_records(data, complete_only, repo_path):
+    """Strictly parse ``ls-tree -r -l -z`` records (#87).
+
+    With ``complete_only`` (stdout-budget partial output) the final
+    unterminated segment is discarded; otherwise any unterminated or
+    malformed record is an error, never silently ignored.
+    """
+    if not data:
+        return []
+    records = data.split(b"\0")
+    if complete_only:
+        records = records[:-1]
+    else:
+        if records[-1] != b"":
+            raise GitError(
+                "unexpected ls-tree format", stage="ls_tree", repo_path=repo_path
+            )
+        records = records[:-1]
+    entries = []
+    for raw in records:
+        if not raw:
+            raise GitError(
+                "unexpected ls-tree format", stage="ls_tree", repo_path=repo_path
+            )
+        try:
+            meta, name_b = raw.split(b"\t", 1)
+            parts = meta.split()
+            if len(parts) != 4:
+                raise ValueError("ls-tree meta field count")
+            mode = parts[0].decode("ascii")
+            obj_type = parts[1].decode("ascii")
+            object_id = parts[2].decode("ascii")
+            size_text = parts[3].decode("ascii")
+        except (ValueError, UnicodeDecodeError) as exc:
+            raise GitError(
+                "unexpected ls-tree format",
+                stage="ls_tree",
+                cause=exc,
+                repo_path=repo_path,
+            ) from exc
+        if size_text == "-":
+            size = None
+        elif size_text.isdigit():
+            size = int(size_text)
+        else:
+            raise GitError(
+                "unexpected ls-tree format", stage="ls_tree", repo_path=repo_path
+            )
+        name = name_b.decode("utf-8", errors="surrogateescape")
+        entries.append((obj_type, mode, object_id, size, name))
+    return entries
+
+
 class GitRepository:
     """Read-only Git adapter over an existing local repository."""
 
@@ -2026,6 +2079,73 @@ class GitRepository:
         return self._ls_tree_entry(
             commit_sha.strip().lower(), rel, timeout_s=timeout_s
         )
+
+    def tree_entries_at(
+        self, commit_sha, prefix=None, max_stdout_bytes=None, timeout_s=None
+    ):
+        """Recursive tree entries at a full commit id (#87).
+
+        Returns ``(entries, truncated)`` where each entry is
+        ``(object_type, mode, object_id, size_bytes_or_none, path)`` in
+        deterministic immutable tree order.  ``prefix`` is an optional
+        validated repository-relative literal pathspec (a tree prefix
+        or one exact file); no glob, ref or working-tree access is
+        possible.  Output is hard-bounded: when the stdout budget is
+        exceeded, only complete NUL-terminated records from the partial
+        output are returned with ``truncated=True`` so callers never
+        mistake a partial enumeration for a complete one.
+        """
+        if not isinstance(commit_sha, str) or not is_full_sha(commit_sha.strip()):
+            raise GitError(
+                "commit must be a full object id", stage="validate_sha"
+            )
+        if max_stdout_bytes is None:
+            max_stdout_bytes = self._config.max_meta_bytes
+        if (
+            not isinstance(max_stdout_bytes, int)
+            or isinstance(max_stdout_bytes, bool)
+            or max_stdout_bytes <= 0
+            or max_stdout_bytes > 64 * 1024 * 1024
+        ):
+            raise GitError(
+                "max_stdout_bytes must be a bounded positive int",
+                stage="ls_tree",
+            )
+        args = [
+            "ls-tree", "-r", "-l", "-z", "--full-tree",
+            commit_sha.strip().lower(),
+        ]
+        if prefix is not None:
+            rel = validate_repo_relative_path(prefix)
+            args += ["--", ":(literal)" + rel]
+        try:
+            out = self._run(
+                args,
+                stage="ls_tree",
+                check=False,
+                max_stdout_bytes=max_stdout_bytes,
+                timeout_s=timeout_s,
+            )
+        except GitError as exc:
+            if exc.stage == "stdout_budget" and exc.partial_stdout is not None:
+                entries = _parse_ls_tree_records(
+                    exc.partial_stdout, complete_only=True, repo_path=str(self._path)
+                )
+                return (entries, True)
+            raise
+        if out.returncode != 0:
+            raise GitError(
+                "ls-tree failed",
+                stage="ls_tree",
+                git_exit_code=out.returncode,
+                argv=None,
+                repo_path=str(self._path),
+                stderr=out.stderr_bytes,
+            )
+        entries = _parse_ls_tree_records(
+            out.stdout_bytes, complete_only=False, repo_path=str(self._path)
+        )
+        return (entries, False)
 
     def blob_header(self, blob_sha, timeout_s=None):
         # type: (str, Optional[float]) -> Tuple[str, Optional[int]]

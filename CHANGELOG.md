@@ -4,6 +4,53 @@ All notable changes to OneDev AI Reviewer (OAR) are documented here.
 Public entries describe synthetic/mock capabilities only; live OneDev and
 gateway contracts remain unverified until internal probes succeed.
 
+## [0.3.0.dev3] — V0.3.0 development build 3
+
+Issue #87 (parent epic #85; related #40), stacked on #86
+(`0.3.0.dev1`). Matching
+[delta acceptance guide](docs/acceptance/0.3.0.dev3.md). Human
+acceptance has not been executed; the checklist starts PENDING.
+Version note: `0.3.0.dev2` is the parallel #80 build; if the #81
+stack also claims dev3, version-identity files reconcile on the later
+PR before merge.
+
+- Bounded source tools (`src/oar/source_tools.py`):
+  `get_file_content(side, path, optional line range)`,
+  `list_files(side, optional safe prefix, offset/limit)` and
+  `search_code(side, literal query, optional prefix, offset/limit)`
+  registered on the shared read-only tool registry/policy (#54) over
+  the #86 immutable source context. Explicit `old`/`new` side only;
+  no arbitrary regex, shell, glob, network, refs, working tree or
+  path access; no symbol index, parser or separate DB. The optional
+  file-diff convenience tool remains deferred (not a release gate).
+- Deterministic tree-order listing/pagination and literal
+  case-sensitive search (tree order, line, column; repeated
+  occurrences separate) with truthful `has_more`/`next_offset`,
+  `scan_complete`/`exhaustive`, scanned/omitted counts and
+  `omitted_by_reason`. Binary, oversized, non-regular and
+  unsupported-encoding files are explicit omissions/denials; truncated
+  or non-exhaustive results are never exhaustive search.
+- Trusted `SourceToolLimits` with hard ceilings cap page/result
+  counts, offset, query length, entries/bytes scanned and excerpt
+  size. Every serialized result including JSON framing is validated
+  against the effective output cap and shrunk truthfully (whole
+  lines/entries/matches, shorter excerpts) rather than overflowing.
+  Evidence identity (side, full SHA, path, line range, digest) is
+  reused from #86; search match identity digests the exact full line.
+- `src/oar/source_context.py` gains bounded tree enumeration and
+  literal search; `src/oar/clients/git.py` gains a full-object-id
+  `tree_entries_at` primitive (one bounded `ls-tree -r -l -z` local
+  object read, literal prefix, partial output explicitly truncated).
+  No LLM, publication, configuration or CLI changes; live-review
+  wiring is #88.
+- Synthetic tests (`tests/test_source_tools.py`) cover registry
+  contract, old/new/range/rename/deletion, traversal/injection,
+  symlink/gitlink/binary/encoding denials, literal vs regex search,
+  repeated matches, huge results, entry/byte scan budgets,
+  deterministic pagination, excerpt/output framing bounds, timeout
+  and sanitized Git failure, malformed entries and zero mutation, on
+  Python 3.6.8-compatible stdlib only.
+
 ## [0.3.0.dev1] — V0.3.0 development build 1
 
 Issue #86 (parent epic #85; related #40), first source-track
