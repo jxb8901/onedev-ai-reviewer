@@ -1,8 +1,14 @@
 """OneDev AI Reviewer (OAR).
 
-V0.3.0 development package (0.3.0.dev2, #80 stable finding
-identity and human feedback protocol, on the v0.3.0 integration
-branch after 0.3.0.dev1/#86). Builds on the V0.2.0 line and the 0.2.0.dev2 tool controller
+V0.3.0 development package (0.3.0.dev3, issue #87, on the v0.3.0
+integration branch after 0.3.0.dev1/#86 and 0.3.0.dev2/#80 stable
+finding identity and human feedback protocol): adds bounded
+read-only source tools
+(get_file_content/list_files/search_code) on the shared tool registry
+over the immutable source context, with truthful truncation/
+continuation, explicit binary/omitted/denied reporting and serialized
+output framing bounds.  Library-level only; live-review wiring is
+#88.  Builds on the V0.2.0 line and the 0.2.0.dev2 tool controller
 (#54), the 0.2.0.dev3 skill registry (#48), the 0.2.0.dev4 trusted
 project profiles (#37), the 0.2.0.dev5 LLM observability/debug CLI
 (#56), the 0.2.0.dev6 read-only skill retrieval tools (#55), the
@@ -24,6 +30,6 @@ adds classified sanitized Git diagnostics plus an opt-in doctor Git
 remote/ref check.
 """
 
-__version__ = "0.3.0.dev2"
+__version__ = "0.3.0.dev3"
 
 __all__ = ["__version__"]

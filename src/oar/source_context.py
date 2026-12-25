@@ -49,7 +49,7 @@ from oar.clients.git import (
     is_full_sha,
     validate_repo_relative_path,
 )
-from oar.compat import dataclass
+from oar.compat import dataclass, field
 
 # Explicit sides: the only revisions a caller may name.  Refs, short
 # SHAs, HEAD, branch names and arbitrary commit ids are not sides.
@@ -87,6 +87,11 @@ REASON_GIT_FAILURE = "git_failure"
 REASON_IDENTITY_MISMATCH = "identity_mismatch"
 REASON_INVALID_IDENTITY = "invalid_identity"
 REASON_INVALID_LIMITS = "invalid_limits"
+REASON_INVALID_QUERY = "invalid_query"
+REASON_INVALID_PAGINATION = "invalid_pagination"
+REASON_OUTPUT_BUDGET = "output_budget"
+REASON_SCAN_BUDGET = "scan_budget"
+REASON_ENTRY_BUDGET = "entry_budget"
 
 DEFAULT_MAX_FILE_BYTES = 2 * 1024 * 1024
 DEFAULT_MAX_RESULT_BYTES = 128 * 1024
@@ -102,6 +107,18 @@ HARD_MAX_RESULT_BYTES = 1024 * 1024
 HARD_MAX_LINES = 10000
 HARD_MAX_PATH_CHARS = 4096
 HARD_MAX_DEADLINE_S = 300.0
+HARD_MAX_ENTRIES = 20000
+HARD_MAX_MATCHES = 500
+HARD_MAX_OFFSET = 100000
+HARD_MAX_QUERY_CHARS = 1024
+HARD_MAX_BYTES_SCANNED = 64 * 1024 * 1024
+HARD_MAX_EXCERPT_CHARS = 1000
+HARD_MAX_TREE_BYTES = 8 * 1024 * 1024
+
+# Search match loop: check the overall deadline at least this often
+# (in occurrences on one line), so a single very long line with many
+# matches cannot run past the deadline until the line or page ends.
+_SEARCH_DEADLINE_CHECK_EVERY = 64
 
 _REGULAR_MODES = frozenset({"100644", "100664", "100755"})
 _TREE_MODE = "040000"
@@ -129,6 +146,11 @@ _MESSAGES = {
     REASON_IDENTITY_MISMATCH: "captured commit identity does not match repository",
     REASON_INVALID_IDENTITY: "captured commit identity is invalid",
     REASON_INVALID_LIMITS: "source limits are invalid",
+    REASON_INVALID_QUERY: "search query is invalid",
+    REASON_INVALID_PAGINATION: "pagination arguments are invalid",
+    REASON_OUTPUT_BUDGET: "serialized result exceeds the output limit",
+    REASON_SCAN_BUDGET: "search scan budget was exhausted",
+    REASON_ENTRY_BUDGET: "tree entry budget was exhausted",
 }
 
 
@@ -283,6 +305,184 @@ class SourceReadResult(object):
         return self.to_dict(include_text=False)
 
 
+
+@dataclass(frozen=True)
+class SourceTreeEntry(object):
+    """One immutable tree entry from a bounded enumeration (#87).
+
+    ``kind`` is ``file``/``symlink``/``gitlink``/``directory``/``other``.
+    ``readable`` is entry-level only: a readable regular file may still
+    be denied as binary/unsupported-encoding when its content is read.
+    ``path`` is ``None`` only for a non-UTF-8 tree path, which cannot
+    be cited or read through the validated path contract.
+    """
+
+    path: Optional[str] = None
+    kind: str = "other"
+    mode: str = ""
+    object_id: str = ""
+    size_bytes: Optional[int] = None
+    readable: bool = False
+    reason_code: Optional[str] = None
+
+    def to_dict(self):
+        # type: () -> Dict[str, Any]
+        return {
+            "path": self.path,
+            "kind": self.kind,
+            "mode": self.mode,
+            "object_id": self.object_id,
+            "size_bytes": self.size_bytes,
+            "readable": self.readable,
+            "reason_code": self.reason_code,
+        }
+
+
+@dataclass(frozen=True)
+class SourceListResult(object):
+    """Bounded tree enumeration in deterministic tree order (#87).
+
+    ``truncated`` means more entries exist beyond the returned window
+    (entry or stdout budget); a truncated enumeration is never a
+    complete listing.  ``total_entries`` is known only when the whole
+    scope was enumerated.
+    """
+
+    status: str = ""
+    side: Optional[str] = None
+    commit_sha: Optional[str] = None
+    prefix: Optional[str] = None
+    entries: Tuple[SourceTreeEntry, ...] = ()
+    truncated: bool = False
+    reason_code: Optional[str] = None
+    message: str = ""
+    total_entries: Optional[int] = None
+
+    def to_dict(self):
+        # type: () -> Dict[str, Any]
+        return {
+            "status": self.status,
+            "side": self.side,
+            "commit_sha": self.commit_sha,
+            "prefix": self.prefix,
+            "entries": [entry.to_dict() for entry in self.entries],
+            "truncated": self.truncated,
+            "reason_code": self.reason_code,
+            "message": self.message,
+            "total_entries": self.total_entries,
+        }
+
+    def public_dict(self):
+        # type: () -> Dict[str, Any]
+        return self.to_dict()
+
+
+@dataclass(frozen=True)
+class SourceSearchMatch(object):
+    """One literal occurrence; identity digests the exact full line."""
+
+    path: str = ""
+    line: int = 0
+    column: int = 0
+    excerpt: str = ""
+    excerpt_start_column: int = 1
+    excerpt_truncated: bool = False
+    line_chars: int = 0
+    identity: Optional[SourceEvidenceIdentity] = None
+
+    def to_dict(self):
+        # type: () -> Dict[str, Any]
+        return {
+            "path": self.path,
+            "line": self.line,
+            "column": self.column,
+            "excerpt": self.excerpt,
+            "excerpt_start_column": self.excerpt_start_column,
+            "excerpt_truncated": self.excerpt_truncated,
+            "line_chars": self.line_chars,
+            "identity": self.identity.to_dict() if self.identity else None,
+        }
+
+
+@dataclass(frozen=True)
+class SourceSearchResult(object):
+    """Bounded literal search outcome (#87).
+
+    ``scan_complete`` means every in-scope entry was examined within
+    the entry/byte/deadline budgets.  ``exhaustive`` additionally
+    requires that no file was omitted (binary, oversized, non-regular,
+    unsupported encoding, malformed) and no match cap stopped the
+    scan; anything else must not be treated as exhaustive search.
+
+    ``files_attempted`` counts blobs whose read was actually attempted
+    and ``bytes_scanned`` reserves each attempted blob's full size
+    against the scan byte budget before reading it, including blobs
+    then denied as binary/unsupported-encoding/malformed (or cut by
+    timeout/Git failure): decode-denied I/O is never free.
+    ``files_scanned`` counts only blobs successfully decoded as text.
+    """
+
+    status: str = ""
+    side: Optional[str] = None
+    commit_sha: Optional[str] = None
+    scope: Optional[str] = None
+    matches: Tuple[SourceSearchMatch, ...] = ()
+    has_more: bool = False
+    scan_complete: bool = False
+    exhaustive: bool = False
+    reason_code: Optional[str] = None
+    message: str = ""
+    entries_examined: int = 0
+    files_attempted: int = 0
+    files_scanned: int = 0
+    bytes_scanned: int = 0
+    files_omitted: int = 0
+    omitted_by_reason: Dict[str, int] = field(default_factory=dict)
+    matches_seen: int = 0
+
+    @property
+    def truncated(self):
+        # type: () -> bool
+        return self.status == STATUS_TRUNCATED
+
+    def to_dict(self):
+        # type: () -> Dict[str, Any]
+        return {
+            "status": self.status,
+            "side": self.side,
+            "commit_sha": self.commit_sha,
+            "scope": self.scope,
+            "matches": [match.to_dict() for match in self.matches],
+            "has_more": self.has_more,
+            "scan_complete": self.scan_complete,
+            "exhaustive": self.exhaustive,
+            "truncated": self.truncated,
+            "reason_code": self.reason_code,
+            "message": self.message,
+            "entries_examined": self.entries_examined,
+            "files_attempted": self.files_attempted,
+            "files_scanned": self.files_scanned,
+            "bytes_scanned": self.bytes_scanned,
+            "files_omitted": self.files_omitted,
+            "omitted_by_reason": dict(self.omitted_by_reason),
+            "matches_seen": self.matches_seen,
+        }
+
+    def public_dict(self):
+        # type: () -> Dict[str, Any]
+        out = self.to_dict()
+        out["matches"] = [
+            {
+                "path": match.path,
+                "line": match.line,
+                "column": match.column,
+                "identity": match.identity.to_dict() if match.identity else None,
+            }
+            for match in self.matches
+        ]
+        return out
+
+
 def _digest(data):
     # type: (bytes) -> str
     return "sha256:" + hashlib.sha256(data).hexdigest()
@@ -331,6 +531,34 @@ def _valid_line_bound(value):
     # type: (object) -> bool
     return value is None or (
         isinstance(value, int) and not isinstance(value, bool) and value >= 1
+    )
+
+
+
+def validate_search_query(query, max_query_chars=HARD_MAX_QUERY_CHARS):
+    # type: (object, int) -> str
+    """Validate a literal search query (never a regex or command)."""
+    if not isinstance(query, str) or not query:
+        raise SourceContextError(REASON_INVALID_QUERY)
+    if len(query) > max_query_chars:
+        raise SourceContextError(REASON_INVALID_QUERY)
+    try:
+        query.encode("utf-8")
+    except UnicodeEncodeError:
+        raise SourceContextError(REASON_INVALID_QUERY)
+    for ch in query:
+        code = ord(ch)
+        if (code < 32 and ch != "\t") or code == 127:
+            raise SourceContextError(REASON_INVALID_QUERY)
+    return query
+
+
+def _bounded_int(value, minimum, maximum):
+    # type: (object, int, int) -> bool
+    return (
+        isinstance(value, int)
+        and not isinstance(value, bool)
+        and minimum <= value <= maximum
     )
 
 
@@ -454,6 +682,283 @@ class ImmutableSourceContext(object):
                 self._reason_for_git_error(exc),
             )
 
+
+    def list_entries(self, side, prefix=None, max_entries=5000):
+        # type: (object, object, object) -> SourceListResult
+        """Enumerate at most ``max_entries`` entries in tree order.
+
+        ``prefix`` is an optional safe repository-relative tree prefix
+        or one exact file; omitted means the whole tree.  Symlink,
+        gitlink and other non-regular entries are listed explicitly
+        with ``readable=False``; they are never traversed or read.
+        """
+        if side not in SOURCE_SIDES:
+            return self._list_result(
+                STATUS_DENIED, None, None, None, REASON_INVALID_SIDE
+            )
+        commit_sha = self.old_sha if side == SOURCE_SIDE_OLD else self.new_sha
+        if not _bounded_int(max_entries, 1, HARD_MAX_ENTRIES):
+            return self._list_result(
+                STATUS_DENIED, side, commit_sha, None, REASON_INVALID_LIMITS
+            )
+        rel, error = self._validate_scope(prefix)
+        if error is not None:
+            return self._list_result(
+                STATUS_DENIED, side, commit_sha, None, error
+            )
+        deadline = time.monotonic() + float(self._limits.deadline_s)
+        try:
+            absent = self._scope_absent(commit_sha, rel, deadline)
+            if absent:
+                return self._list_result(
+                    STATUS_ABSENT, side, commit_sha, rel, REASON_PATH_ABSENT
+                )
+            entries, enum_truncated = self._enumerate(
+                commit_sha, rel, max_entries, deadline
+            )
+        except _Denied as denied:
+            return self._list_result(
+                STATUS_DENIED, side, commit_sha, rel, denied.reason_code
+            )
+        except GitError as exc:
+            return self._list_result(
+                STATUS_DENIED, side, commit_sha, rel,
+                self._reason_for_git_error(exc),
+            )
+        if enum_truncated:
+            return self._list_result(
+                STATUS_TRUNCATED, side, commit_sha, rel,
+                REASON_ENTRY_BUDGET, entries=tuple(entries),
+                truncated=True, total_entries=None,
+            )
+        return self._list_result(
+            STATUS_COMPLETE, side, commit_sha, rel, None,
+            entries=tuple(entries), truncated=False,
+            total_entries=len(entries),
+        )
+
+    def search(self, side, query, prefix=None, offset=0, max_matches=100,
+               max_entries=5000, max_bytes_scanned=16 * 1024 * 1024,
+               max_excerpt_chars=200):
+        # type: (...) -> SourceSearchResult
+        """Literal, case-sensitive, per-line substring search (#87).
+
+        Matches are returned in deterministic tree order, then line,
+        then column; ``offset``/``max_matches`` page over occurrences.
+        No regex, glob, shell, index or parser is involved.  Binary,
+        oversized, non-regular and unsupported-encoding files are
+        counted as omitted by reason, never silently skipped, and any
+        budget stop makes the result truncated and non-exhaustive.
+        Each attempted blob's size is reserved against
+        ``max_bytes_scanned`` before it is read, so binary or
+        unsupported-encoding blobs consume the budget they cost.
+        The evidence digest of a line is computed once per line, not
+        per match, and the match loop checks the overall deadline
+        periodically (including when the page fills), so one long
+        line with many matches cannot bypass the deadline; a timeout
+        is reported as truncated/timeout with the partial matches
+        already collected, never as result_budget.
+        """
+        if side not in SOURCE_SIDES:
+            return self._search_result(
+                STATUS_DENIED, None, None, None, REASON_INVALID_SIDE
+            )
+        commit_sha = self.old_sha if side == SOURCE_SIDE_OLD else self.new_sha
+        try:
+            literal = validate_search_query(query)
+        except SourceContextError:
+            return self._search_result(
+                STATUS_DENIED, side, commit_sha, None, REASON_INVALID_QUERY
+            )
+        if (
+            not _bounded_int(offset, 0, HARD_MAX_OFFSET)
+            or not _bounded_int(max_matches, 1, HARD_MAX_MATCHES)
+        ):
+            return self._search_result(
+                STATUS_DENIED, side, commit_sha, None,
+                REASON_INVALID_PAGINATION,
+            )
+        if (
+            not _bounded_int(max_entries, 1, HARD_MAX_ENTRIES)
+            or not _bounded_int(max_bytes_scanned, 1, HARD_MAX_BYTES_SCANNED)
+            or not _bounded_int(max_excerpt_chars, 16, HARD_MAX_EXCERPT_CHARS)
+        ):
+            return self._search_result(
+                STATUS_DENIED, side, commit_sha, None, REASON_INVALID_LIMITS
+            )
+        rel, error = self._validate_scope(prefix)
+        if error is not None:
+            return self._search_result(
+                STATUS_DENIED, side, commit_sha, None, error
+            )
+        deadline = time.monotonic() + float(self._limits.deadline_s)
+        matches = []  # type: List[SourceSearchMatch]
+        omitted = {}  # type: Dict[str, int]
+        entries_examined = 0
+        files_attempted = 0
+        files_scanned = 0
+        bytes_scanned = 0
+        matches_seen = 0
+        has_more = False
+        scan_complete = False
+        stop_reason = None  # type: Optional[str]
+        git_failed = False
+        try:
+            if self._scope_absent(commit_sha, rel, deadline):
+                return self._search_result(
+                    STATUS_ABSENT, side, commit_sha, rel, REASON_PATH_ABSENT
+                )
+            entries, enum_truncated = self._enumerate(
+                commit_sha, rel, max_entries, deadline
+            )
+        except _Denied as denied:
+            return self._search_result(
+                STATUS_DENIED, side, commit_sha, rel, denied.reason_code
+            )
+        except GitError as exc:
+            return self._search_result(
+                STATUS_DENIED, side, commit_sha, rel,
+                self._reason_for_git_error(exc),
+            )
+        effective_max = min(
+            self._limits.max_file_bytes,
+            self._repository.config.max_blob_bytes,
+        )
+        for entry in entries:
+            if has_more or stop_reason is not None or git_failed:
+                break
+            entries_examined += 1
+            if time.monotonic() > deadline:
+                stop_reason = REASON_TIMEOUT
+                break
+            if entry.path is None or not entry.readable:
+                reason = entry.reason_code or REASON_NON_REGULAR
+                omitted[reason] = omitted.get(reason, 0) + 1
+                continue
+            size = entry.size_bytes or 0
+            if size > effective_max:
+                omitted[REASON_OVERSIZED_FILE] = (
+                    omitted.get(REASON_OVERSIZED_FILE, 0) + 1
+                )
+                continue
+            if bytes_scanned + size > max_bytes_scanned:
+                stop_reason = REASON_SCAN_BUDGET
+                break
+            # Reserve the full blob size before reading: a blob denied
+            # at decode time (binary/unsupported encoding) was still
+            # read, so it must consume the scan byte budget.
+            files_attempted += 1
+            bytes_scanned += size
+            try:
+                text = self._read_entry_text(entry, size, deadline)
+            except _Denied as denied:
+                if denied.reason_code == REASON_TIMEOUT:
+                    stop_reason = REASON_TIMEOUT
+                    break
+                omitted[denied.reason_code] = (
+                    omitted.get(denied.reason_code, 0) + 1
+                )
+                continue
+            except GitError as exc:
+                reason = self._reason_for_git_error(exc)
+                if reason == REASON_TIMEOUT:
+                    stop_reason = REASON_TIMEOUT
+                else:
+                    git_failed = True
+                    stop_reason = reason
+                break
+            files_scanned += 1
+            for line_no, line in enumerate(_split_lines(text), 1):
+                start = 0
+                # Evidence identity for this line, computed lazily on
+                # the first returned match and reused for every other
+                # match on the line: re-encoding/hashing (or copying)
+                # a near-maximum-size line per match would multiply
+                # the work by the match count.
+                content_len = (
+                    len(line) - 1 if line.endswith("\n") else len(line)
+                )
+                line_digest = None
+                occurrences = 0
+                while True:
+                    index = line.find(literal, start)
+                    if index < 0:
+                        break
+                    occurrences += 1
+                    matches_seen += 1
+                    digest_computed = False
+                    if matches_seen > offset:
+                        if len(matches) < max_matches:
+                            if line_digest is None:
+                                if time.monotonic() > deadline:
+                                    stop_reason = REASON_TIMEOUT
+                                    break
+                                line_digest = _digest(
+                                    line.encode("utf-8")
+                                )
+                                digest_computed = True
+                            matches.append(self._match(
+                                side, commit_sha, entry.path, line_no,
+                                index, line, content_len, line_digest,
+                                max_excerpt_chars,
+                            ))
+                        else:
+                            # Page full: still check the deadline, so
+                            # an overrun is timeout, not result_budget.
+                            has_more = True
+                            stop_reason = (
+                                REASON_TIMEOUT
+                                if time.monotonic() > deadline
+                                else REASON_RESULT_BUDGET
+                            )
+                            break
+                    start = index + max(1, len(literal))
+                    if (
+                        digest_computed
+                        or occurrences % _SEARCH_DEADLINE_CHECK_EVERY == 0
+                    ) and time.monotonic() > deadline:
+                        stop_reason = REASON_TIMEOUT
+                        break
+                if has_more or stop_reason is not None:
+                    break
+                if time.monotonic() > deadline:
+                    stop_reason = REASON_TIMEOUT
+                    break
+        else:
+            # Loop finished without break: complete unless enumeration
+            # itself was cut by the entry/stdout budget.
+            if stop_reason is not None or has_more or git_failed:
+                pass
+            elif enum_truncated:
+                stop_reason = REASON_ENTRY_BUDGET
+            else:
+                scan_complete = True
+        files_omitted = sum(omitted.values())
+        exhaustive = bool(
+            scan_complete and not has_more and files_omitted == 0
+        )
+        common = dict(
+            matches=tuple(matches), has_more=has_more,
+            scan_complete=scan_complete, exhaustive=exhaustive,
+            entries_examined=entries_examined,
+            files_attempted=files_attempted,
+            files_scanned=files_scanned, bytes_scanned=bytes_scanned,
+            files_omitted=files_omitted, omitted_by_reason=omitted,
+            matches_seen=matches_seen,
+        )
+        if git_failed:
+            return self._search_result(
+                STATUS_DENIED, side, commit_sha, rel, stop_reason, **common
+            )
+        if has_more or not scan_complete:
+            return self._search_result(
+                STATUS_TRUNCATED, side, commit_sha, rel, stop_reason,
+                **common
+            )
+        return self._search_result(
+            STATUS_COMPLETE, side, commit_sha, rel, None, **common
+        )
+
     # --- internals -----------------------------------------------------
 
     def _result(self, status, side, commit_sha, path, reason_code,
@@ -472,6 +977,197 @@ class ImmutableSourceContext(object):
             total_lines=total_lines,
             file_bytes=file_bytes,
             file_digest=file_digest,
+        )
+
+
+    def _list_result(self, status, side, commit_sha, prefix, reason_code,
+                     entries=(), truncated=False, total_entries=None):
+        # type: (...) -> SourceListResult
+        return SourceListResult(
+            status=status, side=side, commit_sha=commit_sha, prefix=prefix,
+            entries=entries, truncated=truncated, reason_code=reason_code,
+            message=_MESSAGES.get(reason_code, "") if reason_code else "",
+            total_entries=total_entries,
+        )
+
+    def _search_result(self, status, side, commit_sha, scope, reason_code,
+                       **kwargs):
+        # type: (...) -> SourceSearchResult
+        return SourceSearchResult(
+            status=status, side=side, commit_sha=commit_sha, scope=scope,
+            reason_code=reason_code,
+            message=_MESSAGES.get(reason_code, "") if reason_code else "",
+            **kwargs
+        )
+
+    def _validate_scope(self, prefix):
+        # type: (object) -> Tuple[Optional[str], Optional[str]]
+        if prefix is None:
+            return (None, None)
+        try:
+            rel = validate_source_path(prefix, self._limits.max_path_chars)
+        except SourceContextError:
+            return (None, REASON_INVALID_PATH)
+        return (rel, None)
+
+    def _scope_absent(self, commit_sha, rel, deadline):
+        # type: (str, Optional[str], float) -> bool
+        """True if scope is absent; raises _Denied for non-traversable."""
+        if rel is None:
+            return False
+        segments = rel.split("/")
+        for index in range(1, len(segments)):
+            ancestor = "/".join(segments[:index])
+            entry = self._tree_entry(commit_sha, ancestor, deadline)
+            if entry is None:
+                return True
+            denied = self._entry_denial(entry[0], entry[1], ancestor=True)
+            if denied is not None:
+                raise _Denied(denied)
+        entry = self._tree_entry(commit_sha, rel, deadline)
+        if entry is None:
+            return True
+        obj_type, mode, _sha = entry
+        if obj_type == "tree" and mode == _TREE_MODE:
+            return False
+        denied = self._entry_denial(obj_type, mode, ancestor=False)
+        if denied is not None:
+            raise _Denied(denied)
+        return False
+
+    def _enumerate(self, commit_sha, rel, max_entries, deadline):
+        # type: (...) -> Tuple[List[SourceTreeEntry], bool]
+        per_entry = self._limits.max_path_chars * 4 + 128
+        max_stdout = min(
+            HARD_MAX_TREE_BYTES,
+            max(64 * 1024, (max_entries + 1) * per_entry),
+        )
+        raw_entries, enum_truncated = self._repository.tree_entries_at(
+            commit_sha, rel, max_stdout_bytes=max_stdout,
+            timeout_s=self._remaining(deadline),
+        )
+        self._check_deadline(deadline)
+        if not isinstance(raw_entries, (list, tuple)):
+            raise _Denied(REASON_MALFORMED_OBJECT)
+        entries = []
+        seen_paths = set()
+        effective_max = min(
+            self._limits.max_file_bytes,
+            self._repository.config.max_blob_bytes,
+        )
+        for raw in raw_entries:
+            try:
+                obj_type, mode, object_id, size, path = raw
+            except (TypeError, ValueError):
+                raise _Denied(REASON_MALFORMED_OBJECT)
+            if (
+                obj_type not in ("blob", "tree", "commit")
+                or not isinstance(mode, str)
+                or len(mode) != 6
+                or any(ch not in "01234567" for ch in mode)
+                or not isinstance(object_id, str)
+                or not is_full_sha(object_id)
+                or len(object_id) != len(commit_sha)
+                or not isinstance(path, str)
+                or not path
+                or (
+                    size is not None
+                    and (
+                        not isinstance(size, int)
+                        or isinstance(size, bool)
+                        or size < 0
+                    )
+                )
+                or (obj_type == "blob" and size is None)
+            ):
+                raise _Denied(REASON_MALFORMED_OBJECT)
+            if path in seen_paths:
+                raise _Denied(REASON_MALFORMED_OBJECT)
+            seen_paths.add(path)
+            if rel is not None and not (
+                path == rel or path.startswith(rel + "/")
+            ):
+                raise _Denied(REASON_MALFORMED_OBJECT)
+            entries.append(self._tree_entry_result(
+                obj_type, mode, object_id.lower(), size, path, effective_max
+            ))
+            if len(entries) > max_entries:
+                return (entries[:max_entries], True)
+        return (entries, bool(enum_truncated))
+
+    def _tree_entry_result(self, obj_type, mode, object_id, size, path,
+                           effective_max):
+        # type: (...) -> SourceTreeEntry
+        try:
+            path.encode("utf-8")
+            shown_path = path  # type: Optional[str]
+        except UnicodeEncodeError:
+            shown_path = None
+        if obj_type == "commit" or mode == _GITLINK_MODE:
+            kind, reason = "gitlink", REASON_GITLINK
+        elif mode == _SYMLINK_MODE:
+            kind, reason = "symlink", REASON_SYMLINK
+        elif obj_type == "tree" or mode == _TREE_MODE:
+            kind, reason = "directory", REASON_NON_REGULAR
+        elif obj_type == "blob" and mode in _REGULAR_MODES:
+            kind, reason = "file", None
+        else:
+            kind, reason = "other", REASON_NON_REGULAR
+        readable = kind == "file" and shown_path is not None
+        if readable:
+            try:
+                validate_source_path(path, self._limits.max_path_chars)
+            except SourceContextError:
+                readable, reason = False, REASON_INVALID_PATH
+        if shown_path is None and reason is None:
+            reason = REASON_INVALID_PATH
+        if readable and size is not None and size > effective_max:
+            readable, reason = False, REASON_OVERSIZED_FILE
+        return SourceTreeEntry(
+            path=shown_path, kind=kind, mode=mode, object_id=object_id,
+            size_bytes=size, readable=readable, reason_code=reason,
+        )
+
+    def _read_entry_text(self, entry, size, deadline):
+        # type: (SourceTreeEntry, int, float) -> str
+        effective_max = min(
+            self._limits.max_file_bytes,
+            self._repository.config.max_blob_bytes,
+        )
+        data = self._repository.read_blob_id(
+            entry.object_id, effective_max,
+            timeout_s=self._remaining(deadline),
+        )
+        self._check_deadline(deadline)
+        if not isinstance(data, (bytes, bytearray)) or len(data) != size:
+            raise _Denied(REASON_MALFORMED_OBJECT, file_bytes=size)
+        text = self._decode(bytes(data), size)
+        # Decode is post-processing inside the same overall deadline.
+        self._check_deadline(deadline)
+        return text
+
+    @staticmethod
+    def _match(side, commit_sha, path, line_no, index, line,
+               content_len, content_digest, max_excerpt_chars):
+        # type: (...) -> SourceSearchMatch
+        # ``content_len`` excludes the trailing newline; slicing the
+        # excerpt straight from ``line`` avoids copying a whole long
+        # line per match, and ``content_digest`` is the per-line
+        # digest computed once by the caller.
+        start = max(0, index - max_excerpt_chars // 4)
+        end = min(content_len, start + max_excerpt_chars)
+        if end - start < max_excerpt_chars and start > 0:
+            start = max(0, end - max_excerpt_chars)
+        identity = SourceEvidenceIdentity(
+            side=side, commit_sha=commit_sha, path=path,
+            start_line=line_no, end_line=line_no,
+            content_digest=content_digest,
+        )
+        return SourceSearchMatch(
+            path=path, line=line_no, column=index + 1,
+            excerpt=line[start:end], excerpt_start_column=start + 1,
+            excerpt_truncated=(start > 0 or end < content_len),
+            line_chars=content_len, identity=identity,
         )
 
     @staticmethod
@@ -747,6 +1443,11 @@ __all__ = [
     "SourceLimits",
     "SourceEvidenceIdentity",
     "SourceReadResult",
+    "SourceTreeEntry",
+    "SourceListResult",
+    "SourceSearchMatch",
+    "SourceSearchResult",
     "ImmutableSourceContext",
     "validate_source_path",
+    "validate_search_query",
 ]
