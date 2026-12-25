@@ -3,8 +3,8 @@
 |---|---|
 | 0.1.0 | Foundation: CLI, OneDev/gateway probes, mock, Git diff, validation, summary, model alias, basic knowledge/budget, diagnostics, offline package/doctor, automated integration and RC, human acceptance |
 | 0.2.0 | Skills & bounded tool calling: trusted skill registry/catalog, retrieval, shared controller, profiles, rule traceability, benchmark, verified navigation, optional inline/templates/suggestions/probe |
-| 0.3.0 | Intelligent source analysis: read-only Git tools, dynamic context expansion, cross-module reasoning and cumulative budgets |
-| 0.4.0 | Memory & Feedback: structured PR memory, authorized human feedback, candidate collection and provenance |
+| 0.3.0 | Intelligent source analysis: read-only Git tools, dynamic context expansion, cross-module reasoning and cumulative budgets; stable finding identity and authorized feedback collection (#80/#81) |
+| 0.4.0 | Memory & Feedback: structured PR memory, bounded retrieval, feedback analytics and candidate provenance (#82) |
 | 0.5.0 | Knowledge Evolution: consolidation, validation, A/B evaluation, human-approved Git proposals, versioned publication and rollback |
 | 0.6.0 | Controlled Autonomous Learning: opt-in low-risk policy approval, periodic evolution, continuous evaluation and rollback |
 | 0.7.0 | Quality and operations: benchmark extensions, optional second opinion, upgrade/rollback/retention |
@@ -63,4 +63,7 @@ Add #56 to mandatory core alongside #54/#55; #30 verifies reasoning/usage/contin
 
 ## Approved knowledge evolution roadmap
 
-V0.3 source tools unchanged. V0.4 collects candidates and verified feedback without changing active skills. V0.5 consolidates and evaluates candidates, proposes internal Git changes and publishes only human-approved revisions. V0.6 adds explicitly enabled low-risk automatic approval with independent evaluation and rollback. See [architecture](architecture.md#approved-knowledge-evolution-direction-v04v06) for trust boundaries and phase acceptance. Existing advanced LLM strategies and trusted CI/comment automation remain backlog items without a newly assigned version; preserve existing concurrency/freshness safeguards. V0.2 RC1 and #51 unchanged; #53 remains P4 optional for V0.2. No new implementation issues or dates committed by this document.
+V0.3 source tools unchanged; add P0 feedback protocol and collection (#80/#81). V0.4 adds structured memory retrieval, analytics and candidate collection (#82) without changing active skills. V0.5 consolidates and evaluates candidates, proposes internal Git changes and publishes only human-approved revisions. V0.6 adds explicitly enabled low-risk automatic approval with independent evaluation and rollback. See [architecture](architecture.md#approved-knowledge-evolution-direction-v04v06) for trust boundaries and phase acceptance. Existing advanced LLM strategies and trusted CI/comment automation remain backlog items without a newly assigned version; preserve existing concurrency/freshness safeguards. V0.2 RC1 and #51 unchanged; #53 remains P4 optional for V0.2. Implementation issues #80–#84 created; no dates committed.
+
+## Human feedback delivery sequence
+#80 stable identity/protocol -> #81 authorized collection/SQLite (V0.3 P0) -> #82 memory/retrieval/analytics (V0.4) -> #83 assisted evolution (V0.5) -> #84 controlled autonomous evolution (V0.6). See [design](feedback-evolution.md). No change to V0.2 RC2 scope or #51 gate. OneDev 16.5.8 live read/authorization contract must be verified; trusted local import fallback. #53 remains optional for V0.2; evolution evaluation is required in V0.5.
