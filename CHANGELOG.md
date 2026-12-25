@@ -4,6 +4,63 @@ All notable changes to OneDev AI Reviewer (OAR) are documented here.
 Public entries describe synthetic/mock capabilities only; live OneDev and
 gateway contracts remain unverified until internal probes succeed.
 
+## [0.3.0.dev4] — V0.3.0 development delta 4
+
+Issue #81 (parent epic #85; related #40): authorized OneDev
+feedback collection and durable SQLite store, on the `v0.3.0`
+integration branch after #86 (`0.3.0.dev1`), #80
+(`0.3.0.dev2`) and #87 (`0.3.0.dev3`); version-identity
+entries reconciled against the merged dev3 delta on this
+same PR. Live OneDev comment collection is **not**
+claimed verified: sync fails closed until human acceptance
+probes the 16.5.8 comment read/pagination/author contract and
+trusted config records it for the exact server/version.
+
+- Store (`src/oar/feedback_store.py`, ADR-023): local stdlib
+  SQLite (the approved #81 exception to the no-DB rule; no
+  external service), owner-only file, schema migration with
+  future/corrupt refusal, size bound with batch rollback,
+  explicit retention prune (a `pruned` tombstone transition is
+  appended before deleting an expiring run, so pruning the latest
+  cross-run target never resurrects a superseded revision),
+  separate from per-PR JSON and
+  approved knowledge/skill roots. Persists review_runs,
+  findings, feedback events, missed_findings, source
+  references, publication identity/outcome, sync checkpoints,
+  collection runs and audit; no raw prompts/reasoning or
+  unnecessary source, counts-only stats, no public export.
+- Collection: explicit `oar feedback sync` with trusted
+  project-scoped numeric user-ID allowlist (author from the API
+  `userId`, never display name or comment claims), bounded
+  validated pagination (non-advancing/duplicate pages and
+  unverifiable authors fail closed, never silent truncation),
+  incremental checkpoint (complete listings reconciled in full;
+  overlap bounds partial listings only and never skips a known
+  feedback comment), duplicate-safe idempotency, comment identity
+  scoped by source/server/project/PR so identical comment IDs on
+  different servers never collide, edits/edit-aways/deletions/
+  restores as append-only state transitions (schema v2, v1 stores
+  migrated; only the latest transition is active),
+  revocations/conflicts auditable, never silent
+  last-writer-wins. Per-comment unauthorized/malformed/
+  unknown/stale rejections are audited without storing content.
+  One transaction per batch including checkpoint, so
+  crash/restart commits all or nothing.
+- Trusted local fallback: attested `oar feedback import`
+  (`oar.feedback_import.v1`, bounded strict schema, run identity
+  recomputed from the #80 binding/canonical findings,
+  allowlist enforced when configured, importer + file digest
+  provenance recorded).
+- Review integration: published/ambiguous live runs register
+  identity/originals/publication outcome automatically when
+  trusted `feedback` config is enabled (disabled by default);
+  registration failure is a visible local diagnostic
+  (`feedback_registration:`) and never changes the review or
+  publication outcome. No LLM calls, no active knowledge edits.
+- Matching [delta acceptance guide](docs/acceptance/0.3.0.dev4.md).
+  This is not formal 0.3.0: #88 integration, #89 integrated
+  regression and #90 human acceptance remain required.
+
 ## [0.3.0.dev3] — V0.3.0 development build 3
 
 Issue #87 (parent epic #85; related #40), on the `v0.3.0`

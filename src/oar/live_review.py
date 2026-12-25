@@ -1190,9 +1190,37 @@ def _run_live_review_body(
         server_id=base_url,
         profile_id=profile_id or "",
     )
-    return engine.run(
+    report = engine.run(
         review,
         model=selected.alias,
         run_id=run_id,
         publish=publish,
     )
+    # #81: persist the published run identity/originals/publication
+    # outcome in the local feedback store when trusted config enables
+    # it. Registration failure is a visible local diagnostic on the
+    # report and never changes the review/publication outcome.
+    feedback_cfg = getattr(config, "feedback", None)
+    if feedback_cfg is not None and getattr(feedback_cfg, "enabled", False):
+        from oar.compat import replace as _replace
+        from oar.feedback_store import FeedbackStore, register_report_run
+
+        try:
+            forbidden = []
+            knowledge_root = getattr(knowledge, "root", None)
+            if knowledge_root:
+                forbidden.append(knowledge_root)
+            for root in tuple(getattr(skills, "roots", ()) or ()):
+                forbidden.append(root)
+            with FeedbackStore(
+                feedback_cfg.store_path,
+                max_store_bytes=feedback_cfg.max_store_bytes,
+                forbidden_roots=forbidden,
+            ) as store:
+                status = register_report_run(store, report)
+        except Exception as exc:  # independent of review outcome
+            status = "failed:{0}".format(
+                getattr(exc, "code", type(exc).__name__)
+            )
+        report = _replace(report, feedback_registration=status)
+    return report

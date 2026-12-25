@@ -83,6 +83,7 @@ _TOP_KEYS = frozenset(
         "review",
         "profiles",
         "publication",
+        "feedback",
     }
 )
 _PUBLICATION_KEYS = frozenset({"inline_comments"})
@@ -97,6 +98,27 @@ _INLINE_VERSION_RE = re.compile(
     r"^[0-9]+(\.[0-9]+){1,3}([.-][A-Za-z0-9._+-]+)?$"
 )
 _REVIEW_KEYS = frozenset({"instructions_file", "default_profile", "recovery"})
+_FEEDBACK_KEYS = frozenset(
+    {
+        "enabled",
+        "store_path",
+        "allowlist",
+        "verified_contract",
+        "max_store_bytes",
+        "retention_days",
+        "overlap_comments",
+        "max_comments_per_sync",
+    }
+)
+# #81 bounds: trusted config may lower these, never raise past ceilings.
+DEFAULT_FEEDBACK_MAX_STORE_BYTES = 64 * 1024 * 1024
+MAX_FEEDBACK_STORE_BYTES = 1024 * 1024 * 1024
+DEFAULT_FEEDBACK_OVERLAP_COMMENTS = 50
+MAX_FEEDBACK_OVERLAP_COMMENTS = 1000
+DEFAULT_FEEDBACK_MAX_COMMENTS_PER_SYNC = 1000
+MAX_FEEDBACK_COMMENTS_PER_SYNC = 10000
+_MAX_FEEDBACK_ALLOWLIST_PROJECTS = 256
+_MAX_FEEDBACK_ALLOWLIST_USERS = 512
 _RECOVERY_KEYS = frozenset({"enabled", "max_retries"})
 # #79 hard bound: trusted config may lower the allowance, never raise it
 # past this ceiling. One allowance is shared across transport and
@@ -512,6 +534,66 @@ class PublicationConfig:
 
 
 @dataclass(frozen=True)
+class FeedbackConfig:
+    """Trusted authorized-feedback collection settings (#81).
+
+    Disabled by default. ``allowlist`` maps a project path to the
+    numeric OneDev user IDs authorized to give feedback there; it is
+    the only authorization source for live sync (never display names
+    or comment claims). ``verified_contract`` records the operator-
+    verified OneDev comment read/pagination/author contract for one
+    exact server/version; without it live sync fails closed and only
+    the attested local import route is available.
+    """
+
+    enabled: bool = False
+    store_path: Optional[str] = None
+    allowlist: Mapping[str, Tuple[int, ...]] = field(default_factory=dict)
+    verified_contract: Optional[VerifiedInlineContract] = None
+    max_store_bytes: int = DEFAULT_FEEDBACK_MAX_STORE_BYTES
+    retention_days: int = 0
+    overlap_comments: int = DEFAULT_FEEDBACK_OVERLAP_COMMENTS
+    max_comments_per_sync: int = DEFAULT_FEEDBACK_MAX_COMMENTS_PER_SYNC
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "allowlist",
+            MappingProxyType(
+                {
+                    project: tuple(users)
+                    for project, users in dict(self.allowlist).items()
+                }
+            ),
+        )
+
+    def allowlist_for(self, project):
+        """Authorized author IDs as strings, or None if unconfigured."""
+        users = self.allowlist.get(project)
+        if users is None:
+            return None
+        return tuple(str(user) for user in users)
+
+    def redacted_summary(self) -> Dict[str, object]:
+        contract = None
+        if self.verified_contract is not None:
+            contract = self.verified_contract.redacted_summary()
+        return {
+            "enabled": self.enabled,
+            "store_path": self.store_path,
+            "allowlist_projects": len(self.allowlist),
+            "allowlist_users": sum(
+                len(users) for users in self.allowlist.values()
+            ),
+            "verified_contract": contract,
+            "max_store_bytes": self.max_store_bytes,
+            "retention_days": self.retention_days,
+            "overlap_comments": self.overlap_comments,
+            "max_comments_per_sync": self.max_comments_per_sync,
+        }
+
+
+@dataclass(frozen=True)
 class Config:
     models: Mapping[str, ModelConfig]
     default_model: Optional[str] = None
@@ -522,6 +604,7 @@ class Config:
     review: ReviewConfig = ReviewConfig()
     profiles: ProfilesConfig = ProfilesConfig()
     publication: PublicationConfig = field(default_factory=PublicationConfig)
+    feedback: FeedbackConfig = field(default_factory=FeedbackConfig)
     source: str = "built-in defaults"
 
     def __post_init__(self) -> None:
@@ -538,6 +621,7 @@ class Config:
             "review": self.review.redacted_summary(),
             "profiles": self.profiles.redacted_summary(),
             "publication": self.publication.redacted_summary(),
+            "feedback": self.feedback.redacted_summary(),
             "models": {
                 alias: model.redacted_summary()
                 for alias, model in sorted(self.models.items())
@@ -1140,6 +1224,111 @@ def _parse_verified_inline_contract(
     return VerifiedInlineContract(server=origin, version=version.strip())
 
 
+def _feedback_int(raw, key, default, low, high):
+    value = raw.get(key, default)
+    if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+        raise ConfigError(
+            "feedback.{0}: must be an integer in {1}..{2}".format(key, low, high)
+        )
+    return value
+
+
+def _parse_feedback(raw: object) -> FeedbackConfig:
+    where = "feedback"
+    if raw is None:
+        return FeedbackConfig()
+    if not isinstance(raw, dict):
+        raise ConfigError("{0}: must be an object or null".format(where))
+    _check_unknown(set(raw), _FEEDBACK_KEYS, where)
+    enabled = raw.get("enabled", False)
+    if not isinstance(enabled, bool):
+        raise ConfigError("{0}.enabled: must be a boolean".format(where))
+    store_path = _parse_optional_path(
+        raw.get("store_path"), "{0}.store_path".format(where)
+    )
+    if enabled and store_path is None:
+        raise ConfigError(
+            "{0}.store_path: required when feedback is enabled".format(where)
+        )
+    if store_path is not None and store_path.lower().endswith(".json"):
+        raise ConfigError(
+            "{0}.store_path: must be a SQLite file separate from the "
+            "per-PR JSON memory".format(where)
+        )
+    allowlist_raw = raw.get("allowlist", {})
+    if allowlist_raw is None:
+        allowlist_raw = {}
+    if not isinstance(allowlist_raw, dict):
+        raise ConfigError("{0}.allowlist: must be an object".format(where))
+    if len(allowlist_raw) > _MAX_FEEDBACK_ALLOWLIST_PROJECTS:
+        raise ConfigError("{0}.allowlist: too many projects".format(where))
+    allowlist = {}
+    for project, users in allowlist_raw.items():
+        if (
+            not isinstance(project, str)
+            or not project.strip()
+            or len(project) > 512
+            or any(ord(c) < 0x20 or ord(c) == 0x7F for c in project)
+        ):
+            raise ConfigError(
+                "{0}.allowlist: keys must be project paths".format(where)
+            )
+        if not isinstance(users, list) or len(users) > _MAX_FEEDBACK_ALLOWLIST_USERS:
+            raise ConfigError(
+                "{0}.allowlist[{1!r}]: must be a bounded list of user IDs".format(
+                    where, project
+                )
+            )
+        parsed_users = []
+        for user in users:
+            if isinstance(user, bool) or not isinstance(user, int) or user <= 0:
+                raise ConfigError(
+                    "{0}.allowlist[{1!r}]: user IDs must be positive "
+                    "integers (numeric OneDev IDs, never display names)".format(
+                        where, project
+                    )
+                )
+            if user not in parsed_users:
+                parsed_users.append(user)
+        allowlist[project] = tuple(parsed_users)
+    contract = _parse_verified_inline_contract(
+        raw.get("verified_contract"), "{0}.verified_contract".format(where)
+    )
+    if contract is not None and not enabled:
+        raise ConfigError(
+            "{0}.enabled: must be true when a verified contract is "
+            "recorded".format(where)
+        )
+    return FeedbackConfig(
+        enabled=enabled,
+        store_path=store_path,
+        allowlist=allowlist,
+        verified_contract=contract,
+        max_store_bytes=_feedback_int(
+            raw,
+            "max_store_bytes",
+            DEFAULT_FEEDBACK_MAX_STORE_BYTES,
+            1024 * 1024,
+            MAX_FEEDBACK_STORE_BYTES,
+        ),
+        retention_days=_feedback_int(raw, "retention_days", 0, 0, 36500),
+        overlap_comments=_feedback_int(
+            raw,
+            "overlap_comments",
+            DEFAULT_FEEDBACK_OVERLAP_COMMENTS,
+            0,
+            MAX_FEEDBACK_OVERLAP_COMMENTS,
+        ),
+        max_comments_per_sync=_feedback_int(
+            raw,
+            "max_comments_per_sync",
+            DEFAULT_FEEDBACK_MAX_COMMENTS_PER_SYNC,
+            1,
+            MAX_FEEDBACK_COMMENTS_PER_SYNC,
+        ),
+    )
+
+
 def _parse_recovery(raw: object) -> RecoveryConfig:
     where = "review.recovery"
     if raw is None:
@@ -1285,6 +1474,7 @@ def parse_config(raw: object, *, source: str) -> Config:
     review = _parse_review(raw.get("review"))
     profiles = _parse_profiles(raw.get("profiles"))
     publication = _parse_publication(raw.get("publication"))
+    feedback = _parse_feedback(raw.get("feedback"))
     if review.default_profile is not None and profiles.root is None:
         raise ConfigError(
             "profiles.root: required when review.default_profile is set"
@@ -1308,6 +1498,7 @@ def parse_config(raw: object, *, source: str) -> Config:
         review=review,
         profiles=profiles,
         publication=publication,
+        feedback=feedback,
         source=source,
     )
 

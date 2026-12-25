@@ -59,7 +59,7 @@ Since OneDev 7.8.0 the REST prefix is `/~api` (not `/api`).
 | PR | GET | `/pulls/{requestId}` | Internal id ≠ UI number |
 | PR updates (SHAs) | GET | `/pulls/{requestId}/updates` | `headCommitHash`, `targetHeadCommitHash` |
 | Merge preview | GET | `/pulls/{requestId}/merge-preview` | May be null |
-| PR comments | GET | `/pulls/{requestId}/comments` | |
+| PR comments | GET | `/pulls/{requestId}/comments` | Optional `offset`/`count` page parameters used by #81 feedback sync; pagination/author contract provisional until probed |
 | Fixed issue ids | GET | `/pulls/{requestId}/fixed-issue-ids` | Linked/fixed issues entry point |
 | Issue | GET | `/issues/{issueId}` | |
 | Issue links | GET | `/issues/{issueId}/links` | |
@@ -194,3 +194,21 @@ Tagged OneDev `v16.5.8` (`87bb41e6bc619b14d6f20304980e1119e8fa8151`) `CodeCommen
 | Read code comment | GET | `/code-comments/{commentId}` | Receipt lookup |
 
 `mark` uses full `commitHash`, repository-relative `path`, and a zero-based `range`. `compareContext` uses full `oldCommitHash` / `newCommitHash` and optional `pullRequestId`. This is source-derived from the public 16.8.0 tag. The live host contract is **unverified**. Inline POST stays off until trusted config records an operator-verified contract for the actual server and exact version. Version `>=16.8` plus a GET list is not verification, and later versions are not assumed supported. Never use undocumented UI automation, database writes or automatic server upgrade.
+
+## Feedback comment collection (#81)
+
+`oar feedback sync` reads PR comments through
+`GET /pulls/{requestId}/comments?offset=&count=` in bounded pages
+and requires each row to carry a stable positive integer `id`, a
+positive integer author `userId`, text `content`, and (when
+present) a matching `requestId`; `date`/`createdAt` is optional
+provenance. Display-name fields are never read. This
+read/pagination/author contract, including edit/delete
+observability, is **provisional and unverified** on the internal
+16.5.8 host: sync fails closed until human acceptance probes it
+(dev4 guide D4-06) and trusted config records
+`feedback.verified_contract` for the exact server origin and
+version. A duplicate/non-advancing page, an unverifiable author,
+or exceeding the configured comment bound is treated as
+incomplete and leaves the checkpoint unchanged; the attested
+local import (`oar feedback import`) is the fallback route.

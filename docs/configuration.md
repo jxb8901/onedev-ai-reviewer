@@ -259,3 +259,17 @@ Optional trusted `publication.inline_comments`:
 - Disabled or omitted: existing summary-only publication.
 - Enabled without a matching operator-verified contract, or when the live server/version does not match that contract: summary-only with an explicit diagnostic. Version `>=16.8` plus a GET list is not verification, and later versions are not assumed supported.
 - Unanchorable or capped findings stay in the summary. The live 16.8 contract is unverified until a human probe records the contract.
+
+### Authorized feedback collection (#81)
+
+Optional trusted `feedback` section (disabled by default):
+
+```json
+{"feedback":{"enabled":false,"store_path":null,"allowlist":{},"verified_contract":null,"max_store_bytes":67108864,"retention_days":0,"overlap_comments":50,"max_comments_per_sync":1000}}
+```
+
+- `enabled` defaults to `false`; when true, `store_path` (local SQLite file, never a `.json` per-PR memory path, never inside knowledge/skill roots) is required. The store is created owner-only (`0600`); use an absolute path so the location does not depend on the working directory.
+- `allowlist` maps project paths to numeric OneDev user IDs authorized to give feedback there. Display names are never accepted. Live sync for a project without an allowlist fails closed; a configured allowlist is also enforced on local imports.
+- `verified_contract` defaults to `null`. Record it only after human acceptance verifies the actual server's PR comment read/pagination, stable comment ID, author `userId` and edit/delete observability; it must name the exact server origin and exact version. Without a matching contract, `oar feedback sync` fails closed and only attested `oar feedback import` collects.
+- Bounds: `max_store_bytes` (1 MiB..1 GiB), `retention_days` (0 = retain; prune is always explicit `--confirm`), `overlap_comments` (0..1000; bounds partial listings only -- live sync collects a complete listing and reconciles it in full, and a known feedback comment is never skipped), `max_comments_per_sync` (1..10000; overflow fails closed, never truncates).
+- No CLI/profile override of authorization. Feedback failure never changes a review outcome; no LLM call or knowledge edit occurs in the feedback path.
