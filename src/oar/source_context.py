@@ -597,9 +597,16 @@ class ImmutableSourceContext(object):
             raise _Denied(REASON_MALFORMED_OBJECT, file_bytes=size)
         data = bytes(data)
         text = self._decode(data, size)
-        return self._slice(
-            side, commit_sha, rel, text, data, start_line, end_line
+        # Post-processing (decode/slice/digest) is inside the same
+        # overall deadline: a read that only finishes slicing after
+        # the deadline is a timeout denial, never a late success.
+        self._check_deadline(deadline)
+        result = self._slice(
+            side, commit_sha, rel, text, data, start_line, end_line,
+            deadline=deadline,
         )
+        self._check_deadline(deadline)
+        return result
 
     @staticmethod
     def _entry_denial(obj_type, mode, ancestor):
@@ -628,8 +635,11 @@ class ImmutableSourceContext(object):
         except UnicodeDecodeError:
             raise _Denied(REASON_UNSUPPORTED_ENCODING, file_bytes=size)
 
-    def _slice(self, side, commit_sha, rel, text, data, start_line, end_line):
+    def _slice(self, side, commit_sha, rel, text, data, start_line, end_line,
+               deadline=None):
         # type: (...) -> SourceReadResult
+        if deadline is not None:
+            self._check_deadline(deadline)
         lines = _split_lines(text)  # type: List[str]
         total = len(lines)
         file_digest = _digest(data)
@@ -663,6 +673,8 @@ class ImmutableSourceContext(object):
         selected_bytes = 0
         truncated = False
         for line_no in range(first, last + 1):
+            if deadline is not None and (line_no - first) % 1024 == 1023:
+                self._check_deadline(deadline)
             line = lines[line_no - 1]
             line_bytes = len(line.encode("utf-8"))
             if (

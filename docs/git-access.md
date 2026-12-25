@@ -146,7 +146,11 @@ raw source text, internal repository paths, stderr and credentials.
 
 All subprocesses reuse the trusted Git client internals above
 (argv-only, scrubbed environment, hooks/replace-objects/lazy-fetch
-disabled, bounded stdout/stderr) with a per-read overall deadline.
+disabled, bounded stdout/stderr) with a per-read overall deadline:
+sequential subprocesses (including the two `cat-file` header calls)
+share one monotonic deadline and receive only the remaining time,
+and decode/slice post-processing is checked against the same
+deadline, so timeouts cannot accumulate past the caller's bound.
 The adapter performs only local object reads (`rev-parse`,
 `merge-base`, `ls-tree`, `cat-file`) and starts no network operation,
 so the #74 TLS policy is neither needed nor bypassed. No LLM or

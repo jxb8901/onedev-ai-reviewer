@@ -40,8 +40,13 @@ acceptance has not been executed; the checklist starts PENDING.
   (argv-only, scrubbed environment, hooks disabled, replace-objects
   and lazy fetch disabled, bounded stdout/stderr) with a per-read
   overall deadline threaded through `ls-tree`/`cat-file` object
-  reads. The adapter starts no network operation, so the #74 TLS
-  policy is neither needed nor bypassed. No LLM, tool-controller,
+  reads: sequential subprocesses (including the two `cat-file`
+  header calls) share one monotonic deadline and receive only the
+  remaining time, and decode/slice post-processing is checked
+  against the same deadline, so timeouts cannot accumulate past
+  the caller's bound. The adapter starts no network operation, so
+  the #74 TLS policy is neither needed nor bypassed. No LLM,
+  tool-controller,
   publication, configuration or CLI changes.
 - Synthetic tests (`tests/test_source_context.py`) cover old/new
   revisions, changed working tree/HEAD ignored, deleted/renamed/
