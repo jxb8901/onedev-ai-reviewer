@@ -19,6 +19,7 @@ V1 goals: external knowledge, shared PR memory, bounded read-only source expansi
 - [Knowledge loader & context budget](docs/knowledge.md) (samples: `samples/knowledge/`)
 - [Skill registry, catalog and manifest](docs/skills.md) (samples: `samples/skills/`)
 - [Knowledge suggestions](docs/suggestions.md) (#49; human edits only)
+- [Human feedback identity & protocol](docs/feedback-evolution.md) (#80 stable run/finding IDs, `/oar-feedback`; collection is #81)
 - [Trusted profiles and review instructions](docs/profiles.md) (samples: `samples/profiles/`)
 - [Review engine](docs/review-engine.md) (live project+PR or synthetic mock; dry-run default)
 - [Bounded tool controller](docs/tools.md) (default review stays single-shot per attempt; explicit json/native may retrieve skills)

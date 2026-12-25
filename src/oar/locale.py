@@ -79,6 +79,11 @@ _MARKDOWN = {
     "findings_heading": "### 發現項（{count}）",
     "finding_heading": "#### {index}.",
     "finding_id_label": "**發現項識別碼：** {id}",
+    "run_id_label": "**評審執行識別碼：** `{id}`",
+    "feedback_hint": (
+        "人工回饋：`/oar-feedback {run_id} <發現項識別碼> confirmed`"
+        "（其他種類及理由要求見回饋協議）。"
+    ),
     "severity_label": "**嚴重程度：** {label}",
     "location_label": "**位置：** {location}",
     "location_unlinked": "{location}（無法建立已驗證連結：{reason}）",

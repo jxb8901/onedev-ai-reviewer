@@ -316,7 +316,10 @@ class SuggestionEngineTests(unittest.TestCase):
         self.assertEqual(len(transport.calls), 1)
         self.assertEqual(len(report.findings), 1)
         self.assertEqual(report.knowledge_suggestions, ())
-        self.assertIn("F1", transport.calls[0]["body"])
+        # #80: summary carries the public finding ID.
+        self.assertRegex(
+            transport.calls[0]["body"], r"F[0-9a-f]{16}"
+        )
 
     def test_reference_target_accepted_when_catalogued(self):
         item = dict(SUGGESTION)

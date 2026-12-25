@@ -158,3 +158,10 @@ Optional bounded capability probe #30 in 0.1.x; not a 0.1.0 gate.
 **Status:** Accepted.
 
 **Decision:** V0.2 #56 provides per-call debug and cumulative telemetry without additional model calls. Preserve stdout report and stderr diagnostics. Explicit reasoning display only for gateway-returned content in authorized trusted interactive terminal, never CI/non-TTY or persisted/published. Required continuation transient and verified per alias. Separate estimates, reported usage and unknowns; no double counting. Streaming/SSE deferred without assigned version. Reuse existing adapter, controller and benchmark telemetry; Python 3.6.8 stdlib.
+
+## ADR-022: Stable finding identity and human feedback protocol
+**Status:** Accepted (#80, 0.3.0.dev2).
+
+**Decision:** Public run IDs derive from the canonical trusted binding (server/project/PR, source/target/merge-base SHAs, requested/actual model, profile, instructions digest, knowledge revision and actual supplied digests, mode, internal-nonce digest); public finding IDs derive from the canonical finding alone, with the (run, finding) pair as the unique feedback address. Both are published in every Chinese summary, including custom templates, via renderer-owned identity chrome. Human feedback uses the strict bounded `/oar-feedback` grammar; comment text is inert data, never executed or sent to an LLM. Originals are immutable, corrections/revocations append-only, cross-author disagreement is conflicting (never last-writer-wins), accepted-risk is distinct from false-positive, and unreviewed is unknown. #81 persists this contract unchanged; #88 reuses the canonical finding identity for source-aware findings.
+
+**Consequence:** Keep the implementation within the approved baseline; verify relevant failure modes and document limitations before release.

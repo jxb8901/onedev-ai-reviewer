@@ -30,6 +30,7 @@ from oar.clients.onedev import (
     parse_onedev_version_tuple,
 )
 from oar.config import normalize_inline_server
+from oar.feedback import FeedbackError, identity_for_report
 from oar.publisher import (
     escape_markdown,
     escape_review_prose,
@@ -215,7 +216,15 @@ def render_inline_comment(
         max_chars=MAX_INLINE_CONTENT_CHARS,
     )
     marker = idempotency_marker(report)
-    finding_id = finding_correlation_id(finding, finding_index)
+    # Public feedback address (#80); internal correlation id is only
+    # a fallback for malformed reports that cannot derive identity.
+    try:
+        identity = identity_for_report(report)
+        run_id = identity.run_id
+        finding_id = identity.finding_ids[finding_index - 1]
+    except (FeedbackError, IndexError):
+        run_id = ""
+        finding_id = finding_correlation_id(finding, finding_index)
     prefix = (
         "**嚴重程度：** {0}\n\n"
         "**位置：** {1}\n\n"
@@ -225,8 +234,10 @@ def render_inline_comment(
     )
     suffix = (
         "\n\n此為諮詢評審發現項，不是正式核准。\n\n"
+        "**評審執行識別碼：** `{2}`\n\n"
+        "**發現項識別碼：** `{1}`\n\n"
         "{0} finding={1}"
-    ).format(marker, finding_id)
+    ).format(marker, finding_id, run_id)
     reserved = len(prefix) + len(suffix)
     body_budget = MAX_INLINE_CONTENT_CHARS - reserved
     if body_budget < 1:
@@ -259,6 +270,11 @@ def build_inline_plan(
     files = parse_unified_diff(diff_text)
     source_sha = getattr(report, "source_sha", "") or ""
     merge_base = getattr(report, "merge_base_sha", "") or ""
+    try:
+        identity = identity_for_report(report)
+        public_ids = identity.finding_ids
+    except FeedbackError:
+        public_ids = ()
     eligible = []  # type: List[InlineCommentItem]
     skipped = []  # type: List[Tuple[int, str]]
     for index, finding in enumerate(findings, start=1):
@@ -289,7 +305,11 @@ def build_inline_plan(
         eligible.append(
             InlineCommentItem(
                 finding_index=index,
-                finding_id=finding_correlation_id(finding, index),
+                finding_id=(
+                    public_ids[index - 1]
+                    if index - 1 < len(public_ids)
+                    else finding_correlation_id(finding, index)
+                ),
                 path=anchor.path,
                 commit_hash=anchor.commit_sha,
                 from_row=start_line - 1,

@@ -145,7 +145,6 @@ acceptance has not been executed; the checklist starts PENDING.
   files, truncation, invalid sides/refs/identities, timeout and
   sanitized Git failures, malformed objects, repository scoping and
   no mutation, on Python 3.6.8-compatible stdlib only.
-
 ## [0.2.0-rc2] — V0.2.0 release candidate 2
 
 Issues #74/#75/#76/#77/#79 in one PR (RC1 acceptance blockers under #51;
