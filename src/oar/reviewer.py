@@ -69,6 +69,7 @@ __all__ = [
     "ReviewError",
     "ReviewInput",
     "ReviewReport",
+    "SourceRef",
     "ValidatedResult",
     "Verdict",
     "digest_knowledge",
@@ -105,7 +106,13 @@ _RESULT_OPTIONAL_KEYS = frozenset(
     {"knowledge_suggestions", "coverage_reason", "coverage_limitations"}
 )
 _FINDING_KEYS = frozenset({"severity", "path", "line", "message", "evidence"})
-_FINDING_OPTIONAL_KEYS = frozenset({"rule_ids", "id"})
+_FINDING_OPTIONAL_KEYS = frozenset({"rule_ids", "id", "source_refs"})
+MAX_FINDING_SOURCE_REFS = 8
+_SOURCE_REF_KEYS = frozenset(
+    {"side", "commit_sha", "path", "start_line", "end_line",
+     "content_digest"}
+)
+_SOURCE_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 MAX_FINDING_ID_CHARS = 128
 _FINDING_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _RULE_ID_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")  # #77
@@ -287,6 +294,37 @@ class EmptyKnowledgeProvider:
 
 
 @dataclass(frozen=True)
+class SourceRef:
+    """Model-suggested citation to delivered source evidence (#88).
+
+    The model copies these identity values from a tool result; they
+    are untrusted until the engine matches them exactly against the
+    delivered source manifest.  A verified ref supports the finding
+    rationale only: the finding location/anchor remains the changed
+    path plus verbatim diff evidence (#76), so related unchanged
+    source never silently becomes an inline PR anchor.
+    """
+
+    side: str = ""
+    commit_sha: str = ""
+    path: str = ""
+    start_line: Optional[int] = None
+    end_line: Optional[int] = None
+    content_digest: str = ""
+
+    def to_dict(self):
+        # type: () -> Dict[str, Any]
+        return {
+            "side": self.side,
+            "commit_sha": self.commit_sha,
+            "path": self.path,
+            "start_line": self.start_line,
+            "end_line": self.end_line,
+            "content_digest": self.content_digest,
+        }
+
+
+@dataclass(frozen=True)
 class Finding:
     severity: str
     path: str
@@ -295,6 +333,7 @@ class Finding:
     evidence: str = field(repr=False)
     rule_ids: Tuple[str, ...] = ()
     id: str = ""
+    source_refs: Tuple[SourceRef, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -788,9 +827,102 @@ class BasicStructuralValidator:
                     seen_rules.add(rule_id.lower())
                     parsed_rules.append(rule_id)
                 rule_ids = tuple(parsed_rules)
+            source_refs = ()  # type: Tuple[SourceRef, ...]
+            if "source_refs" in item:
+                raw_refs = item["source_refs"]
+                if (
+                    not isinstance(raw_refs, list)
+                    or len(raw_refs) > MAX_FINDING_SOURCE_REFS
+                ):
+                    raise fail(
+                        "schema: finding source_refs must be a bounded list",
+                        rule="finding_source_refs_list",
+                        validation_kind="schema",
+                        field_path="{0}.source_refs".format(prefix),
+                        expected="array:len<=0..{0}".format(
+                            MAX_FINDING_SOURCE_REFS
+                        ),
+                        actual=raw_refs,
+                    )
+                parsed_refs = []  # type: List[SourceRef]
+                seen_refs = set()  # type: set
+                for ref_index, raw_ref in enumerate(raw_refs):
+                    ref_path = "{0}.source_refs[{1}]".format(
+                        prefix, ref_index
+                    )
+                    if (
+                        not isinstance(raw_ref, dict)
+                        or set(raw_ref) != _SOURCE_REF_KEYS
+                    ):
+                        raise fail(
+                            "schema: finding source_ref must carry exact "
+                            "side/commit_sha/path/start_line/end_line/"
+                            "content_digest identity",
+                            rule="finding_source_ref_keys",
+                            validation_kind="schema",
+                            field_path=ref_path,
+                            expected="source_ref_identity",
+                            actual=raw_ref,
+                        )
+                    ref_side = raw_ref["side"]
+                    ref_sha = raw_ref["commit_sha"]
+                    ref_file = raw_ref["path"]
+                    ref_start = raw_ref["start_line"]
+                    ref_end = raw_ref["end_line"]
+                    ref_digest = raw_ref["content_digest"]
+                    if (
+                        ref_side not in ("old", "new")
+                        or not isinstance(ref_sha, str)
+                        or _SHA_RE.fullmatch(ref_sha) is None
+                        or not _valid_finding_path(ref_file)
+                        or isinstance(ref_start, bool)
+                        or not isinstance(ref_start, int)
+                        or ref_start <= 0
+                        or isinstance(ref_end, bool)
+                        or not isinstance(ref_end, int)
+                        or ref_end < ref_start
+                        or not isinstance(ref_digest, str)
+                        or _SOURCE_DIGEST_RE.fullmatch(ref_digest) is None
+                    ):
+                        raise fail(
+                            "finding_evidence: finding source_ref identity "
+                            "is malformed",
+                            rule="finding_source_ref_identity",
+                            validation_kind="finding_evidence",
+                            field_path=ref_path,
+                            expected="delivered_source_identity",
+                            actual_type="object",
+                        )
+                    ref = SourceRef(
+                        side=ref_side,
+                        commit_sha=ref_sha,
+                        path=ref_file,
+                        start_line=ref_start,
+                        end_line=ref_end,
+                        content_digest=ref_digest,
+                    )
+                    if ref in seen_refs:
+                        raise fail(
+                            "schema: finding source_refs contain a duplicate",
+                            rule="finding_source_ref_duplicate",
+                            validation_kind="schema",
+                            field_path=ref_path,
+                            expected="unique_source_ref",
+                            actual_type="object",
+                        )
+                    seen_refs.add(ref)
+                    parsed_refs.append(ref)
+                source_refs = tuple(parsed_refs)
             findings.append(
                 Finding(
-                    severity, path, line, message, evidence, rule_ids, finding_id
+                    severity,
+                    path,
+                    line,
+                    message,
+                    evidence,
+                    rule_ids,
+                    finding_id,
+                    source_refs,
                 )
             )
         from oar.suggestions import (
@@ -994,6 +1126,15 @@ class ReviewReport:
     # Per-attempt sanitized detail rides on the telemetry snapshot.
     recovery_attempts: int = 1
     recovery_retries: int = 0
+    # #88 source-aware review: trusted policy state (enabled by
+    # default in V0.3) plus the manifest
+    # of actually delivered source evidence for the final attempt
+    # (commit/path/range/digest/status only, never raw source) and
+    # engine-derived source limitations.  Empty/disabled preserves
+    # the V0.2 report shape.
+    source_tools_enabled: bool = False
+    source_manifest: Tuple[Any, ...] = ()
+    source_limitations: Tuple[str, ...] = field(default=(), repr=False)
 
     @property
     def exit_code(self) -> int:
@@ -1054,6 +1195,42 @@ class ReviewReport:
                     _escape_line(self.feedback_registration)
                 )
             )
+        if getattr(self, "source_tools_enabled", False):
+            lines.append("source_tools: enabled")
+            manifest = tuple(getattr(self, "source_manifest", ()) or ())
+            lines.append("source_manifest: {0}".format(len(manifest)))
+            for entry in manifest[:64]:
+                location = _escape_line(getattr(entry, "path", "") or "")
+                start = getattr(entry, "start_line", None)
+                end = getattr(entry, "end_line", None)
+                if isinstance(start, int) and start > 0:
+                    location += ":{0}".format(start)
+                    if isinstance(end, int) and end > start:
+                        location += "-{0}".format(end)
+                lines.append(
+                    "source_evidence: {0} {1} {2} commit={3} "
+                    "digest={4} status={5} truncated={6}".format(
+                        _escape_line(getattr(entry, "tool", "") or ""),
+                        _escape_line(getattr(entry, "side", "") or "-"),
+                        location or "-",
+                        _escape_line(
+                            getattr(entry, "commit_sha", "") or "-"
+                        ),
+                        _escape_line(
+                            getattr(entry, "content_digest", "") or "-"
+                        ),
+                        _escape_line(getattr(entry, "status", "") or "-"),
+                        str(bool(getattr(entry, "truncated", False))).lower(),
+                    )
+                )
+            for limitation in tuple(
+                getattr(self, "source_limitations", ()) or ()
+            )[:8]:
+                lines.append(
+                    "source_limitation: {0}".format(
+                        _escape_line(limitation)
+                    )
+                )
         if self.publication_outcome in (
             "complete",
             "partial",
@@ -1166,6 +1343,20 @@ class ReviewReport:
                 lines.append(
                     "finding_rules: "
                     + ",".join(_escape_line(rule_id) for rule_id in cited)
+                )
+            for ref in tuple(getattr(finding, "source_refs", ()) or ()):
+                lines.append(
+                    "finding_source_ref: {0} {1}:{2}-{3} commit={4} "
+                    "digest={5}".format(
+                        _escape_line(getattr(ref, "side", "") or "-"),
+                        _escape_line(getattr(ref, "path", "") or "-"),
+                        getattr(ref, "start_line", None) or "-",
+                        getattr(ref, "end_line", None) or "-",
+                        _escape_line(getattr(ref, "commit_sha", "") or "-"),
+                        _escape_line(
+                            getattr(ref, "content_digest", "") or "-"
+                        ),
+                    )
                 )
         suggestions = tuple(getattr(self, "knowledge_suggestions", ()) or ())
         lines.append("knowledge_suggestions: {0}".format(len(suggestions)))
@@ -1289,18 +1480,56 @@ _NO_TOOLS_SENTENCE = (
 )
 
 
-def _system_prompt_for_review(extra_system: str = "", tool_protocol: str = "none") -> str:
+def _system_prompt_for_review(
+    extra_system: str = "",
+    tool_protocol: str = "none",
+    source_tools_enabled: bool = False,
+    skill_tools_enabled: bool = True,
+) -> str:
     """Exact system prompt (budget + LLM): base, optional trusted
     operator instructions (#37), then the fixed Traditional Chinese
     locale instruction (#57). Extra instructions cannot replace locale.
+
+    Protocol ``none`` keeps the no-tools sentence exactly (single-shot
+    per attempt).  Skill-only json/native keeps the #55 instruction
+    byte-for-byte.  #88 source tools add their instruction alongside
+    (mixed) or instead of (source-only) the skill instruction; the
+    complete diff and mandatory context are already supplied first
+    in every variant.
     """
     from oar.locale import system_prompt_for
 
     base = _SYSTEM_PROMPT
     if tool_protocol in ("json", "native"):
-        from oar.skills import SKILL_TOOL_SYSTEM_INSTRUCTION
+        if source_tools_enabled:
+            from oar.source_tools import SOURCE_TOOL_SYSTEM_INSTRUCTION
 
-        base = base.replace(_NO_TOOLS_SENTENCE, SKILL_TOOL_SYSTEM_INSTRUCTION + " ")
+            source_instruction = SOURCE_TOOL_SYSTEM_INSTRUCTION
+            if skill_tools_enabled:
+                from oar.skills import SKILL_TOOL_SYSTEM_INSTRUCTION
+
+                skill_instruction = SKILL_TOOL_SYSTEM_INSTRUCTION.replace(
+                    "You may call only get_skill",
+                    "You may call get_skill",
+                    1,
+                )
+                instruction = skill_instruction + " " + source_instruction
+            else:
+                instruction = source_instruction.replace(
+                    "Trusted source tools are also enabled",
+                    "A trusted tool protocol is enabled for this "
+                    "review. Trusted source tools are enabled",
+                    1,
+                )
+            base = base.replace(
+                _NO_TOOLS_SENTENCE, instruction + " "
+            )
+        else:
+            from oar.skills import SKILL_TOOL_SYSTEM_INSTRUCTION
+
+            base = base.replace(
+                _NO_TOOLS_SENTENCE, SKILL_TOOL_SYSTEM_INSTRUCTION + " "
+            )
     extra = extra_system.strip() if isinstance(extra_system, str) else ""
     if extra:
         base = base + " " + extra
@@ -1312,6 +1541,8 @@ def measure_prompt_bytes(
     knowledge: Tuple[KnowledgeItem, ...] = (),
     extra_system: str = "",
     tool_protocol: str = "none",
+    source_tools_enabled: bool = False,
+    skill_tools_enabled: bool = True,
 ) -> int:
     """UTF-8 size of system prompt + serialized user JSON (no tokenizer).
 
@@ -1345,7 +1576,12 @@ def measure_prompt_bytes(
         },
     }
     prompt = json.dumps(payload, ensure_ascii=False, sort_keys=True)
-    system = _system_prompt_for_review(extra_system, tool_protocol=tool_protocol)
+    system = _system_prompt_for_review(
+        extra_system,
+        tool_protocol=tool_protocol,
+        source_tools_enabled=source_tools_enabled,
+        skill_tools_enabled=skill_tools_enabled,
+    )
     return len(prompt.encode("utf-8")) + len(system.encode("utf-8"))
 
 
@@ -1418,21 +1654,28 @@ def digest_knowledge(knowledge: Tuple[KnowledgeItem, ...]) -> str:
 
 
 class _SkillDeliveryClient(object):
-    """Commit staged skill supplies after each successful completion."""
+    """Commit staged tool supplies after each successful completion.
 
-    def __init__(self, inner, knowledge):
-        # type: (Any, Any) -> None
+    Skill supplies (#55) and source-evidence manifest records (#88)
+    share the same delivery rule: a successful completion means the
+    previous tool-result turn, if any, was actually delivered to the
+    model.  A failed completion commits nothing.
+    """
+
+    def __init__(self, inner, knowledge, source_tracker=None):
+        # type: (Any, Any, Any) -> None
         self._inner = inner
         self._knowledge = knowledge
+        self._source_tracker = source_tracker
 
     def complete(self, request):
         # type: (Any) -> Any
         from oar.skills import finalize_skill_supplies
 
         response = self._inner.complete(request)
-        # A successful completion means the previous tool-result turn, if
-        # any, was delivered. Commit that batch before later handlers run.
         finalize_skill_supplies(self._knowledge, True)
+        if self._source_tracker is not None:
+            self._source_tracker.commit_pending()
         return response
 
     def __getattr__(self, name):
@@ -1941,6 +2184,8 @@ class ReviewEngine:
         server_id="",  # type: str
         profile_id="",  # type: str
         knowledge_revision="",  # type: str
+        source_tools=None,  # type: Optional[Any]
+        source_context=None,  # type: Optional[Any]
     ):
         # type: (...) -> None
         if context_limit_tokens is not None and (
@@ -2046,6 +2291,35 @@ class ReviewEngine:
         self._recovery_sleeper = (
             recovery_sleeper if recovery_sleeper is not None else time.sleep
         )
+        # #88 trusted source-tool policy (enabled by default in
+        # V0.3; explicit ``enabled: false`` opts out).  ``source_tools`` is
+        # oar.config.SourceToolsConfig (None = disabled, preserving
+        # V0.2 behaviour exactly); ``source_context`` is the #86
+        # ImmutableSourceContext bound to the verified PR identity.
+        # Enabled with protocol none is a trusted-configuration error:
+        # none remains single-shot and source tools are never silently
+        # dropped or substituted.  Enabled without a context fails
+        # closed at run time (INCOMPLETE, zero LLM calls/writes) so a
+        # synthetic/mock path cannot silently fall back either.
+        from oar.config import SourceToolsConfig
+
+        if source_tools is None:
+            # Caller-omitted policy stays disabled inside the engine;
+            # the V0.3 config default (enabled) flows in explicitly
+            # via trusted config/profile resolution in the CLI.
+            source_tools = SourceToolsConfig(enabled=False)
+        if not isinstance(source_tools, SourceToolsConfig):
+            raise ValueError(
+                "source_tools must be a SourceToolsConfig or None"
+            )
+        if source_tools.enabled and tool_protocol not in ("json", "native"):
+            raise ValueError(
+                "source_tools enabled requires tool_protocol json or "
+                "native; protocol none remains single-shot"
+            )
+        self._source_tools = source_tools
+        self._source_context = source_context
+        self._source_tracker = None  # type: Optional[Any]
         # Credential values the caller knows (e.g. read via api_key_env)
         # so diagnostics can redact them; never rendered anywhere.
         from oar.diagnostics import expand_credential_secrets
@@ -2054,6 +2328,125 @@ class ReviewEngine:
             secrets_list=tuple(
                 s for s in (known_secrets or ()) if isinstance(s, str) and s
             )
+        )
+
+    @property
+    def _source_enabled(self):
+        # type: () -> bool
+        return bool(
+            getattr(getattr(self, "_source_tools", None), "enabled", False)
+        )
+
+    def _skill_tools_available(self):
+        # type: () -> bool
+        """True when a skill catalog provider is configured (#55)."""
+        try:
+            from oar.skills import skill_provider_from
+
+            provider = skill_provider_from(self._knowledge)
+        except Exception:
+            return False
+        if provider is None:
+            return False
+        roots = getattr(getattr(provider, "spec", None), "roots", ())
+        return bool(roots) or getattr(provider, "catalog", None) is not None
+
+    def _sync_source_attribution(self, attribution):
+        # type: (Dict[str, Any]) -> None
+        """Fold delivered manifest/limitations into report attribution."""
+        tracker = getattr(self, "_source_tracker", None)
+        attribution["source_tools_enabled"] = self._source_enabled
+        if tracker is None or not self._source_enabled:
+            attribution["source_manifest"] = ()
+            attribution["source_limitations"] = ()
+            return
+        attribution["source_manifest"] = tracker.manifest
+        attribution["source_limitations"] = tracker.limitations()
+
+    def _merged_limitations(self, model_limitations, attribution=None):
+        # type: (object, Optional[Dict[str, Any]]) -> Tuple[str, ...]
+        """Model limitations plus engine source limitations (#75/#88).
+
+        Bounded and deduplicated; source limitations are local-only
+        text and publication carries only the count.
+        """
+        merged = []
+        seen = set()
+        source = ()
+        if attribution is not None:
+            source = tuple(attribution.get("source_limitations") or ())
+        elif getattr(self, "_source_tracker", None) is not None:
+            source = self._source_tracker.limitations()
+        for item in tuple(model_limitations or ()) + tuple(source):
+            if (
+                isinstance(item, str)
+                and item.strip()
+                and item not in seen
+            ):
+                seen.add(item)
+                merged.append(item[:MAX_COVERAGE_LIMITATION_CHARS])
+        return tuple(merged[: 2 * MAX_COVERAGE_LIMITATIONS])
+
+    def _check_source_context(self, review):
+        # type: (ReviewInput) -> None
+        """Fail closed when opted-in source evidence is unavailable.
+
+        Required-policy failure is INCOMPLETE/UNDETERMINED with zero
+        LLM calls and zero writes, never a silent skill-only or
+        single-shot fallback.  Disabled policy ignores any context.
+        """
+        if not self._source_enabled:
+            return
+        context = getattr(self, "_source_context", None)
+        if context is None:
+            raise ReviewError(
+                "source tools are enabled but no immutable source "
+                "context is available for this review",
+                stage="source_tools",
+                status=ExecutionStatus.INCOMPLETE,
+                diag_extra={
+                    "rule": "source_context_unavailable",
+                    "coverage_reason": "mandatory_context_incomplete",
+                },
+            )
+        from oar.source_context import ImmutableSourceContext
+
+        if not isinstance(context, ImmutableSourceContext):
+            raise ReviewError(
+                "source context is not an immutable source context",
+                stage="source_tools",
+                status=ExecutionStatus.INCOMPLETE,
+                diag_extra={
+                    "rule": "source_context_invalid",
+                    "coverage_reason": "mandatory_context_incomplete",
+                },
+            )
+        identity = context.identity
+        if (
+            identity.source_sha != review.source_sha
+            or identity.target_sha != review.target_sha
+            or identity.merge_base_sha != review.merge_base_sha
+        ):
+            raise ReviewError(
+                "source context identity does not match the verified "
+                "review identity",
+                stage="source_tools",
+                status=ExecutionStatus.INCOMPLETE,
+                diag_extra={
+                    "rule": "source_context_identity_mismatch",
+                    "coverage_reason": "mandatory_context_incomplete",
+                },
+            )
+
+    def _measure_prompt(self, review, knowledge):
+        # type: (ReviewInput, Tuple[KnowledgeItem, ...]) -> int
+        return measure_prompt_bytes(
+            review,
+            knowledge,
+            self._extra_system,
+            tool_protocol=self._tool_protocol,
+            source_tools_enabled=self._source_enabled,
+            skill_tools_enabled=self._skill_tools_available(),
         )
 
     def _context_kwargs(self):
@@ -2109,8 +2502,18 @@ class ReviewEngine:
             if context_limit_tokens is None
             else context_limit_tokens
         )
+        # Fresh delivered-evidence tracker per run; recovery resets
+        # attempt-local state on this same tracker (#88).
+        self._source_tracker = None
+        if self._source_enabled:
+            from oar.source_tools import SourceEvidenceTracker
+
+            self._source_tracker = SourceEvidenceTracker()
         system_prompt = _system_prompt_for_review(
-            self._extra_system, tool_protocol=self._tool_protocol
+            self._extra_system,
+            tool_protocol=self._tool_protocol,
+            source_tools_enabled=self._source_enabled,
+            skill_tools_enabled=self._skill_tools_available(),
         )
         session = DiagnosticSession(
             run_id=run_id,
@@ -2156,6 +2559,9 @@ class ReviewEngine:
             max_output_tokens=self._max_output_tokens,
             recovery_attempts=1,
             recovery_retries=0,
+            source_tools_enabled=self._source_enabled,
+            source_manifest=(),
+            source_limitations=(),
             server_id=self._server_id,
             profile_id=self._profile_id,
             knowledge_revision=self._knowledge_revision,
@@ -2279,7 +2685,13 @@ class ReviewEngine:
                     detail="incomplete: {0}".format(reason),
                     reason=reason,
                     limitation_count=len(
-                        getattr(partial, "coverage_limitations", ()) or ()
+                        self._merged_limitations(
+                            getattr(
+                                partial, "coverage_limitations", ()
+                            )
+                            or (),
+                            attribution,
+                        )
                     ),
                 ))
                 attribution.setdefault("coverage", "incomplete")
@@ -2305,8 +2717,9 @@ class ReviewEngine:
                     "findings": partial.findings,
                     "coverage": "incomplete",
                     "coverage_reason": reason or "unspecified",
-                    "coverage_limitations": tuple(
-                        getattr(partial, "coverage_limitations", ()) or ()
+                    "coverage_limitations": self._merged_limitations(
+                        getattr(partial, "coverage_limitations", ()) or (),
+                        attribution,
                     ),
                     "knowledge_suggestions": tuple(
                         getattr(partial, "knowledge_suggestions", ()) or ()
@@ -2340,6 +2753,9 @@ class ReviewEngine:
                     "for the stale check",
                     stage="publish",
                 )
+            # #88: opted-in source policy must be honourable before
+            # any LLM call; disabled policy is a no-op here.
+            self._check_source_context(review)
             knowledge = self._load_knowledge(review)
             self._refresh_approved_suggestion_targets()
             knowledge, bound_skips = self._prune_optional_for_fixed_bounds(
@@ -2386,6 +2802,8 @@ class ReviewEngine:
                 knowledge,
                 self._extra_system,
                 tool_protocol=self._tool_protocol,
+                source_tools_enabled=self._source_enabled,
+                skill_tools_enabled=self._skill_tools_available(),
             )
             if self._last_budget is not None:
                 _bp = self._last_budget.public_dict()
@@ -2519,6 +2937,7 @@ class ReviewEngine:
                         system_prompt=system_prompt,
                         budget=budget,
                     )
+                    self._sync_source_attribution(attribution)
                     knowledge = self._refresh_supplied_knowledge(
                         knowledge, attribution, session
                     )
@@ -2542,6 +2961,10 @@ class ReviewEngine:
                     )
                     result = self._validate(response, review)
                 except ReviewError as exc:
+                    # Delivered evidence from this attempt is manifest
+                    # truth even when validation/transport then fails;
+                    # a retry below resets it before the next attempt.
+                    self._sync_source_attribution(attribution)
                     reason = (
                         _recovery_reason(exc)
                         if self._recovery_enabled
@@ -2608,6 +3031,9 @@ class ReviewEngine:
                     restore_skill_attempt_state(
                         self._knowledge, skill_snapshot
                     )
+                    if getattr(self, "_source_tracker", None) is not None:
+                        # Failed-attempt evidence is never reused.
+                        self._source_tracker.reset()
                     knowledge = initial_knowledge
                     self._citable_rule_ids = initial_citable
                     self._rule_digest = initial_rule_digest
@@ -2674,12 +3100,15 @@ class ReviewEngine:
                     f"{detail}; optional_knowledge_omitted="
                     f"{len(skipped)}"
                 )
+            self._sync_source_attribution(attribution)
+            merged_limitations = self._merged_limitations(
+                getattr(result, "coverage_limitations", ()) or (),
+                attribution,
+            )
             session.set_coverage(CoverageInfo(
                 mandatory_complete=True, truncated=False,
                 detail=detail,
-                limitation_count=len(
-                    getattr(result, "coverage_limitations", ()) or ()
-                ),
+                limitation_count=len(merged_limitations),
             ))
         except ReviewError as exc:
             return fail(exc)
@@ -2694,9 +3123,7 @@ class ReviewEngine:
             findings=result.findings,
             coverage=result.coverage,
             coverage_reason=getattr(result, "coverage_reason", "") or "",
-            coverage_limitations=tuple(
-                getattr(result, "coverage_limitations", ()) or ()
-            ),
+            coverage_limitations=merged_limitations,
             knowledge_suggestions=tuple(
                 getattr(result, "knowledge_suggestions", ()) or ()
             ),
@@ -2973,7 +3400,10 @@ class ReviewEngine:
             system_prompt
             if system_prompt is not None
             else _system_prompt_for_review(
-                self._extra_system, tool_protocol=self._tool_protocol
+                self._extra_system,
+                tool_protocol=self._tool_protocol,
+                source_tools_enabled=self._source_enabled,
+                skill_tools_enabled=self._skill_tools_available(),
             )
         )
         controller = None
@@ -3003,13 +3433,60 @@ class ReviewEngine:
             model_cap = self._max_output_tokens
             skill_provider = None
             if protocol != PROTOCOL_NONE:
+                # One shared registry/controller (#54/#55/#88): skill
+                # tools and source tools are offered together, never
+                # through a separate agent or selector.  The complete
+                # diff and mandatory context are already in the first
+                # prompt; tools only expand optional evidence.
                 skill_provider = skill_provider_from(self._knowledge)
-                if skill_provider is not None and skill_provider.catalog is not None:
+                result_limit = 32 * 1024
+                if (
+                    skill_provider is not None
+                    and skill_provider.catalog is not None
+                ):
                     result_limit = max(
-                        32 * 1024, skill_provider.spec.max_file_bytes + 2048
+                        result_limit,
+                        skill_provider.spec.max_file_bytes + 2048,
                     )
+                if self._source_enabled:
+                    result_limit = max(
+                        result_limit,
+                        self._source_tools.max_output_bytes,
+                    )
+                if (
+                    skill_provider is not None
+                    and skill_provider.catalog is not None
+                ):
                     registry = build_skill_tool_registry(
                         skill_provider, max_result_bytes=result_limit
+                    )
+                    limits = ToolLimits(max_result_bytes=result_limit)
+                if self._source_enabled:
+                    if getattr(self, "_source_context", None) is None:
+                        raise ReviewError(
+                            "source tools are enabled but no immutable "
+                            "source context is available for this review",
+                            stage="source_tools",
+                            status=ExecutionStatus.INCOMPLETE,
+                            diag_extra={
+                                "rule": "source_context_unavailable",
+                                "coverage_reason": (
+                                    "mandatory_context_incomplete"
+                                ),
+                            },
+                        )
+                    if getattr(self, "_source_tracker", None) is None:
+                        from oar.source_tools import SourceEvidenceTracker
+
+                        self._source_tracker = SourceEvidenceTracker()
+                    from oar.source_tools import build_source_tool_registry
+
+                    registry = build_source_tool_registry(
+                        self._source_context,
+                        limits=self._source_tools.to_limits(),
+                        max_result_bytes=result_limit,
+                        registry=registry,
+                        tracker=self._source_tracker,
                     )
                     limits = ToolLimits(max_result_bytes=result_limit)
                 if self._context_limit_tokens is not None:
@@ -3033,6 +3510,11 @@ class ReviewEngine:
                         result_limit,
                         skill_provider.spec.max_file_bytes + 2048,
                     )
+                if self._source_enabled:
+                    result_limit = max(
+                        result_limit,
+                        self._source_tools.max_output_bytes,
+                    )
                 limits = budget.remaining_tool_limits(result_limit)
                 if limits is None:
                     raise _RecoveryBudgetError("tool_budget")
@@ -3041,7 +3523,13 @@ class ReviewEngine:
                 # Checked before every call, tool-loop calls included.
                 llm = _BudgetedClient(llm, budget)
             if protocol != PROTOCOL_NONE:
-                llm = _SkillDeliveryClient(llm, self._knowledge)
+                llm = _SkillDeliveryClient(
+                    llm,
+                    self._knowledge,
+                    source_tracker=getattr(
+                        self, "_source_tracker", None
+                    ),
+                )
             controller = ToolController(
                 llm,
                 protocol=protocol,
@@ -3069,10 +3557,15 @@ class ReviewEngine:
                 )
             except Exception:
                 # Abort only the still-pending batch. Earlier turns that
-                # completed successfully already committed their supplies.
+                # completed successfully already committed their
+                # supplies / delivered source evidence.
                 finalize_skill_supplies(self._knowledge, False)
+                if getattr(self, "_source_tracker", None) is not None:
+                    self._source_tracker.abort_pending()
                 raise
             finalize_skill_supplies(self._knowledge, True)
+            if getattr(self, "_source_tracker", None) is not None:
+                self._source_tracker.commit_pending()
             response = result.response
             self._last_controller_result = result
             if (
@@ -3533,6 +4026,109 @@ class ReviewEngine:
                             "actual_count": len(rule_id),
                         },
                     )
+            # #88 source citations: model-suggested refs are verified
+            # only by exact match against actually delivered, citable
+            # manifest evidence.  Denied/absent/undelivered/invented
+            # refs fail finding-evidence validation (zero writes);
+            # a related unchanged path may support rationale here but
+            # never becomes the finding location or inline anchor.
+            source_refs = getattr(finding, "source_refs", ()) or ()
+            if (
+                not isinstance(source_refs, tuple)
+                or len(source_refs) > MAX_FINDING_SOURCE_REFS
+            ):
+                raise ReviewError(
+                    "schema: validated finding source_refs are malformed",
+                    stage="validate",
+                    diag_extra={
+                        "validation_kind": "schema",
+                        "rule": "engine_finding_source_refs",
+                        "field_path": "{0}.source_refs".format(prefix),
+                        "expected": "tuple_of_source_refs",
+                        "actual_type": _json_type_name(source_refs),
+                    },
+                )
+            if source_refs:
+                tracker = getattr(self, "_source_tracker", None)
+                delivered = set()
+                if tracker is not None and self._source_enabled:
+                    for entry in tracker.manifest:
+                        if entry.citable:
+                            delivered.add(
+                                (
+                                    entry.side,
+                                    entry.commit_sha,
+                                    entry.path,
+                                    entry.start_line,
+                                    entry.end_line,
+                                    entry.content_digest,
+                                )
+                            )
+                expected_sha = {
+                    "old": review.merge_base_sha,
+                    "new": review.source_sha,
+                }
+                seen_refs = set()
+                for ref_index, ref in enumerate(source_refs):
+                    ref_path = "{0}.source_refs[{1}]".format(
+                        prefix, ref_index
+                    )
+                    if not isinstance(ref, SourceRef):
+                        raise ReviewError(
+                            "schema: validated finding source ref is "
+                            "malformed",
+                            stage="validate",
+                            diag_extra={
+                                "validation_kind": "schema",
+                                "rule": "engine_finding_source_ref_type",
+                                "field_path": ref_path,
+                                "expected": "SourceRef",
+                                "actual_type": type(ref).__name__,
+                            },
+                        )
+                    key = (
+                        ref.side,
+                        ref.commit_sha,
+                        ref.path,
+                        ref.start_line,
+                        ref.end_line,
+                        ref.content_digest,
+                    )
+                    if key in seen_refs:
+                        raise ReviewError(
+                            "schema: validated finding source_refs "
+                            "contain a duplicate",
+                            stage="validate",
+                            diag_extra={
+                                "validation_kind": "schema",
+                                "rule": (
+                                    "engine_finding_source_ref_duplicate"
+                                ),
+                                "field_path": ref_path,
+                                "expected": "unique_source_ref",
+                                "actual_type": "object",
+                            },
+                        )
+                    seen_refs.add(key)
+                    if (
+                        ref.side not in expected_sha
+                        or ref.commit_sha != expected_sha.get(ref.side)
+                        or key not in delivered
+                    ):
+                        raise ReviewError(
+                            "finding_evidence: finding source ref was "
+                            "not actually delivered verified evidence",
+                            stage="validate",
+                            diag_extra={
+                                "validation_kind": "finding_evidence",
+                                "rule": (
+                                    "engine_finding_source_ref_delivered"
+                                ),
+                                "field_path": ref_path,
+                                "expected": "delivered_source_evidence",
+                                "actual_type": "object",
+                            },
+                        )
         suggestions = tuple(getattr(result, "knowledge_suggestions", ()) or ())
         result = self._enforce_knowledge_suggestions(result, findings, suggestions)
         if coverage != "complete":
@@ -4249,6 +4845,8 @@ class ReviewEngine:
                     tuple(items),
                     self._extra_system,
                     tool_protocol=self._tool_protocol,
+                    source_tools_enabled=self._source_enabled,
+                    skill_tools_enabled=self._skill_tools_available(),
                 )
             except (UnicodeEncodeError, ValueError, TypeError) as exc:
                 err = ReviewError(
@@ -4530,6 +5128,8 @@ class ReviewEngine:
                         candidate,
                         self._extra_system,
                         tool_protocol=self._tool_protocol,
+                        source_tools_enabled=self._source_enabled,
+                        skill_tools_enabled=self._skill_tools_available(),
                     )
                 except (UnicodeEncodeError, ValueError, TypeError) as exc:
                     err = ReviewError(
@@ -4623,6 +5223,8 @@ class ReviewEngine:
                 knowledge,
                 self._extra_system,
                 tool_protocol=self._tool_protocol,
+                source_tools_enabled=self._source_enabled,
+                skill_tools_enabled=self._skill_tools_available(),
             )
             # Rebuild text once for the LLM call (measure already validated
             # encodability; rebuild keeps a single serialization path).
@@ -4702,6 +5304,8 @@ class ReviewEngine:
                     mandatory_only,
                     self._extra_system,
                     tool_protocol=self._tool_protocol,
+                    source_tools_enabled=self._source_enabled,
+                    skill_tools_enabled=self._skill_tools_available(),
                 )
             except (UnicodeEncodeError, ValueError, TypeError):
                 mandatory_bytes = None

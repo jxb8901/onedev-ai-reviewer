@@ -1,11 +1,67 @@
-# Bounded source tools (#87, 0.3.0.dev3)
+# Bounded source tools and source-aware review (#87/#88, 0.3.0.dev3/dev5)
 
-Library-level read-only tools for the model, registered on the shared
-tool registry/policy (#54) over one immutable source context (#86).
-Wiring them into live review (prompt, cumulative budgets, citation
-validation) is #88; this build changes no review, CLI, publication or
-configuration behaviour. The optional file-diff convenience tool is
-deferred and is not a release gate.
+Read-only tools for the model, registered on the shared tool
+registry/policy (#54) over one immutable source context (#86).
+#87 delivered the library-level tools; #88 (0.3.0.dev5) wires them
+into live review behind trusted policy (below). The optional
+file-diff convenience tool is deferred and is not a release gate.
+
+## Live integration (#88)
+
+- Policy: trusted `review.source_tools` config and/or profile
+  `source_tools` boolean/object override, **enabled by default**
+  in V0.3 (explicit `enabled: false` preserves V0.2 behaviour
+  exactly, including prompt and registry).
+  Profile fields override config field-by-field; a boolean profile
+  value overrides only `enabled`. PR content and model output can
+  never enable or widen it.
+- Protocol: `tool_protocol` defaults to the selected model
+  capability evidence `selected_protocol` when a profile omits it
+  (explicit profile selection wins). Live json/native requires
+  verified per-alias capability evidence. Default-on source tools
+  with no capability protocol stay single-shot per attempt with a
+  diagnostic; explicitly enabled source tools with protocol
+  `none`, or enabled-but-unavailable source evidence
+  (no/mismatched immutable context, synthetic mock mode,
+  unverified capability), fail closed with no silent fallback.
+  The live wiring constructs the Git client's `CommitIdentity`
+  for the immutable source context (the diagnostics identity
+  type is a different class and is rejected).
+- Flow: the complete verified diff, mandatory instructions and
+  skills are supplied first. Skill tools and source tools are then
+  offered through the existing #54/#55 controller in one registry
+  (no separate agent/selector). The model may inspect related
+  classes, callers, tests and config at the fixed old merge-base /
+  new source commits, and must not claim full-repository review.
+  No tool call is made when no additional evidence is needed.
+- Budgets/recovery: #79 cumulative rounds, requests, input/output
+  tokens, time, tool-result and serialized limits are shared across
+  skill and source calls and across recovery attempts; the final
+  response reserve is retained. Attempt-local skill/source state
+  resets on retry, and undelivered or failed-attempt evidence is
+  never reused. Only the final validated complete result may
+  publish, at most once, after the existing freshness check.
+- Manifest: only actually delivered evidence is recorded — tool,
+  side, full commit SHA, path/scope, range, digest, status,
+  truncation and exhaustiveness — with no raw source text. A tool
+  result staged in a turn whose subsequent LLM completion fails is
+  dropped, not manifested.
+- Citations: a finding may carry at most 8 `source_refs`, each an
+  exact delivered identity (`side`, `commit_sha`, `path`,
+  `start_line`, `end_line`, `content_digest`). Denied, absent,
+  undelivered, invented or altered refs fail finding-evidence
+  validation with zero writes. Rule citations and changed-diff
+  anchor safeguards are unchanged: the finding path must still be a
+  changed path, and related unchanged source may support rationale
+  in the Traditional Chinese summary but never silently becomes
+  the finding location or inline PR anchor.
+- Coverage: missing optional source evidence (denied, truncated or
+  non-exhaustive results) is a limitation under #75, recorded
+  locally with only the count published. Incomplete required
+  coverage remains INCOMPLETE/UNDETERMINED with zero writes.
+  Telemetry, freshness/publication and canonical feedback identity
+  are preserved; source refs bind into finding identity only when
+  present, so legacy finding IDs are unchanged.
 
 ## Tools
 

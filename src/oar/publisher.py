@@ -1099,6 +1099,51 @@ def render_markdown(
                         "",
                     ]
                 )
+        # #88 verified related-source citations: rendered as
+        # rationale support only.  Location above and any inline
+        # anchor remain derived solely from changed-diff evidence.
+        source_refs = tuple(getattr(finding, "source_refs", ()) or ())
+        rendered_refs = []
+        for ref in source_refs[:8]:
+            if isinstance(ref, dict):
+                get = ref.get
+            else:
+                get = lambda key, _ref=ref: getattr(_ref, key, None)
+            side = get("side")
+            commit_sha = get("commit_sha")
+            ref_path = get("path")
+            ref_start = get("start_line")
+            ref_end = get("end_line")
+            digest = get("content_digest")
+            if (
+                side in ("old", "new")
+                and isinstance(commit_sha, str)
+                and isinstance(ref_path, str)
+                and isinstance(ref_start, int)
+                and not isinstance(ref_start, bool)
+                and isinstance(ref_end, int)
+                and not isinstance(ref_end, bool)
+                and isinstance(digest, str)
+            ):
+                rendered_refs.append(
+                    "`{0}:{1}:{2}-{3}@{4} {5}`".format(
+                        esc(side, 8),
+                        esc(ref_path, 512),
+                        ref_start,
+                        ref_end,
+                        esc(commit_sha, 64),
+                        esc(digest, 96),
+                    )
+                )
+        if rendered_refs:
+            block.extend(
+                [
+                    str(catalog["source_refs_label"]).format(
+                        refs=", ".join(rendered_refs)
+                    ),
+                    "",
+                ]
+            )
         block.extend(
             [
                 str(catalog["evidence_label"]),

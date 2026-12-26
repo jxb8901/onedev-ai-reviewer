@@ -23,6 +23,7 @@ from typing import Any, Callable, Mapping, Optional, Sequence, Tuple
 
 from oar.clients.git import (
     BareCacheLayout,
+    CommitIdentity,
     GitError,
     GitRepoConfig,
     GitRepository,
@@ -805,6 +806,7 @@ def run_live_review(
     on_reasoning=None,  # type: Any
     tool_protocol="none",  # type: str
     profile_id="",  # type: str
+    source_tools=None,  # type: Any
 ):
     # type: (...) -> ReviewReport
     """Run one live advisory review. Dry-run unless ``publish`` is True."""
@@ -865,6 +867,7 @@ def run_live_review(
             on_reasoning=on_reasoning,
             tool_protocol=tool_protocol or "none",
             profile_id=profile_id or "",
+            source_tools=source_tools,
         )
     finally:
         _ACTIVE_CAUSE_SECRETS = previous_secrets
@@ -897,12 +900,32 @@ def _run_live_review_body(
     on_reasoning=None,  # type: Any
     tool_protocol="none",  # type: str
     profile_id="",  # type: str
+    source_tools=None,  # type: Any
 ):
     # type: (...) -> ReviewReport
     env = os.environ if environ is None else environ
     adapters = adapters or LiveReviewAdapters()
     from oar.profiles import live_protocol_allowed
 
+    # #88 trusted policy (enabled by default in V0.3): explicit caller
+    # policy wins; otherwise the trusted config policy applies.  The
+    # CLI degrades default-on policy to single-shot with a diagnostic
+    # when no capability protocol is available before calling here;
+    # policy reaching this layer enabled requires a verified
+    # json/native capability and never falls back silently.
+    if source_tools is None:
+        source_tools = getattr(
+            getattr(config, "review", None), "source_tools", None
+        )
+    if getattr(source_tools, "enabled", False) and (
+        (tool_protocol or "none") not in ("json", "native")
+    ):
+        raise LiveReviewError(
+            "source tools are enabled but tool protocol is not "
+            "json/native; none remains single-shot and source tools "
+            "are never silently dropped",
+            stage="source_tools",
+        )
     if not live_protocol_allowed(tool_protocol or "none", capability):
         raise LiveReviewError(
             "live tool protocol {0!r} requires verified #30 capability "
@@ -1072,6 +1095,41 @@ def _run_live_review_body(
         tls_policy=tls_policy,
     )
 
+    source_context = None
+    if getattr(source_tools, "enabled", False):
+        # ImmutableSourceContext requires the Git client's identity
+        # type; the diagnostics CommitIdentity is a different class
+        # and would fail its isinstance check on every live run.
+        from oar.source_context import (
+            ImmutableSourceContext,
+            SourceContextError,
+            SourceLimits,
+        )
+
+        try:
+            source_context = ImmutableSourceContext(
+                git,
+                CommitIdentity(
+                    source_sha=review.source_sha,
+                    target_sha=review.target_sha,
+                    merge_base_sha=review.merge_base_sha,
+                ),
+                limits=SourceLimits(
+                    max_result_bytes=max(
+                        32768, int(source_tools.max_output_bytes)
+                    )
+                ),
+            )
+        except Exception as exc:
+            raise LiveReviewError(
+                "immutable source context is unavailable for the "
+                "verified review identity ({0})".format(
+                    _format_cause(exc)
+                ),
+                stage="source_tools",
+                cause=exc if isinstance(exc, BaseException) else None,
+            ) from exc
+
     if adapters.llm_client is not None:
         llm = adapters.llm_client
     else:
@@ -1189,6 +1247,8 @@ def _run_live_review_body(
         # URL; profile comes from trusted profile resolution.
         server_id=base_url,
         profile_id=profile_id or "",
+        source_tools=source_tools,
+        source_context=source_context,
     )
     report = engine.run(
         review,
@@ -1205,6 +1265,17 @@ def _run_live_review_body(
         from oar.compat import replace as _replace
         from oar.feedback_store import FeedbackStore, register_report_run
 
+        if not report.published and (
+            str(getattr(report, "publication_outcome", "") or "")
+            != "ambiguous"
+        ):
+            # Dry-run / definitely-unpublished: do not even open the
+            # store -- opening creates or migrates the SQLite file,
+            # which would be a write in a no-writes run.
+            report = _replace(
+                report, feedback_registration="skipped:not-published"
+            )
+            return report
         try:
             forbidden = []
             knowledge_root = getattr(knowledge, "root", None)
@@ -1212,8 +1283,10 @@ def _run_live_review_body(
                 forbidden.append(knowledge_root)
             for root in tuple(getattr(skills, "roots", ()) or ()):
                 forbidden.append(root)
+            from oar.config import resolve_feedback_store_path
+
             with FeedbackStore(
-                feedback_cfg.store_path,
+                resolve_feedback_store_path(config),
                 max_store_bytes=feedback_cfg.max_store_bytes,
                 forbidden_roots=forbidden,
             ) as store:

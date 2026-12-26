@@ -97,7 +97,39 @@ _INLINE_SERVER_MAX_CHARS = 512
 _INLINE_VERSION_RE = re.compile(
     r"^[0-9]+(\.[0-9]+){1,3}([.-][A-Za-z0-9._+-]+)?$"
 )
-_REVIEW_KEYS = frozenset({"instructions_file", "default_profile", "recovery"})
+_REVIEW_KEYS = frozenset(
+    {"instructions_file", "default_profile", "recovery", "source_tools"}
+)
+_SOURCE_TOOLS_KEYS = frozenset(
+    {
+        "enabled",
+        "max_output_bytes",
+        "default_list_limit",
+        "max_list_limit",
+        "default_search_limit",
+        "max_search_limit",
+        "max_offset",
+        "max_query_chars",
+        "max_entries_scanned",
+        "max_bytes_scanned",
+        "max_excerpt_chars",
+    }
+)
+# #88 source-tool bounds mirror oar.source_tools.SourceToolLimits
+# defaults/hard ceilings; config stays import-light and the limits
+# object re-validates on conversion, so drift fails closed.
+SOURCE_TOOLS_BOUNDS = {
+    "max_output_bytes": (32 * 1024, 512, 256 * 1024),
+    "default_list_limit": (50, 1, 500),
+    "max_list_limit": (200, 1, 500),
+    "default_search_limit": (50, 1, 500),
+    "max_search_limit": (200, 1, 500),
+    "max_offset": (10000, 0, 100000),
+    "max_query_chars": (256, 1, 1024),
+    "max_entries_scanned": (5000, 1, 20000),
+    "max_bytes_scanned": (16 * 1024 * 1024, 1, 64 * 1024 * 1024),
+    "max_excerpt_chars": (200, 16, 1000),
+}
 _FEEDBACK_KEYS = frozenset(
     {
         "enabled",
@@ -111,6 +143,7 @@ _FEEDBACK_KEYS = frozenset(
     }
 )
 # #81 bounds: trusted config may lower these, never raise past ceilings.
+DEFAULT_FEEDBACK_STORE_FILENAME = "feedback.sqlite3"
 DEFAULT_FEEDBACK_MAX_STORE_BYTES = 64 * 1024 * 1024
 MAX_FEEDBACK_STORE_BYTES = 1024 * 1024 * 1024
 DEFAULT_FEEDBACK_OVERLAP_COMMENTS = 50
@@ -422,18 +455,106 @@ class RecoveryConfig:
 
 
 @dataclass(frozen=True)
+class SourceToolsConfig:
+    """Trusted source-tool policy (#88).
+
+    Enabled by default in V0.3. The tool protocol defaults to the
+    selected model capability evidence ``selected_protocol`` (see
+    ``oar.profiles``); a trusted profile may explicitly select
+    ``none``/``json``/``native`` instead. Live json/native requires
+    verified per-alias capability evidence; there is no silent
+    fallback for an explicitly enabled policy. When ``enabled`` is
+    omitted (default-on) and capability evidence selects no tool
+    protocol, review stays single-shot with a diagnostic instead of
+    failing; explicit ``enabled: true`` with no protocol fails
+    closed. Set ``enabled: false`` to preserve V0.2 exactly.
+    A trusted profile may override individual fields (see
+    ``oar.profiles``); PR content and model output never can. Bounds
+    mirror :class:`oar.source_tools.SourceToolLimits` hard ceilings.
+    """
+
+    enabled: bool = True
+    # Provenance: True only when trusted config/profile explicitly
+    # set ``enabled``. Default-on + no capability protocol degrades
+    # to single-shot; explicit-on + no protocol fails closed.
+    enabled_explicit: bool = False
+    max_output_bytes: int = 32 * 1024
+    default_list_limit: int = 50
+    max_list_limit: int = 200
+    default_search_limit: int = 50
+    max_search_limit: int = 200
+    max_offset: int = 10000
+    max_query_chars: int = 256
+    max_entries_scanned: int = 5000
+    max_bytes_scanned: int = 16 * 1024 * 1024
+    max_excerpt_chars: int = 200
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.enabled, bool):
+            raise ConfigError("review.source_tools.enabled: must be a boolean")
+        for name, (_default, minimum, maximum) in SOURCE_TOOLS_BOUNDS.items():
+            value = getattr(self, name)
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, int)
+                or not minimum <= value <= maximum
+            ):
+                raise ConfigError(
+                    "review.source_tools.{0}: must be an integer in "
+                    "{1}..{2}".format(name, minimum, maximum)
+                )
+        if self.default_list_limit > self.max_list_limit:
+            raise ConfigError(
+                "review.source_tools.default_list_limit must be "
+                "<= max_list_limit"
+            )
+        if self.default_search_limit > self.max_search_limit:
+            raise ConfigError(
+                "review.source_tools.default_search_limit must be "
+                "<= max_search_limit"
+            )
+
+    def to_limits(self):
+        """Convert to trusted SourceToolLimits (re-validated there)."""
+        from oar.source_tools import SourceToolLimits
+
+        return SourceToolLimits(
+            max_output_bytes=self.max_output_bytes,
+            default_list_limit=self.default_list_limit,
+            max_list_limit=self.max_list_limit,
+            default_search_limit=self.default_search_limit,
+            max_search_limit=self.max_search_limit,
+            max_offset=self.max_offset,
+            max_query_chars=self.max_query_chars,
+            max_entries_scanned=self.max_entries_scanned,
+            max_bytes_scanned=self.max_bytes_scanned,
+            max_excerpt_chars=self.max_excerpt_chars,
+        )
+
+    def redacted_summary(self) -> Dict[str, object]:
+        out = {"enabled": self.enabled}  # type: Dict[str, object]
+        for name in SOURCE_TOOLS_BOUNDS:
+            out[name] = getattr(self, name)
+        return out
+
+
+@dataclass(frozen=True)
 class ReviewConfig:
     """Trusted review instruction settings (#37). No language selector."""
 
     instructions_file: Optional[str] = None
     default_profile: Optional[str] = None
     recovery: RecoveryConfig = field(default_factory=RecoveryConfig)
+    source_tools: SourceToolsConfig = field(
+        default_factory=SourceToolsConfig
+    )
 
     def redacted_summary(self) -> Dict[str, object]:
         return {
             "instructions_file": self.instructions_file,
             "default_profile": self.default_profile,
             "recovery": self.recovery.redacted_summary(),
+            "source_tools": self.source_tools.redacted_summary(),
         }
 
 
@@ -537,7 +658,11 @@ class PublicationConfig:
 class FeedbackConfig:
     """Trusted authorized-feedback collection settings (#81).
 
-    Disabled by default. ``allowlist`` maps a project path to the
+    Enabled by default in V0.3, with the SQLite store defaulting to
+    ``feedback.sqlite3`` beside the trusted config file -- including
+    a config in the cwd, normalized to an absolute path at parse
+    time (or under ``~/.local/share/oar/`` for built-in defaults);
+    set ``enabled: false`` to opt out. ``allowlist`` maps a project path to the
     numeric OneDev user IDs authorized to give feedback there; it is
     the only authorization source for live sync (never display names
     or comment claims). ``verified_contract`` records the operator-
@@ -546,7 +671,7 @@ class FeedbackConfig:
     the attested local import route is available.
     """
 
-    enabled: bool = False
+    enabled: bool = True
     store_path: Optional[str] = None
     allowlist: Mapping[str, Tuple[int, ...]] = field(default_factory=dict)
     verified_contract: Optional[VerifiedInlineContract] = None
@@ -1233,23 +1358,95 @@ def _feedback_int(raw, key, default, low, high):
     return value
 
 
-def _parse_feedback(raw: object) -> FeedbackConfig:
+def _config_directory_absolute(source):
+    """Absolute directory of a trusted config source, or None.
+
+    A config named by a bare filename (``--config config.json``)
+    lives in the cwd at load time, so its directory is that cwd --
+    not the user data directory.  Normalizing to an absolute path
+    here, once, keeps the review and feedback CLIs on the same
+    store and prevents a relative default from being joined onto
+    the config directory a second time by the resolver.
+    """
+    if not source or source == "built-in defaults":
+        return None
+    config_path = Path(os.path.abspath(str(Path(str(source)).expanduser())))
+    return config_path.parent
+
+
+def default_feedback_store_path(source=None):
+    """Default SQLite store: beside trusted config, else user data dir.
+
+    Always absolute: beside the config file (including a config in
+    the cwd), or under ``~/.local/share/oar/`` for built-in defaults.
+    """
+    directory = _config_directory_absolute(source)
+    if directory is not None:
+        return str(directory / DEFAULT_FEEDBACK_STORE_FILENAME)
+    return str(
+        Path.home() / ".local" / "share" / "oar"
+        / DEFAULT_FEEDBACK_STORE_FILENAME
+    )
+
+
+def _normalize_feedback_store_path(store_path, source):
+    """Absolute form of an explicit ``store_path`` for a config source.
+
+    Absolute paths are returned unchanged (after ``~`` expansion);
+    relative paths resolve against the trusted config file
+    directory.  With no config file (built-in defaults, reachable
+    only programmatically) a relative path resolves against cwd,
+    preserving its previous effective location.
+    """
+    path = Path(str(store_path)).expanduser()
+    if path.is_absolute():
+        return str(path)
+    directory = _config_directory_absolute(source)
+    if directory is not None:
+        return str(Path(os.path.abspath(str(directory / path))))
+    return os.path.abspath(str(path))
+
+
+def resolve_feedback_store_path(config):
+    """Absolute feedback store path for a loaded config.
+
+    This is the unique resolver used by both the review path and
+    the ``oar feedback`` CLI, so both always open the same store.
+    An omitted path uses the default beside the config file (or
+    the user data directory for built-in defaults); a relative
+    ``store_path`` resolves against the trusted config file
+    directory, including when that directory is the cwd.  Paths
+    already normalized at parse time pass through unchanged, so
+    resolution is idempotent and never double-joins.
+    """
+    feedback_cfg = getattr(config, "feedback", None)
+    raw = getattr(feedback_cfg, "store_path", None)
+    source = getattr(config, "source", None)
+    if not raw:
+        return default_feedback_store_path(source)
+    return _normalize_feedback_store_path(raw, source)
+
+
+def _parse_feedback(raw: object, source=None) -> FeedbackConfig:
     where = "feedback"
     if raw is None:
-        return FeedbackConfig()
+        return FeedbackConfig(store_path=default_feedback_store_path(source))
     if not isinstance(raw, dict):
         raise ConfigError("{0}: must be an object or null".format(where))
     _check_unknown(set(raw), _FEEDBACK_KEYS, where)
-    enabled = raw.get("enabled", False)
+    enabled = raw.get("enabled", True)
     if not isinstance(enabled, bool):
         raise ConfigError("{0}.enabled: must be a boolean".format(where))
     store_path = _parse_optional_path(
         raw.get("store_path"), "{0}.store_path".format(where)
     )
     if enabled and store_path is None:
-        raise ConfigError(
-            "{0}.store_path: required when feedback is enabled".format(where)
-        )
+        store_path = default_feedback_store_path(source)
+    elif store_path is not None:
+        # Normalize once at parse time (absolute, beside the config
+        # file for relative paths) so a later cwd change cannot move
+        # the store and the resolver never joins it a second time.
+        store_path = _normalize_feedback_store_path(store_path, source)
     if store_path is not None and store_path.lower().endswith(".json"):
         raise ConfigError(
             "{0}.store_path: must be a SQLite file separate from the "
@@ -1353,6 +1550,64 @@ def _parse_recovery(raw: object) -> RecoveryConfig:
     return RecoveryConfig(enabled=enabled, max_retries=max_retries)
 
 
+def parse_source_tools_config(raw, *, where, base=None):
+    # type: (object, str, object) -> SourceToolsConfig
+    """Parse a trusted source_tools object over an optional base.
+
+    ``raw`` may be ``None`` (base/defaults), a boolean (only the
+    ``enabled`` override, used by profiles) or an object whose
+    supplied fields override ``base`` field-by-field. Unknown keys,
+    wrong types and out-of-bound values fail closed.
+    """
+    if base is None:
+        base = SourceToolsConfig()
+    if raw is None:
+        return base
+    if isinstance(raw, bool):
+        values = {"enabled": raw}
+    elif isinstance(raw, dict):
+        _check_unknown(set(raw), _SOURCE_TOOLS_KEYS, where)
+        values = dict(raw)
+    else:
+        raise ConfigError(
+            "{0}: must be an object, boolean or null".format(where)
+        )
+    merged = {
+        "enabled": base.enabled,
+        "enabled_explicit": getattr(base, "enabled_explicit", False),
+    }
+    for name in SOURCE_TOOLS_BOUNDS:
+        merged[name] = getattr(base, name)
+    for key, value in values.items():
+        if key == "enabled":
+            if not isinstance(value, bool):
+                raise ConfigError(
+                    "{0}.enabled: must be a boolean".format(where)
+                )
+        else:
+            _default, minimum, maximum = SOURCE_TOOLS_BOUNDS[key]
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, int)
+                or not minimum <= value <= maximum
+            ):
+                raise ConfigError(
+                    "{0}.{1}: must be an integer in {2}..{3}".format(
+                        where, key, minimum, maximum
+                    )
+                )
+        merged[key] = value
+        if key == "enabled":
+            merged["enabled_explicit"] = True
+    try:
+        return SourceToolsConfig(**merged)
+    except ConfigError as exc:
+        # Re-label cross-field errors with the actual trusted source.
+        raise ConfigError(
+            str(exc).replace("review.source_tools", where, 1)
+        ) from exc
+
+
 def _parse_review(raw: object) -> ReviewConfig:
     where = "review"
     if raw is None:
@@ -1368,6 +1623,9 @@ def _parse_review(raw: object) -> ReviewConfig:
             raw.get("default_profile"), "{0}.default_profile".format(where)
         ),
         recovery=_parse_recovery(raw.get("recovery")),
+        source_tools=parse_source_tools_config(
+            raw.get("source_tools"), where="review.source_tools"
+        ),
     )
 
 
@@ -1474,7 +1732,7 @@ def parse_config(raw: object, *, source: str) -> Config:
     review = _parse_review(raw.get("review"))
     profiles = _parse_profiles(raw.get("profiles"))
     publication = _parse_publication(raw.get("publication"))
-    feedback = _parse_feedback(raw.get("feedback"))
+    feedback = _parse_feedback(raw.get("feedback"), source=source)
     if review.default_profile is not None and profiles.root is None:
         raise ConfigError(
             "profiles.root: required when review.default_profile is set"

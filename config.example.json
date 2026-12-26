@@ -46,6 +46,19 @@
     "recovery": {
       "enabled": true,
       "max_retries": 1
+    },
+    "source_tools": {
+      "enabled": true,
+      "max_output_bytes": 32768,
+      "default_list_limit": 50,
+      "max_list_limit": 200,
+      "default_search_limit": 50,
+      "max_search_limit": 200,
+      "max_offset": 10000,
+      "max_query_chars": 256,
+      "max_entries_scanned": 5000,
+      "max_bytes_scanned": 16777216,
+      "max_excerpt_chars": 200
     }
   },
   "profiles": {
@@ -61,8 +74,8 @@
     }
   },
   "feedback": {
-    "enabled": false,
-    "store_path": null,
+    "enabled": true,
+    "store_path": "feedback.sqlite3",
     "allowlist": {},
     "verified_contract": null,
     "max_store_bytes": 67108864,

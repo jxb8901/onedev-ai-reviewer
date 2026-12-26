@@ -4,6 +4,66 @@ All notable changes to OneDev AI Reviewer (OAR) are documented here.
 Public entries describe synthetic/mock capabilities only; live OneDev and
 gateway contracts remain unverified until internal probes succeed.
 
+## [0.3.0.dev5] — V0.3.0 development delta 5
+
+Issue #88 (parent epic #85; related #40): integrate source-aware
+review, evidence validation and cumulative budgets on the `v0.3.0`
+integration branch. Merge order: #86 (`0.3.0.dev1`), #80
+(`0.3.0.dev2`), #87 (`0.3.0.dev3`), #81 (`0.3.0.dev4`), then this
+#88 delta (`0.3.0.dev5`); #89 integrated regression stacks on this
+delta and #90 human acceptance remains required. No live OneDev or
+gateway behaviour is claimed from synthetic tests.
+
+- Trusted policy: `review.source_tools` in config and a
+  boolean/object `source_tools` override in trusted profiles,
+  enabled by default in V0.3 (explicit `enabled: false` preserves
+  V0.2 behaviour). `tool_protocol` defaults to the selected model
+  capability evidence `selected_protocol` when a profile omits it;
+  explicit profile selection wins, default-on with no capability
+  protocol stays single-shot with a diagnostic, and explicitly
+  enabled with `none` fails closed. Live use still
+  requires verified per-alias capability evidence. Protocol `none`
+  remains single-shot per attempt, and enabled-but-unavailable
+  source evidence fails closed instead of silently falling back.
+- One shared controller: the complete verified diff, mandatory
+  instructions and skills are supplied first, then skill tools and
+  #87 source tools are offered through the existing #54/#55
+  controller (no separate agent/selector). Related classes, callers,
+  tests and config may be inspected only at the fixed old
+  merge-base / new source commits; full-repository review is never
+  claimed.
+- Cumulative budgets/recovery: #79 rounds, requests, input/output,
+  time, tool-result and serialized limits are shared across skill
+  and source calls and recovery attempts, with the final response
+  reserve retained. Attempt-local skill/source state resets on
+  retry; undelivered or failed-attempt evidence is never reused.
+- Evidence manifest/citations: only actually delivered evidence is
+  recorded (tool, side, full commit, path/range, digest, status and
+  truncation/exhaustiveness; no raw source). Finding `source_refs`
+  (at most 8) must match delivered citable evidence exactly;
+  denied/absent/undelivered/invented refs fail validation with zero
+  writes. Rule citations and changed-diff anchor safeguards are
+  unchanged: related unchanged source may support rationale in the
+  Traditional Chinese summary but never silently becomes the
+  finding location or inline PR anchor. Missing optional evidence
+  is a limitation (#75); incomplete required coverage remains
+  INCOMPLETE/UNDETERMINED with zero writes. Freshness, publication,
+  telemetry and canonical feedback identity are preserved, with
+  source refs bound into finding identity only when present.
+- Feedback/SQLite is likewise enabled by default in V0.3
+  (explicit `feedback.enabled: false` opts out; allowlist and
+  verified-contract gates unchanged). The store defaults to
+  `feedback.sqlite3` beside the trusted config file, normalized
+  to an absolute path at load time -- including a relative
+  `conf/config.json` (never `conf/conf/`) and a bare cwd
+  `config.json` (beside it, not the home data directory) -- and
+  relative `store_path` values resolve the same way, so the
+  review path and `oar feedback` always open the same store.
+  A dry-run/unpublished run does not open, create or migrate
+  the store (`skipped:not-published`).
+- Matching [delta acceptance guide](docs/acceptance/0.3.0.dev5.md).
+  This is not formal 0.3.0.
+
 ## [0.3.0.dev4] — V0.3.0 development delta 4
 
 Issue #81 (parent epic #85; related #40): authorized OneDev
@@ -53,7 +113,9 @@ trusted config records it for the exact server/version.
   provenance recorded).
 - Review integration: published/ambiguous live runs register
   identity/originals/publication outcome automatically when
-  trusted `feedback` config is enabled (disabled by default);
+  trusted `feedback` config is enabled (enabled by default in
+  V0.3 from dev5, SQLite store defaulting beside the config file;
+  explicit `enabled: false` opts out);
   registration failure is a visible local diagnostic
   (`feedback_registration:`) and never changes the review or
   publication outcome. No LLM calls, no active knowledge edits.

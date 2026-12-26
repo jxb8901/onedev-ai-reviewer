@@ -206,6 +206,9 @@ class IntegratedLiveCliTests(unittest.TestCase):
                     "instructions_file": "integrated-instructions.md",
                     "focus": "Check explicit bounds.",
                     "tool_protocol": protocol,
+                    # Pre-#88 integrated fixture: opt out of V0.3
+                    # default-on source tools.
+                    "source_tools": False,
                     "skills": {
                         "roots": [str(SKILL_ROOT)],
                         "mandatory": ["always-on"],

@@ -262,7 +262,7 @@ def canonical_finding(finding):
     for rule_id in tuple(getattr(finding, "rule_ids", ()) or ()):
         if isinstance(rule_id, str) and rule_id and rule_id not in rule_ids:
             rule_ids.append(rule_id)
-    return {
+    canonical = {
         "schema": "oar.canonical_finding.v1",
         "severity": _bounded_text(severity, what="finding severity", limit=64),
         "path": path,
@@ -274,6 +274,73 @@ def canonical_finding(finding):
         ),
         "rule_ids": sorted(rule_ids),
     }
+    # #88: verified source citations are part of finding identity
+    # only when present, so legacy finding IDs are unchanged for
+    # findings without source refs.  Refs are canonicalized from
+    # duck-typed objects or mappings and defensively bounded; the
+    # engine has already verified delivery before publication.
+    refs = []
+    seen_refs = set()
+    for ref in tuple(getattr(finding, "source_refs", ()) or ()):
+        if isinstance(ref, dict):
+            get = ref.get
+        else:
+            get = lambda key, _ref=ref: getattr(_ref, key, None)
+        side = get("side")
+        commit_sha = get("commit_sha")
+        ref_path = get("path")
+        ref_start = _line_or_none(get("start_line"))
+        ref_end = _line_or_none(get("end_line"))
+        digest = get("content_digest")
+        if (
+            side not in ("old", "new")
+            or not isinstance(commit_sha, str)
+            or len(commit_sha) != 40
+            or any(c not in "0123456789abcdef" for c in commit_sha)
+            or not isinstance(ref_path, str)
+            or not ref_path
+            or len(ref_path) > MAX_PATH_CHARS
+            or _CONTROL_RE.search(ref_path)
+            or ref_start is None
+            or ref_end is None
+            or ref_end < ref_start
+            or not isinstance(digest, str)
+            or not digest.startswith("sha256:")
+            or len(digest) != 71
+            or any(c not in "0123456789abcdef" for c in digest[7:])
+        ):
+            raise FeedbackError(
+                "invalid_binding", "finding source ref is invalid"
+            )
+        entry = {
+            "side": side,
+            "commit_sha": commit_sha,
+            "path": ref_path,
+            "start_line": ref_start,
+            "end_line": ref_end,
+            "content_digest": digest,
+        }
+        key = tuple(sorted(entry.items()))
+        if key not in seen_refs:
+            seen_refs.add(key)
+            refs.append(entry)
+    if len(refs) > 8:
+        raise FeedbackError(
+            "invalid_binding", "finding source refs are oversized"
+        )
+    if refs:
+        refs.sort(
+            key=lambda item: (
+                item["side"],
+                item["commit_sha"],
+                item["path"],
+                item["start_line"],
+                item["end_line"],
+                item["content_digest"],
+            )
+        )
+        canonical["source_refs"] = refs
+    return canonical
 
 
 def public_finding_ids(findings):

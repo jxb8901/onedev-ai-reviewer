@@ -52,8 +52,10 @@ Each model entry may set:
   Optional trusted sanitized #30 probe report for that alias. Relative
   paths resolve against the `config.json` directory, not the process
   cwd. Absolute paths are used as given. There is no directory scan
-  and no fallback to another alias. Evidence does not select or enable
-  a protocol; the trusted profile `tool_protocol` stays authoritative.
+  and no fallback to another alias. When a profile omits `tool_protocol`, this evidence's
+  `selected_protocol` is the default protocol (`native_tools` ->
+  `native`, `json_fallback` -> `json`, otherwise `none`); an
+  explicit profile `tool_protocol` stays authoritative.
 
 Adaptive budgeting (ADR-012 / OAR-29): before each planned LLM call the
 engine chooses the smallest integer context `C >= context_length` such that
@@ -151,6 +153,34 @@ Optional `review.recovery` object (#79, bounded review recovery):
   are documented in [review-engine.md](review-engine.md). Disabled
   preserves single-attempt behaviour. No CLI flag or profile override;
   PR content and model output cannot change it.
+
+Optional `review.source_tools` object (#88, trusted source
+tools; enabled by default in V0.3):
+
+```json
+{"review":{"source_tools":{"enabled":true,"max_output_bytes":32768,
+"default_list_limit":50,"max_list_limit":200,"default_search_limit":50,
+"max_search_limit":200,"max_offset":10000,"max_query_chars":256,
+"max_entries_scanned":5000,"max_bytes_scanned":16777216,
+"max_excerpt_chars":200}}}
+```
+
+- `enabled` defaults to `true`; explicit `false` preserves V0.2 behaviour
+  exactly. Limit fields mirror the #87 `SourceToolLimits` bounds and
+  are hard-validated (unknown keys, wrong types and out-of-bound
+  values are errors; default page limits must not exceed maxima).
+- A trusted profile may override with `source_tools` as a boolean
+  (overrides only `enabled`) or an object (field-by-field over the
+  config policy); see [profiles.md](profiles.md).
+- `tool_protocol` defaults to the selected model capability
+  evidence `selected_protocol` when a profile omits it; explicit
+  profile selection wins. Live use requires verified per-alias
+  capability evidence. Default-on source tools with no capability
+  protocol stay single-shot per attempt with a diagnostic;
+  explicitly enabled source tools with protocol `none` fail
+  closed, and there is no silent fallback when source evidence is
+  unavailable. PR content and model output cannot change this
+  policy. See [source-tools.md](source-tools.md).
 
 ### Review text language (#57)
 
@@ -262,13 +292,13 @@ Optional trusted `publication.inline_comments`:
 
 ### Authorized feedback collection (#81)
 
-Optional trusted `feedback` section (disabled by default):
+Optional trusted `feedback` section (enabled by default in V0.3):
 
 ```json
-{"feedback":{"enabled":false,"store_path":null,"allowlist":{},"verified_contract":null,"max_store_bytes":67108864,"retention_days":0,"overlap_comments":50,"max_comments_per_sync":1000}}
+{"feedback":{"enabled":true,"store_path":"feedback.sqlite3","allowlist":{},"verified_contract":null,"max_store_bytes":67108864,"retention_days":0,"overlap_comments":50,"max_comments_per_sync":1000}}
 ```
 
-- `enabled` defaults to `false`; when true, `store_path` (local SQLite file, never a `.json` per-PR memory path, never inside knowledge/skill roots) is required. The store is created owner-only (`0600`); use an absolute path so the location does not depend on the working directory.
+- `enabled` defaults to `true`; set `false` to opt out. `store_path` (local SQLite file, never a `.json` per-PR memory path, never inside knowledge/skill roots) defaults to `feedback.sqlite3` beside the trusted config file (built-in defaults: `~/.local/share/oar/feedback.sqlite3`); a relative path resolves against the config file directory. Both forms are normalized to an absolute path at load time -- including `--config conf/config.json` (store in `conf/`, never `conf/conf/`) and a bare `--config config.json` in the cwd (store beside it in that cwd, not the home data directory) -- so the review path and `oar feedback` always open the same store. The store is created owner-only (`0600`), and only for published/ambiguous runs or explicit feedback commands: a dry-run does not open, create or migrate it.
 - `allowlist` maps project paths to numeric OneDev user IDs authorized to give feedback there. Display names are never accepted. Live sync for a project without an allowlist fails closed; a configured allowlist is also enforced on local imports.
 - `verified_contract` defaults to `null`. Record it only after human acceptance verifies the actual server's PR comment read/pagination, stable comment ID, author `userId` and edit/delete observability; it must name the exact server origin and exact version. Without a matching contract, `oar feedback sync` fails closed and only attested `oar feedback import` collects.
 - Bounds: `max_store_bytes` (1 MiB..1 GiB), `retention_days` (0 = retain; prune is always explicit `--confirm`), `overlap_comments` (0..1000; bounds partial listings only -- live sync collects a complete listing and reconciles it in full, and a known feedback comment is never skipped), `max_comments_per_sync` (1..10000; overflow fails closed, never truncates).
