@@ -14,10 +14,14 @@ integration branch. Merge order: #86 (`0.3.0.dev1`), #80
 delta and #90 human acceptance remains required. No live OneDev or
 gateway behaviour is claimed from synthetic tests.
 
-- Trusted opt-in policy: `review.source_tools` in config and a
+- Trusted policy: `review.source_tools` in config and a
   boolean/object `source_tools` override in trusted profiles,
-  disabled by default so V0.2 behaviour is preserved exactly.
-  Enabled source tools require explicit json/native; live use still
+  enabled by default in V0.3 (explicit `enabled: false` preserves
+  V0.2 behaviour). `tool_protocol` defaults to the selected model
+  capability evidence `selected_protocol` when a profile omits it;
+  explicit profile selection wins, default-on with no capability
+  protocol stays single-shot with a diagnostic, and explicitly
+  enabled with `none` fails closed. Live use still
   requires verified per-alias capability evidence. Protocol `none`
   remains single-shot per attempt, and enabled-but-unavailable
   source evidence fails closed instead of silently falling back.
@@ -98,7 +102,9 @@ trusted config records it for the exact server/version.
   provenance recorded).
 - Review integration: published/ambiguous live runs register
   identity/originals/publication outcome automatically when
-  trusted `feedback` config is enabled (disabled by default);
+  trusted `feedback` config is enabled (enabled by default in
+  V0.3 from dev5, SQLite store defaulting beside the config file;
+  explicit `enabled: false` opts out);
   registration failure is a visible local diagnostic
   (`feedback_registration:`) and never changes the review or
   publication outcome. No LLM calls, no active knowledge edits.

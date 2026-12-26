@@ -48,7 +48,7 @@
       "max_retries": 1
     },
     "source_tools": {
-      "enabled": false,
+      "enabled": true,
       "max_output_bytes": 32768,
       "default_list_limit": 50,
       "max_list_limit": 200,
@@ -74,8 +74,8 @@
     }
   },
   "feedback": {
-    "enabled": false,
-    "store_path": null,
+    "enabled": true,
+    "store_path": "feedback.sqlite3",
     "allowlist": {},
     "verified_contract": null,
     "max_store_bytes": 67108864,

@@ -53,7 +53,7 @@ until #13. Public examples stay synthetic.
    trusted profile explicitly selects `json` or `native`, the shared
    controller may retrieve optional skills by catalog ID. When trusted
    `review.source_tools` / profile `source_tools` policy additionally
-   enables source tools (#88, disabled by default), the same
+   enables source tools (#88, enabled by default in V0.3), the same
    controller offers `get_file_content` / `list_files` / `search_code`
    over the fixed old merge-base / new source commits after the
    complete diff and mandatory context; enabled-but-unavailable source

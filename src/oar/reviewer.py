@@ -2302,7 +2302,10 @@ class ReviewEngine:
         from oar.config import SourceToolsConfig
 
         if source_tools is None:
-            source_tools = SourceToolsConfig()
+            # Caller-omitted policy stays disabled inside the engine;
+            # the V0.3 config default (enabled) flows in explicitly
+            # via trusted config/profile resolution in the CLI.
+            source_tools = SourceToolsConfig(enabled=False)
         if not isinstance(source_tools, SourceToolsConfig):
             raise ValueError(
                 "source_tools must be a SourceToolsConfig or None"

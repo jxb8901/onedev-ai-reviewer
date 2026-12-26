@@ -847,10 +847,18 @@ def base_config(**feedback):
 
 
 class ConfigAndCliTests(unittest.TestCase):
-    def test_feedback_config_defaults_disabled(self):
-        config = parse_config(base_config(), source="test")
-        self.assertFalse(config.feedback.enabled)
+    def test_feedback_config_defaults_enabled(self):
+        config = parse_config(base_config(), source="/data/oar/config.json")
+        self.assertTrue(config.feedback.enabled)
+        self.assertEqual(
+            config.feedback.store_path, "/data/oar/feedback.sqlite3"
+        )
         self.assertIsNone(config.feedback.allowlist_for(PROJECT))
+        disabled = parse_config(
+            base_config(enabled=False), source="/data/oar/config.json"
+        )
+        self.assertFalse(disabled.feedback.enabled)
+        self.assertIsNone(disabled.feedback.store_path)
 
     def test_feedback_config_validation(self):
         config = parse_config(
@@ -869,7 +877,6 @@ class ConfigAndCliTests(unittest.TestCase):
         summary = json.dumps(config.redacted_summary())
         self.assertIn('"allowlist_users": 2', summary)
         for bad in (
-            {"enabled": True},
             {"enabled": True, "store_path": "/x/pr.json"},
             {
                 "enabled": True,

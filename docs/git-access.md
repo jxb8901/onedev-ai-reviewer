@@ -170,7 +170,8 @@ the context file-size limit and the trusted entry/byte scan budgets.
 See [source-tools.md](source-tools.md) for exact contracts, bounds
 and truncation/omission semantics. #88 wires the tools into live
 review only when trusted `review.source_tools` / profile
-`source_tools` policy enables them (disabled by default) under
-explicit json/native with verified live capability; the immutable
+`source_tools` policy enables them (enabled by default in V0.3)
+under json/native (capability-evidence default protocol or explicit
+profile selection) with verified live capability; the immutable
 context is constructed from the verified review identity and any
 mismatch fails closed before LLM calls or writes.

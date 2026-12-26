@@ -3,13 +3,17 @@
 P0: project profiles and bounded UTF-8 review instructions. Custom
 Markdown templates are deferred. Profiles select trusted skill roots
 and IDs through the #48 registry, and may still select the legacy
-knowledge layout. ``tool_protocol`` is an explicit trusted selection of ``none``,
-``json`` or ``native``. Default ``none`` keeps review single-shot.
-``source_tools`` (#88) is a trusted opt-in override (boolean or
-object) over ``review.source_tools`` in config; it defaults off and
-enabling it without a json/native protocol fails closed.
-Non-``none`` protocols never switch silently. Live json/native still
-requires verified per-alias #30 evidence. Immutable safety, schema,
+knowledge layout. ``tool_protocol`` is an optional explicit trusted
+selection of ``none``, ``json`` or ``native``; when omitted/null it
+defaults to the selected model capability evidence
+``selected_protocol`` (``native_tools`` -> ``native``,
+``json_fallback`` -> ``json``, otherwise ``none``), resolved by the
+CLI after loading that evidence. ``source_tools`` (#88) is a trusted
+override (boolean or object) over ``review.source_tools`` in config
+and is enabled by default in V0.3; enabled with an explicit ``none``
+protocol, or with no verified capability protocol, fails closed.
+Protocols never switch silently beyond that documented default.
+Live json/native still requires verified per-alias #30 evidence. Immutable safety, schema,
 locale and publication rules cannot be overridden. PR content never
 selects a profile, instruction file or model.
 """
@@ -113,7 +117,7 @@ class ReviewProfile:
     focus: str = ""
     knowledge: ProfileKnowledge = field(default_factory=ProfileKnowledge)
     skills: ProfileSkills = field(default_factory=ProfileSkills)
-    tool_protocol: str = "none"
+    tool_protocol: Optional[str] = None
     # #88 raw trusted override: None = inherit config, bool = enabled
     # override only, dict = field-by-field override. Validated at
     # parse time against defaults and again over the config base.
@@ -132,7 +136,7 @@ class ResolvedReviewSettings:
     skills: SkillsConfig
     selected: SelectedModel
     extra_system: str
-    tool_protocol: str = "none"
+    tool_protocol: Optional[str] = None
     source_tools: SourceToolsConfig = field(
         default_factory=SourceToolsConfig
     )
@@ -464,14 +468,17 @@ def parse_profile(raw, *, expected_id, source_path):
         )
     if "\0" in focus:
         raise ProfileError("{0}.focus: must not contain NUL".format(where))
-    tool_protocol = raw.get("tool_protocol", "none")
-    if tool_protocol is None:
-        tool_protocol = "none"
-    if not isinstance(tool_protocol, str) or tool_protocol not in (
-        _SUPPORTED_TOOL_PROTOCOLS | _UNAVAILABLE_TOOL_PROTOCOLS
+    tool_protocol = raw.get("tool_protocol")
+    if tool_protocol is not None and (
+        not isinstance(tool_protocol, str)
+        or tool_protocol
+        not in (_SUPPORTED_TOOL_PROTOCOLS | _UNAVAILABLE_TOOL_PROTOCOLS)
     ):
         raise ProfileError(
-            "{0}.tool_protocol: must be none, json or native".format(where)
+            "{0}.tool_protocol: must be none, json, native or null "
+            "(null/omitted defaults to model capability evidence)".format(
+                where
+            )
         )
     source_tools_raw = raw.get("source_tools")
     if source_tools_raw is not None:
@@ -522,7 +529,7 @@ def load_profile(config, profile_id):
 
 def _require_review_protocol(profile):
     # type: (ReviewProfile) -> None
-    if profile.tool_protocol not in ("none", "json", "native"):
+    if profile.tool_protocol not in (None, "none", "json", "native"):
         raise ProfileError(
             "profile {0!r} tool_protocol {1!r} is not a supported "
             "explicit protocol".format(
@@ -559,7 +566,11 @@ def _require_source_tool_protocol(source_tools, tool_protocol, *, where):
     the protocol at ``none`` gets a fail-closed configuration error
     before any LLM call, not a skill-only or single-shot review.
     """
-    if source_tools.enabled and tool_protocol not in ("json", "native"):
+    if (
+        source_tools.enabled
+        and getattr(source_tools, "enabled_explicit", False)
+        and tool_protocol not in ("json", "native")
+    ):
         raise ProfileError(
             "{0}: source_tools enabled requires tool_protocol json or "
             "native (got {1!r}); protocol none remains single-shot "
@@ -581,6 +592,50 @@ def live_protocol_allowed(protocol, capability):
     if protocol == "json":
         return getattr(capability, "json_fallback", "") == "verified_supported"
     return False
+
+
+def default_tool_protocol(capability):
+    """Protocol from capability evidence selected_protocol (#30/#67).
+
+    ``native_tools`` -> ``native``, ``json_fallback`` -> ``json``;
+    absent/unknown/none evidence -> ``none``. The matrix fields must
+    also be verified_supported for the selected protocol, otherwise
+    the evidence is inconsistent and the default is ``none`` (the
+    live gate then fails closed for enabled source tools).
+    """
+    selected = getattr(capability, "selected_protocol", "none")
+    if selected == "native_tools" and getattr(
+        capability, "native_tools", ""
+    ) == "verified_supported":
+        return "native"
+    if selected == "json_fallback" and getattr(
+        capability, "json_fallback", ""
+    ) == "verified_supported":
+        return "json"
+    return "none"
+
+
+def resolve_tool_protocol(settings, capability):
+    """Concrete protocol for one review invocation.
+
+    Explicit profile selection wins; omitted/null defaults to the
+    capability evidence protocol. Explicitly enabled source tools
+    with a resulting ``none`` fail closed; default-on source tools
+    with ``none`` stay single-shot (caller disables them for the
+    engine and emits a diagnostic).
+    """
+    protocol = settings.tool_protocol
+    if protocol is None:
+        protocol = default_tool_protocol(capability)
+    _require_source_tool_protocol(
+        settings.source_tools,
+        protocol,
+        where="review (tool_protocol defaults to model capability "
+        "evidence selected_protocol; configure "
+        "models.<alias>.capability_evidence or set "
+        "review.source_tools.enabled=false)",
+    )
+    return protocol
 
 
 def _apply_profile_skills(base, profile, profiles_root):
@@ -748,11 +803,12 @@ def resolve_review_settings(
     if profile_id is not None:
         profile = load_profile(config, profile_id)
         _require_review_protocol(profile)
-        _require_source_tool_protocol(
-            effective_source_tools(config, profile),
-            profile.tool_protocol,
-            where="profile {0}".format(profile_id),
-        )
+        if profile.tool_protocol is not None:
+            _require_source_tool_protocol(
+                effective_source_tools(config, profile),
+                profile.tool_protocol,
+                where="profile {0}".format(profile_id),
+            )
 
     selected = resolve_model(
         config,
@@ -843,17 +899,14 @@ def resolve_review_settings(
 
     focus = profile.focus if profile is not None else ""
     extra_system = compose_extra_system(instructions_text, focus)
-    tool_protocol = profile.tool_protocol if profile is not None else "none"
+    tool_protocol = profile.tool_protocol if profile is not None else None
     source_tools = effective_source_tools(config, profile)
-    _require_source_tool_protocol(
-        source_tools,
-        tool_protocol,
-        where=(
-            "profile {0}".format(profile.profile_id)
-            if profile is not None
-            else "review"
-        ),
-    )
+    if tool_protocol is not None:
+        _require_source_tool_protocol(
+            source_tools,
+            tool_protocol,
+            where="profile {0}".format(profile.profile_id),
+        )
     return ResolvedReviewSettings(
         profile_id=profile_id,
         profile_source=profile_source,
@@ -884,11 +937,12 @@ def validate_configured_profiles(config):
         seen.add(profile_id)
         profile = load_profile(config, profile_id)
         _require_review_protocol(profile)
-        _require_source_tool_protocol(
-            effective_source_tools(config, profile),
-            profile.tool_protocol,
-            where="profile {0}".format(profile_id),
-        )
+        if profile.tool_protocol is not None:
+            _require_source_tool_protocol(
+                effective_source_tools(config, profile),
+                profile.tool_protocol,
+                where="profile {0}".format(profile_id),
+            )
         if profile.instructions_file:
             path = resolve_trusted_path(
                 profile.instructions_file,
@@ -925,16 +979,9 @@ def validate_configured_profiles(config):
                         profile_id, ", ".join(missing)
                     )
                 )
-    # Config-level opt-in with no profile still needs a protocol;
-    # profiles above were checked with their own selections. Only
-    # flag the bare-config case here so doctor does not reject a
-    # config whose profiles all select json/native.
-    if not ids:
-        _require_source_tool_protocol(
-            effective_source_tools(config, None),
-            "none",
-            where="review",
-        )
+    # Omitted tool_protocol defaults to capability evidence at
+    # review time, so doctor does not reject a bare config here;
+    # explicit none + enabled source tools was checked above.
     if config.review.instructions_file:
         path = resolve_trusted_path(
             config.review.instructions_file,

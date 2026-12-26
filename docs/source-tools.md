@@ -3,23 +3,27 @@
 Read-only tools for the model, registered on the shared tool
 registry/policy (#54) over one immutable source context (#86).
 #87 delivered the library-level tools; #88 (0.3.0.dev5) wires them
-into live review behind trusted opt-in policy (below). The optional
+into live review behind trusted policy (below). The optional
 file-diff convenience tool is deferred and is not a release gate.
 
 ## Live integration (#88)
 
 - Policy: trusted `review.source_tools` config and/or profile
-  `source_tools` boolean/object override, **disabled by default**
-  (V0.2 behaviour preserved exactly, including prompt and registry).
+  `source_tools` boolean/object override, **enabled by default**
+  in V0.3 (explicit `enabled: false` preserves V0.2 behaviour
+  exactly, including prompt and registry).
   Profile fields override config field-by-field; a boolean profile
   value overrides only `enabled`. PR content and model output can
   never enable or widen it.
-- Protocol: enabled source tools require explicit `json` or
-  `native`; live use additionally requires verified per-alias
-  capability evidence. Protocol `none` remains single-shot per
-  attempt. Enabled-but-unavailable source evidence (no/mismatched
-  immutable context, synthetic mock mode, unverified capability)
-  fails closed; there is no silent skill-only/single-shot fallback.
+- Protocol: `tool_protocol` defaults to the selected model
+  capability evidence `selected_protocol` when a profile omits it
+  (explicit profile selection wins). Live json/native requires
+  verified per-alias capability evidence. Default-on source tools
+  with no capability protocol stay single-shot per attempt with a
+  diagnostic; explicitly enabled source tools with protocol
+  `none`, or enabled-but-unavailable source evidence
+  (no/mismatched immutable context, synthetic mock mode,
+  unverified capability), fail closed with no silent fallback.
 - Flow: the complete verified diff, mandatory instructions and
   skills are supplied first. Skill tools and source tools are then
   offered through the existing #54/#55 controller in one registry

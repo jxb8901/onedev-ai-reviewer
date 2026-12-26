@@ -1266,8 +1266,10 @@ def _run_live_review_body(
                 forbidden.append(knowledge_root)
             for root in tuple(getattr(skills, "roots", ()) or ()):
                 forbidden.append(root)
+            from oar.config import resolve_feedback_store_path
+
             with FeedbackStore(
-                feedback_cfg.store_path,
+                resolve_feedback_store_path(config),
                 max_store_bytes=feedback_cfg.max_store_bytes,
                 forbidden_roots=forbidden,
             ) as store:

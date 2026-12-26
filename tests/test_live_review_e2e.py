@@ -251,6 +251,9 @@ def _write_config(
                 "timeout_seconds": 30,
             },
         },
+        # Pre-#88 live fixtures: explicitly opt out of the V0.3
+        # default-on source tools (covered in test_source_review).
+        "review": {"source_tools": {"enabled": False}},
         "publication": {
             "inline_comments": {
                 "enabled": bool(inline_enabled),

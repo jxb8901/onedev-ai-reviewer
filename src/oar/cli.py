@@ -1817,6 +1817,41 @@ def _review_cli_guard(args):
     return None
 
 
+def _effective_source_tools(settings, tool_protocol, *, mock=False):
+    """Source policy for the engine under the V0.3 defaults.
+
+    Default-on (not explicitly enabled) source tools are disabled
+    for this invocation, with a diagnostic, when no capability
+    protocol is available or in synthetic mock mode (no immutable
+    source context). Explicitly enabled policy is passed through
+    unchanged so it fails closed instead of silently degrading.
+    """
+    source_tools = settings.source_tools
+    if not source_tools.enabled or getattr(
+        source_tools, "enabled_explicit", False
+    ):
+        return source_tools
+    if mock:
+        print(
+            "source_tools: default-enabled but synthetic mock has no "
+            "immutable source context; disabled for mock review",
+            file=sys.stderr,
+        )
+    elif tool_protocol not in ("json", "native"):
+        print(
+            "source_tools: default-enabled but model capability "
+            "evidence selects no tool protocol; single-shot review "
+            "(configure models.<alias>.capability_evidence to enable "
+            "source tools)",
+            file=sys.stderr,
+        )
+    else:
+        return source_tools
+    from oar.compat import replace as _replace
+
+    return _replace(source_tools, enabled=False)
+
+
 def _load_review_capability(args, alias, config=None):
     # type: (argparse.Namespace, str, Any) -> Any
     from oar.config import resolve_configured_capability_evidence_path
@@ -2166,6 +2201,9 @@ def _run_synthetic_review(args: argparse.Namespace) -> int:
             known_secrets = (value,)
     try:
         capability = _load_review_capability(args, selected.alias, config)
+        from oar.profiles import resolve_tool_protocol
+
+        tool_protocol = resolve_tool_protocol(settings, capability)
     except (OSError, ValueError) as exc:
         print("error: {0}".format(exc), file=sys.stderr)
         return 2
@@ -2174,7 +2212,7 @@ def _run_synthetic_review(args: argparse.Namespace) -> int:
         selected.alias,
         capability,
         known_secrets,
-        protocol=settings.tool_protocol,
+        protocol=tool_protocol,
     )
     engine = ReviewEngine(
         MockLLMClient(content=mock_content),
@@ -2191,16 +2229,18 @@ def _run_synthetic_review(args: argparse.Namespace) -> int:
         telemetry=telemetry,
         capability=capability,
         on_reasoning=_reasoning_display_callback(args, known_secrets),
-        tool_protocol=settings.tool_protocol,
+        tool_protocol=tool_protocol,
         max_output_tokens=selected.model.max_output_tokens,
         recovery=getattr(
             getattr(config, "review", None), "recovery", None
         ),
         profile_id=settings.profile_id or "",
         # #88: synthetic mock has no immutable Git source context;
-        # an enabled trusted policy therefore fails closed in the
-        # engine instead of being silently ignored.
-        source_tools=settings.source_tools,
+        # explicitly enabled policy fails closed in the engine,
+        # default-on policy is disabled above with a diagnostic.
+        source_tools=_effective_source_tools(
+            settings, tool_protocol, mock=True
+        ),
     )
     report = engine.run(review, model=selected.alias, publish=False)
     _emit_review_side_channel(
@@ -2277,13 +2317,14 @@ def _run_live_review(args: argparse.Namespace) -> int:
                 base=skills_cfg,
             )
         capability = _load_review_capability(args, selected.alias, config)
-        from oar.profiles import live_protocol_allowed
+        from oar.profiles import live_protocol_allowed, resolve_tool_protocol
 
-        if not live_protocol_allowed(settings.tool_protocol, capability):
+        tool_protocol = resolve_tool_protocol(settings, capability)
+        if not live_protocol_allowed(tool_protocol, capability):
             print(
                 "error: live tool protocol {0!r} requires verified #30 "
                 "capability evidence for alias {1}".format(
-                    settings.tool_protocol, selected.alias
+                    tool_protocol, selected.alias
                 ),
                 file=sys.stderr,
             )
@@ -2298,7 +2339,7 @@ def _run_live_review(args: argparse.Namespace) -> int:
             selected.alias,
             capability,
             known_secrets,
-            protocol=settings.tool_protocol,
+            protocol=tool_protocol,
         )
         report = run_live_review(
             project=args.project,
@@ -2319,9 +2360,9 @@ def _run_live_review(args: argparse.Namespace) -> int:
             telemetry=telemetry,
             capability=capability,
             on_reasoning=_reasoning_display_callback(args, known_secrets),
-            tool_protocol=settings.tool_protocol,
+            tool_protocol=tool_protocol,
             profile_id=settings.profile_id or "",
-            source_tools=settings.source_tools,
+            source_tools=_effective_source_tools(settings, tool_protocol),
         )
     except LiveReviewError as exc:
         stage = getattr(exc, "stage", "live_review")
@@ -2444,7 +2485,8 @@ def _feedback_store_from_config(config):
     if feedback_cfg is None or not getattr(feedback_cfg, "enabled", False):
         raise ValueError(
             "feedback collection is disabled in trusted config "
-            "(feedback.enabled/store_path/allowlist required)"
+            "(set feedback.enabled=true; store_path defaults beside "
+            "the config file)"
         )
     forbidden = []
     knowledge_root = getattr(getattr(config, "knowledge", None), "root", None)
@@ -2454,8 +2496,10 @@ def _feedback_store_from_config(config):
         getattr(getattr(config, "skills", None), "roots", ()) or ()
     ):
         forbidden.append(root)
+    from oar.config import resolve_feedback_store_path
+
     return FeedbackStore(
-        feedback_cfg.store_path,
+        resolve_feedback_store_path(config),
         max_store_bytes=feedback_cfg.max_store_bytes,
         forbidden_roots=forbidden,
     )
