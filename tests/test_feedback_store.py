@@ -14,7 +14,14 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from oar.cli import main as cli_main
-from oar.config import ConfigError, parse_config
+from oar.config import (
+    Config,
+    ConfigError,
+    FeedbackConfig,
+    ModelConfig,
+    parse_config,
+    resolve_feedback_store_path,
+)
 from oar.diagnostics import ExecutionStatus
 from oar.feedback import RunRecord, identity_for_report
 from oar.feedback_store import (
@@ -847,10 +854,147 @@ def base_config(**feedback):
 
 
 class ConfigAndCliTests(unittest.TestCase):
-    def test_feedback_config_defaults_disabled(self):
-        config = parse_config(base_config(), source="test")
-        self.assertFalse(config.feedback.enabled)
+    def test_feedback_config_defaults_enabled(self):
+        config = parse_config(base_config(), source="/data/oar/config.json")
+        self.assertTrue(config.feedback.enabled)
+        self.assertEqual(
+            config.feedback.store_path, "/data/oar/feedback.sqlite3"
+        )
         self.assertIsNone(config.feedback.allowlist_for(PROJECT))
+        disabled = parse_config(
+            base_config(enabled=False), source="/data/oar/config.json"
+        )
+        self.assertFalse(disabled.feedback.enabled)
+        self.assertIsNone(disabled.feedback.store_path)
+
+    def test_feedback_store_path_normalized_absolute_beside_config(self):
+        # Regression: a relative --config conf/config.json used to
+        # double-join the default to conf/conf/feedback.sqlite3, and
+        # a cwd --config config.json defaulted to the home data dir
+        # instead of beside the config.  Every form must normalize
+        # to one absolute path beside the config file, and the
+        # resolver must be idempotent on the parsed value.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            old_cwd = os.getcwd()
+            os.chdir(str(root))
+            try:
+                cases = (
+                    # (source, feedback kwargs, expected store path)
+                    (
+                        "conf/config.json",
+                        {},
+                        root / "conf" / "feedback.sqlite3",
+                    ),
+                    (
+                        str(root / "conf" / "config.json"),
+                        {},
+                        root / "conf" / "feedback.sqlite3",
+                    ),
+                    ("config.json", {}, root / "feedback.sqlite3"),
+                    (
+                        "conf/config.json",
+                        {"store_path": "data/store.sqlite3"},
+                        root / "conf" / "data" / "store.sqlite3",
+                    ),
+                    (
+                        str(root / "conf" / "config.json"),
+                        {"store_path": "data/store.sqlite3"},
+                        root / "conf" / "data" / "store.sqlite3",
+                    ),
+                    (
+                        "config.json",
+                        {"store_path": "data/store.sqlite3"},
+                        root / "data" / "store.sqlite3",
+                    ),
+                    (
+                        "conf/config.json",
+                        {"store_path": str(root / "elsewhere.sqlite3")},
+                        root / "elsewhere.sqlite3",
+                    ),
+                    (
+                        "config.json",
+                        {"store_path": str(root / "elsewhere.sqlite3")},
+                        root / "elsewhere.sqlite3",
+                    ),
+                )
+                for source, feedback, expected in cases:
+                    with self.subTest(source=source, feedback=feedback):
+                        config = parse_config(
+                            base_config(**feedback), source=source
+                        )
+                        self.assertTrue(config.feedback.enabled)
+                        self.assertEqual(
+                            config.feedback.store_path, str(expected)
+                        )
+                        self.assertTrue(
+                            Path(config.feedback.store_path).is_absolute()
+                        )
+                        # Resolver (review + feedback CLI) agrees and
+                        # never joins the config directory twice.
+                        self.assertEqual(
+                            resolve_feedback_store_path(config),
+                            str(expected),
+                        )
+                        self.assertNotIn(
+                            "conf/conf",
+                            resolve_feedback_store_path(config).replace(
+                                os.sep, "/"
+                            ),
+                        )
+                # Programmatically built configs (no parse-time
+                # normalization) resolve through the same resolver.
+                for feedback, source, expected in (
+                    (
+                        FeedbackConfig(),
+                        "conf/config.json",
+                        root / "conf" / "feedback.sqlite3",
+                    ),
+                    (
+                        FeedbackConfig(),
+                        "config.json",
+                        root / "feedback.sqlite3",
+                    ),
+                    (
+                        FeedbackConfig(store_path="rel.sqlite3"),
+                        "config.json",
+                        root / "rel.sqlite3",
+                    ),
+                    (
+                        FeedbackConfig(store_path="rel.sqlite3"),
+                        "conf/config.json",
+                        root / "conf" / "rel.sqlite3",
+                    ),
+                ):
+                    config = Config(
+                        models={"qwen": ModelConfig(alias="qwen")},
+                        feedback=feedback,
+                        source=source,
+                    )
+                    self.assertEqual(
+                        resolve_feedback_store_path(config), str(expected)
+                    )
+            finally:
+                os.chdir(old_cwd)
+
+    def test_feedback_cli_cwd_config_store_beside_config(self):
+        # The feedback CLI with a bare cwd config must open the
+        # store beside that config, not under the home data dir.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "config.json").write_text(
+                json.dumps(base_config()), encoding="utf-8"
+            )
+            old_cwd = os.getcwd()
+            os.chdir(str(root))
+            try:
+                self.assertEqual(
+                    cli_main(["feedback", "stats", "--config", "config.json"]),
+                    0,
+                )
+            finally:
+                os.chdir(old_cwd)
+            self.assertTrue((root / "feedback.sqlite3").is_file())
 
     def test_feedback_config_validation(self):
         config = parse_config(
@@ -869,7 +1013,6 @@ class ConfigAndCliTests(unittest.TestCase):
         summary = json.dumps(config.redacted_summary())
         self.assertIn('"allowlist_users": 2', summary)
         for bad in (
-            {"enabled": True},
             {"enabled": True, "store_path": "/x/pr.json"},
             {
                 "enabled": True,

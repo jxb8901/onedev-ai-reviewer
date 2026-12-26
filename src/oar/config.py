@@ -143,6 +143,7 @@ _FEEDBACK_KEYS = frozenset(
     }
 )
 # #81 bounds: trusted config may lower these, never raise past ceilings.
+DEFAULT_FEEDBACK_STORE_FILENAME = "feedback.sqlite3"
 DEFAULT_FEEDBACK_MAX_STORE_BYTES = 64 * 1024 * 1024
 MAX_FEEDBACK_STORE_BYTES = 1024 * 1024 * 1024
 DEFAULT_FEEDBACK_OVERLAP_COMMENTS = 50
@@ -455,20 +456,28 @@ class RecoveryConfig:
 
 @dataclass(frozen=True)
 class SourceToolsConfig:
-    """Trusted opt-in source-tool policy (#88).
+    """Trusted source-tool policy (#88).
 
-    Disabled by default: the V0.2 review path (protocol ``none``
-    single-shot per attempt, or skill tools only under an explicit
-    json/native profile) is preserved exactly. Enabling source tools
-    additionally requires an explicit json/native ``tool_protocol``
-    with verified per-alias capability evidence for live review;
-    there is no silent fallback to skill-only or single-shot review.
+    Enabled by default in V0.3. The tool protocol defaults to the
+    selected model capability evidence ``selected_protocol`` (see
+    ``oar.profiles``); a trusted profile may explicitly select
+    ``none``/``json``/``native`` instead. Live json/native requires
+    verified per-alias capability evidence; there is no silent
+    fallback for an explicitly enabled policy. When ``enabled`` is
+    omitted (default-on) and capability evidence selects no tool
+    protocol, review stays single-shot with a diagnostic instead of
+    failing; explicit ``enabled: true`` with no protocol fails
+    closed. Set ``enabled: false`` to preserve V0.2 exactly.
     A trusted profile may override individual fields (see
     ``oar.profiles``); PR content and model output never can. Bounds
     mirror :class:`oar.source_tools.SourceToolLimits` hard ceilings.
     """
 
-    enabled: bool = False
+    enabled: bool = True
+    # Provenance: True only when trusted config/profile explicitly
+    # set ``enabled``. Default-on + no capability protocol degrades
+    # to single-shot; explicit-on + no protocol fails closed.
+    enabled_explicit: bool = False
     max_output_bytes: int = 32 * 1024
     default_list_limit: int = 50
     max_list_limit: int = 200
@@ -649,7 +658,11 @@ class PublicationConfig:
 class FeedbackConfig:
     """Trusted authorized-feedback collection settings (#81).
 
-    Disabled by default. ``allowlist`` maps a project path to the
+    Enabled by default in V0.3, with the SQLite store defaulting to
+    ``feedback.sqlite3`` beside the trusted config file -- including
+    a config in the cwd, normalized to an absolute path at parse
+    time (or under ``~/.local/share/oar/`` for built-in defaults);
+    set ``enabled: false`` to opt out. ``allowlist`` maps a project path to the
     numeric OneDev user IDs authorized to give feedback there; it is
     the only authorization source for live sync (never display names
     or comment claims). ``verified_contract`` records the operator-
@@ -658,7 +671,7 @@ class FeedbackConfig:
     the attested local import route is available.
     """
 
-    enabled: bool = False
+    enabled: bool = True
     store_path: Optional[str] = None
     allowlist: Mapping[str, Tuple[int, ...]] = field(default_factory=dict)
     verified_contract: Optional[VerifiedInlineContract] = None
@@ -1345,23 +1358,95 @@ def _feedback_int(raw, key, default, low, high):
     return value
 
 
-def _parse_feedback(raw: object) -> FeedbackConfig:
+def _config_directory_absolute(source):
+    """Absolute directory of a trusted config source, or None.
+
+    A config named by a bare filename (``--config config.json``)
+    lives in the cwd at load time, so its directory is that cwd --
+    not the user data directory.  Normalizing to an absolute path
+    here, once, keeps the review and feedback CLIs on the same
+    store and prevents a relative default from being joined onto
+    the config directory a second time by the resolver.
+    """
+    if not source or source == "built-in defaults":
+        return None
+    config_path = Path(os.path.abspath(str(Path(str(source)).expanduser())))
+    return config_path.parent
+
+
+def default_feedback_store_path(source=None):
+    """Default SQLite store: beside trusted config, else user data dir.
+
+    Always absolute: beside the config file (including a config in
+    the cwd), or under ``~/.local/share/oar/`` for built-in defaults.
+    """
+    directory = _config_directory_absolute(source)
+    if directory is not None:
+        return str(directory / DEFAULT_FEEDBACK_STORE_FILENAME)
+    return str(
+        Path.home() / ".local" / "share" / "oar"
+        / DEFAULT_FEEDBACK_STORE_FILENAME
+    )
+
+
+def _normalize_feedback_store_path(store_path, source):
+    """Absolute form of an explicit ``store_path`` for a config source.
+
+    Absolute paths are returned unchanged (after ``~`` expansion);
+    relative paths resolve against the trusted config file
+    directory.  With no config file (built-in defaults, reachable
+    only programmatically) a relative path resolves against cwd,
+    preserving its previous effective location.
+    """
+    path = Path(str(store_path)).expanduser()
+    if path.is_absolute():
+        return str(path)
+    directory = _config_directory_absolute(source)
+    if directory is not None:
+        return str(Path(os.path.abspath(str(directory / path))))
+    return os.path.abspath(str(path))
+
+
+def resolve_feedback_store_path(config):
+    """Absolute feedback store path for a loaded config.
+
+    This is the unique resolver used by both the review path and
+    the ``oar feedback`` CLI, so both always open the same store.
+    An omitted path uses the default beside the config file (or
+    the user data directory for built-in defaults); a relative
+    ``store_path`` resolves against the trusted config file
+    directory, including when that directory is the cwd.  Paths
+    already normalized at parse time pass through unchanged, so
+    resolution is idempotent and never double-joins.
+    """
+    feedback_cfg = getattr(config, "feedback", None)
+    raw = getattr(feedback_cfg, "store_path", None)
+    source = getattr(config, "source", None)
+    if not raw:
+        return default_feedback_store_path(source)
+    return _normalize_feedback_store_path(raw, source)
+
+
+def _parse_feedback(raw: object, source=None) -> FeedbackConfig:
     where = "feedback"
     if raw is None:
-        return FeedbackConfig()
+        return FeedbackConfig(store_path=default_feedback_store_path(source))
     if not isinstance(raw, dict):
         raise ConfigError("{0}: must be an object or null".format(where))
     _check_unknown(set(raw), _FEEDBACK_KEYS, where)
-    enabled = raw.get("enabled", False)
+    enabled = raw.get("enabled", True)
     if not isinstance(enabled, bool):
         raise ConfigError("{0}.enabled: must be a boolean".format(where))
     store_path = _parse_optional_path(
         raw.get("store_path"), "{0}.store_path".format(where)
     )
     if enabled and store_path is None:
-        raise ConfigError(
-            "{0}.store_path: required when feedback is enabled".format(where)
-        )
+        store_path = default_feedback_store_path(source)
+    elif store_path is not None:
+        # Normalize once at parse time (absolute, beside the config
+        # file for relative paths) so a later cwd change cannot move
+        # the store and the resolver never joins it a second time.
+        store_path = _normalize_feedback_store_path(store_path, source)
     if store_path is not None and store_path.lower().endswith(".json"):
         raise ConfigError(
             "{0}.store_path: must be a SQLite file separate from the "
@@ -1487,7 +1572,10 @@ def parse_source_tools_config(raw, *, where, base=None):
         raise ConfigError(
             "{0}: must be an object, boolean or null".format(where)
         )
-    merged = {"enabled": base.enabled}
+    merged = {
+        "enabled": base.enabled,
+        "enabled_explicit": getattr(base, "enabled_explicit", False),
+    }
     for name in SOURCE_TOOLS_BOUNDS:
         merged[name] = getattr(base, name)
     for key, value in values.items():
@@ -1509,6 +1597,8 @@ def parse_source_tools_config(raw, *, where, base=None):
                     )
                 )
         merged[key] = value
+        if key == "enabled":
+            merged["enabled_explicit"] = True
     try:
         return SourceToolsConfig(**merged)
     except ConfigError as exc:
@@ -1642,7 +1732,7 @@ def parse_config(raw: object, *, source: str) -> Config:
     review = _parse_review(raw.get("review"))
     profiles = _parse_profiles(raw.get("profiles"))
     publication = _parse_publication(raw.get("publication"))
-    feedback = _parse_feedback(raw.get("feedback"))
+    feedback = _parse_feedback(raw.get("feedback"), source=source)
     if review.default_profile is not None and profiles.root is None:
         raise ConfigError(
             "profiles.root: required when review.default_profile is set"

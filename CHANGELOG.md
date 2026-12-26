@@ -44,14 +44,27 @@ operator package.
   schema (rollback = restore the retained backup; see the dev6
   guide). Downgrading the package does not delete or rewrite the
   store.
+- Default-on integration (reconciled onto the final dev5):
+  source tools and feedback/SQLite are enabled by default, the
+  tool protocol defaults to model capability evidence, default-on
+  with no capability protocol degrades to single-shot with a
+  diagnostic, and explicitly enabled source tools with protocol
+  `none` (or enabled-but-unavailable evidence) fail closed. The
+  integrated CLI regression additionally covers the default
+  feedback store beside the config file across config-path
+  expressions (relative `conf/config.json`, a bare cwd
+  `config.json`, and absolute — all read back the same review
+  registration, never `conf/conf/`), and a default-on dry-run
+  that neither creates nor migrates the SQLite store.
 - Regressions found by the integrated CLI scenario and fixed in
-  this delta: live source-tool runs always failed closed because
-  the live path built the diagnostics `CommitIdentity` instead of
-  the Git client's identity type required by the immutable source
-  context; and a dry-run with feedback enabled opened (creating or
-  migrating) the SQLite store despite registering nothing — the
-  store is now opened only for published/ambiguous outcomes, so
-  dry-run writes nothing.
+  dev5 (this delta carries the regression coverage): live
+  source-tool runs always failed closed because the live path
+  built the diagnostics `CommitIdentity` instead of the Git
+  client's identity type required by the immutable source
+  context; and a dry-run with feedback enabled opened (creating
+  or migrating) the SQLite store despite registering nothing —
+  the store is now opened only for published/ambiguous
+  outcomes, so dry-run writes nothing.
 - Matching [integrated delta acceptance guide](docs/acceptance/0.3.0.dev6.md)
   (checklist PENDING) with the cumulative dev1–dev6 matrix and RC1
   entry criteria. This is not formal 0.3.0 and not RC1.
@@ -66,10 +79,14 @@ integration branch. Merge order: #86 (`0.3.0.dev1`), #80
 delta and #90 human acceptance remains required. No live OneDev or
 gateway behaviour is claimed from synthetic tests.
 
-- Trusted opt-in policy: `review.source_tools` in config and a
+- Trusted policy: `review.source_tools` in config and a
   boolean/object `source_tools` override in trusted profiles,
-  disabled by default so V0.2 behaviour is preserved exactly.
-  Enabled source tools require explicit json/native; live use still
+  enabled by default in V0.3 (explicit `enabled: false` preserves
+  V0.2 behaviour). `tool_protocol` defaults to the selected model
+  capability evidence `selected_protocol` when a profile omits it;
+  explicit profile selection wins, default-on with no capability
+  protocol stays single-shot with a diagnostic, and explicitly
+  enabled with `none` fails closed. Live use still
   requires verified per-alias capability evidence. Protocol `none`
   remains single-shot per attempt, and enabled-but-unavailable
   source evidence fails closed instead of silently falling back.
@@ -98,6 +115,17 @@ gateway behaviour is claimed from synthetic tests.
   INCOMPLETE/UNDETERMINED with zero writes. Freshness, publication,
   telemetry and canonical feedback identity are preserved, with
   source refs bound into finding identity only when present.
+- Feedback/SQLite is likewise enabled by default in V0.3
+  (explicit `feedback.enabled: false` opts out; allowlist and
+  verified-contract gates unchanged). The store defaults to
+  `feedback.sqlite3` beside the trusted config file, normalized
+  to an absolute path at load time -- including a relative
+  `conf/config.json` (never `conf/conf/`) and a bare cwd
+  `config.json` (beside it, not the home data directory) -- and
+  relative `store_path` values resolve the same way, so the
+  review path and `oar feedback` always open the same store.
+  A dry-run/unpublished run does not open, create or migrate
+  the store (`skipped:not-published`).
 - Matching [delta acceptance guide](docs/acceptance/0.3.0.dev5.md).
   This is not formal 0.3.0.
 
@@ -150,7 +178,9 @@ trusted config records it for the exact server/version.
   provenance recorded).
 - Review integration: published/ambiguous live runs register
   identity/originals/publication outcome automatically when
-  trusted `feedback` config is enabled (disabled by default);
+  trusted `feedback` config is enabled (enabled by default in
+  V0.3 from dev5, SQLite store defaulting beside the config file;
+  explicit `enabled: false` opts out);
   registration failure is a visible local diagnostic
   (`feedback_registration:`) and never changes the review or
   publication outcome. No LLM calls, no active knowledge edits.

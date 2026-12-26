@@ -5,7 +5,10 @@ delivery identity with historical guides preserved, CLI source+skill
 retrieval with delivered-evidence citation, dry-run zero writes,
 single authorized publication with feedback registration, repeated
 run / multi-model identity, feedback import authorization and sync
-fail-closed, stale and partial/invalid zero writes, cumulative
+fail-closed, default-on feedback store beside the config across
+relative/cwd/absolute config-path expressions, default-on dry-run
+creating/migrating no DB, stale and partial/invalid zero writes,
+cumulative
 recovery/tool budgets, offline install/upgrade/downgrade/uninstall
 lifecycle, and SQLite migration/backup/restore/rollback. No live
 OneDev, API or gateway behaviour is claimed.
@@ -96,6 +99,15 @@ class DeliveryIdentityTests(unittest.TestCase):
             self.assertIn("0.3.0." + delta, guide)
         self.assertIn("RC1 entry criteria", guide)
         self.assertIn("not RC1", guide)
+        # Reconciled onto final dev5: default-on wording, with the
+        # degrade-vs-explicit-fail-closed distinction, and no stale
+        # opt-in/default-off description of source tools/feedback.
+        self.assertIn("enabled by default", guide)
+        self.assertIn("degrade to", guide)
+        self.assertIn("fail closed", guide)
+        self.assertIn("conf/config.json", guide)
+        self.assertNotIn("disabled by default", guide)
+        self.assertNotIn("trusted opt-in", guide)
         self.assertIn("#90", guide)
         self.assertIn("does not authorize GA", guide)
         # Historical guides remain present and unreset.
@@ -231,7 +243,7 @@ class IntegratedCliTests(unittest.TestCase):
         self.fail("delivered source identity not in final request")
 
     def _run_review(self, alias, publish=False, invented=False,
-                    advance_during=False):
+                    advance_during=False, config_arg=None, cwd=None):
         router = _onedev_router(self.fixture)
 
         def comment_handler(request, timeout=None):
@@ -303,14 +315,13 @@ class IntegratedCliTests(unittest.TestCase):
         args = [
             "review", "--project", "group/name", "--pr-number", "128",
             "--repo", str(self.fixture.repo),
-            "--config", str(self.config_path), "--model", alias,
+            "--config", config_arg or str(self.config_path),
+            "--model", alias,
         ]
         if publish:
             args.append("--publish")
-        out, err = io.StringIO(), io.StringIO()
-        with redirect_stdout(out), redirect_stderr(err):
-            code = main(args)
-        return code, out.getvalue(), err.getvalue(), calls
+        code, out, err = self._run_cli(args, cwd=cwd)
+        return code, out, err, calls
 
     def _store_rows(self):
         conn = sqlite3.connect(str(self.store_path))
@@ -335,11 +346,34 @@ class IntegratedCliTests(unittest.TestCase):
             by_model.setdefault(model, []).append(run_id)
         return runs, findings, by_model
 
-    def _run_cli(self, args):
+    def _run_cli(self, args, cwd=None):
         out, err = io.StringIO(), io.StringIO()
-        with redirect_stdout(out), redirect_stderr(err):
-            code = main(args)
+        old_cwd = os.getcwd()
+        if cwd is not None:
+            os.chdir(str(cwd))
+        try:
+            with redirect_stdout(out), redirect_stderr(err):
+                code = main(args)
+        finally:
+            if cwd is not None:
+                os.chdir(old_cwd)
         return code, out.getvalue(), err.getvalue()
+
+    def _default_on_raw(self):
+        # Final-dev5 defaults: no source_tools/feedback enablement
+        # and no store_path at all.  Only the feedback allowlist is
+        # configured (authorization is not defaulted).  Capability
+        # evidence becomes absolute so the config file itself can
+        # live under conf/ while profiles/evidence stay put.
+        root = Path(self._tmpdir.name)
+        raw = json.loads(self.config_path.read_text(encoding="utf-8"))
+        raw["review"] = {"recovery": {"enabled": True, "max_retries": 1}}
+        raw["feedback"] = {"allowlist": {"group/name": [11]}}
+        for alias in ("qwen", "deepseek"):
+            raw["models"][alias]["capability_evidence"] = str(
+                root / (alias + "-capability.json")
+            )
+        return raw
 
     def test_integrated_cli_publication_feedback_and_failures(self):
         # Dry-run: source+skill retrieval, zero writes, no store.
@@ -462,6 +496,167 @@ class IntegratedCliTests(unittest.TestCase):
         self.assertEqual(len(self.comments), 3)
         runs, findings, by_model = self._store_rows()
         self.assertEqual(len(runs), 3)
+
+    def test_default_on_config_path_expressions_share_registration(self):
+        # Regression (#102 review): the integrated scenario used an
+        # explicit absolute store_path, so it could not catch the
+        # default store double-joining for --config conf/config.json
+        # or drifting for a bare cwd config.json.  Publish once via
+        # the relative expression with source tools and feedback
+        # left at their V0.3 defaults (enabled, no store_path), then
+        # read the same registration back through every expression.
+        root = Path(self._tmpdir.name)
+        conf = root / "conf"
+        conf.mkdir()
+        (conf / "config.json").write_text(
+            json.dumps(self._default_on_raw()), encoding="utf-8"
+        )
+        code, out, err, calls = self._run_review(
+            "qwen", publish=True,
+            config_arg="conf/config.json", cwd=root,
+        )
+        self.assertEqual(code, 0, err)
+        self.assertIn("published: true", out)
+        self.assertIn("feedback_registration: registered", out)
+        # Default-on source tools really retrieved evidence.
+        self.assertIn("source_evidence:", out)
+        self.assertEqual(len(self.comments), 1)
+        store = conf / "feedback.sqlite3"
+        self.assertTrue(store.is_file())
+        self.assertFalse((conf / "conf").exists())
+        self.assertFalse((root / "feedback.sqlite3").exists())
+        conn = sqlite3.connect(str(store))
+        try:
+            runs = conn.execute(
+                "SELECT run_id FROM review_runs"
+            ).fetchall()
+            findings = conn.execute(
+                "SELECT run_id, finding_id FROM findings"
+            ).fetchall()
+        finally:
+            conn.close()
+        self.assertEqual(len(runs), 1)
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0][0], runs[0][0])
+
+        expressions = (
+            (root, "conf/config.json"),
+            (conf, "config.json"),
+            (root, str(conf / "config.json")),
+        )
+        for cwd, config_arg in expressions:
+            code, out, err = self._run_cli(
+                ["feedback", "stats", "--config", config_arg], cwd=cwd
+            )
+            self.assertEqual(code, 0, err)
+            stats = json.loads(out)
+            self.assertEqual(stats["review_runs"], 1, config_arg)
+            self.assertEqual(stats["findings"], 1, config_arg)
+        # Still exactly one store: no expression created another.
+        self.assertFalse((conf / "conf").exists())
+        self.assertFalse((root / "feedback.sqlite3").exists())
+
+        # Cross-expression identity: feedback imported through the
+        # bare cwd expression attaches to the run registered via
+        # the relative expression and is visible via the absolute.
+        import_path = root / "import-default-on.json"
+        import_path.write_text(
+            json.dumps(
+                {
+                    "schema": "oar.feedback_import.v1",
+                    "records": [
+                        {
+                            "type": "feedback",
+                            "server": "https://onedev.example.invalid",
+                            "project": "group/name",
+                            "pr_number": 128,
+                            "author_id": 11,
+                            "comment_id": 7,
+                            "content": "/oar-feedback {0} {1} confirmed".format(
+                                runs[0][0], findings[0][1]
+                            ),
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        code, out, err = self._run_cli(
+            [
+                "feedback", "import", "--config", "config.json",
+                "--input", str(import_path),
+                "--attested-by", "operator-a",
+            ],
+            cwd=conf,
+        )
+        self.assertEqual(code, 0, err)
+        self.assertIn("accepted=1", out)
+        code, out, err = self._run_cli(
+            [
+                "feedback", "stats",
+                "--config", str(conf / "config.json"),
+            ],
+            cwd=root,
+        )
+        self.assertEqual(code, 0, err)
+        stats = json.loads(out)
+        self.assertEqual(stats["review_runs"], 1)
+        self.assertEqual(stats["feedback_events"], 1)
+
+    def test_default_on_dry_run_creates_and_migrates_no_db(self):
+        # Default-on feedback (no feedback section enablement, no
+        # store_path): a dry-run must not open the store beside the
+        # config -- neither creating it nor migrating an existing
+        # old-schema file.
+        root = Path(self._tmpdir.name)
+        self.config_path.write_text(
+            json.dumps(self._default_on_raw()), encoding="utf-8"
+        )
+        store = root / "feedback.sqlite3"
+        code, out, err, calls = self._run_review("qwen")
+        self.assertEqual(code, 0, err)
+        self.assertIn("published: false", out)
+        self.assertIn(
+            "feedback_registration: skipped:not-published", out
+        )
+        self.assertIn("source_evidence:", out)
+        self.assertEqual(self.comments, [])
+        self.assertFalse(store.exists())
+        self.assertFalse(Path(str(store) + "-wal").exists())
+        self.assertFalse(Path(str(store) + "-shm").exists())
+
+        conn = sqlite3.connect(str(store))
+        try:
+            conn.execute("CREATE TABLE legacy_marker (value TEXT)")
+            conn.execute("INSERT INTO legacy_marker VALUES ('v1')")
+            conn.execute("PRAGMA user_version=1")
+            conn.commit()
+        finally:
+            conn.close()
+        before = store.read_bytes()
+        siblings_before = sorted(
+            entry.name for entry in root.iterdir()
+        )
+        code, out, err, calls = self._run_review("qwen")
+        self.assertEqual(code, 0, err)
+        self.assertIn("published: false", out)
+        self.assertIn(
+            "feedback_registration: skipped:not-published", out
+        )
+        self.assertEqual(self.comments, [])
+        self.assertEqual(store.read_bytes(), before)
+        self.assertEqual(
+            sorted(entry.name for entry in root.iterdir()),
+            siblings_before,
+        )
+        conn = sqlite3.connect(str(store))
+        try:
+            version = conn.execute(
+                "PRAGMA user_version"
+            ).fetchone()[0]
+        finally:
+            conn.close()
+        self.assertEqual(version, 1)
 
 
 class CumulativeRecoveryBudgetTests(SourceReviewFixture):

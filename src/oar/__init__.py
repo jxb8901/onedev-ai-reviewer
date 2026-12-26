@@ -13,7 +13,12 @@ capability evidence (#67), the 0.2.0.dev9 verified finding anchors
 (#42 Phase A), and the 0.2.0.dev10 human-only knowledge suggestions
 (#49), and adds optional native inline code-comment publication
 (#43 Phase B) behind trusted ``publication.inline_comments``
-settings. Default review stays single-shot with protocol none.
+settings. Source tools and feedback/SQLite are enabled by
+default in V0.3 (explicit ``enabled: false`` opts out); the tool
+protocol defaults to model capability evidence, default-on with
+no capability protocol degrades to single-shot with a diagnostic,
+and explicitly enabled source tools with protocol ``none`` fail
+closed.
 Suggestions target skill IDs and approved reference IDs and never
 write knowledge. Inline writes stay disabled unless the operator
 enables them and records an operator-verified contract for the

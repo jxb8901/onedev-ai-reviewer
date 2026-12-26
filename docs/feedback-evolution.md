@@ -155,7 +155,10 @@ storing their content, and removing an author from the allowlist
 deactivates their feedback on the next sync until restored. Crash/restart therefore commits a whole
 batch or none of it. Published/ambiguous live runs register
 identity, originals and publication outcome automatically when
-feedback is enabled; registration/sync failure is a visible local
+feedback is enabled (the V0.3 default; explicit
+`feedback.enabled: false` opts out, and a dry-run/unpublished run
+does not open, create or migrate the store); registration/sync
+failure is a visible local
 diagnostic and never changes a review outcome. No LLM calls, no
 active knowledge changes.
 

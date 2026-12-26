@@ -907,9 +907,12 @@ def _run_live_review_body(
     adapters = adapters or LiveReviewAdapters()
     from oar.profiles import live_protocol_allowed
 
-    # #88 trusted opt-in: explicit caller policy wins; otherwise the
-    # trusted config policy applies.  Enabled source tools require a
-    # verified json/native capability and never fall back silently.
+    # #88 trusted policy (enabled by default in V0.3): explicit caller
+    # policy wins; otherwise the trusted config policy applies.  The
+    # CLI degrades default-on policy to single-shot with a diagnostic
+    # when no capability protocol is available before calling here;
+    # policy reaching this layer enabled requires a verified
+    # json/native capability and never falls back silently.
     if source_tools is None:
         source_tools = getattr(
             getattr(config, "review", None), "source_tools", None
@@ -1268,7 +1271,7 @@ def _run_live_review_body(
         ):
             # Dry-run / definitely-unpublished: do not even open the
             # store -- opening creates or migrates the SQLite file,
-            # which would be a write in a no-writes run (#89).
+            # which would be a write in a no-writes run.
             report = _replace(
                 report, feedback_registration="skipped:not-published"
             )
@@ -1280,8 +1283,10 @@ def _run_live_review_body(
                 forbidden.append(knowledge_root)
             for root in tuple(getattr(skills, "roots", ()) or ()):
                 forbidden.append(root)
+            from oar.config import resolve_feedback_store_path
+
             with FeedbackStore(
-                feedback_cfg.store_path,
+                resolve_feedback_store_path(config),
                 max_store_bytes=feedback_cfg.max_store_bytes,
                 forbidden_roots=forbidden,
             ) as store:

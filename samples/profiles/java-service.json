@@ -8,7 +8,5 @@
     "root": null,
     "mandatory": [],
     "optional": []
-  },
-  "tool_protocol": "none",
-  "source_tools": false
+  }
 }

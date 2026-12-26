@@ -16,7 +16,12 @@ from oar.config import ConfigError, SourceToolsConfig, parse_config
 from oar.diagnostics import ExecutionStatus
 from oar.feedback import canonical_finding, public_finding_ids
 from oar.llm import ChatResponse, LLMTimeoutError, ToolCall, Usage
-from oar.profiles import ProfileError, resolve_review_settings
+from oar.profiles import (
+    ProfileError,
+    default_tool_protocol,
+    resolve_review_settings,
+    resolve_tool_protocol,
+)
 from oar.publisher import render_markdown
 from oar.reviewer import Finding, PublishReceipt, ReviewEngine, ReviewInput, SourceRef
 from oar.skills import SkillKnowledgeProvider, SkillSpec
@@ -754,11 +759,12 @@ class ConfigProfileTests(unittest.TestCase):
             raw["profiles"] = profiles
         return parse_config(raw, source="synthetic")
 
-    def test_defaults_disabled_and_redacted_summary(self):
+    def test_defaults_enabled_and_redacted_summary(self):
         config = self._config()
-        self.assertFalse(config.review.source_tools.enabled)
+        self.assertTrue(config.review.source_tools.enabled)
+        self.assertFalse(config.review.source_tools.enabled_explicit)
         summary = config.redacted_summary()["review"]["source_tools"]
-        self.assertFalse(summary["enabled"])
+        self.assertTrue(summary["enabled"])
         self.assertEqual(summary["max_output_bytes"], 32768)
 
     def test_config_parse_and_invalid_values(self):
@@ -836,8 +842,45 @@ class ConfigProfileTests(unittest.TestCase):
                     config, project="group/name", environ={}
                 )
         config = self._config({"source_tools": {"enabled": True}})
+        settings = resolve_review_settings(
+            config, project="group/name", environ={}
+        )
+        self.assertIsNone(settings.tool_protocol)
         with self.assertRaises(ProfileError):
-            resolve_review_settings(config, project="group/name", environ={})
+            resolve_tool_protocol(settings, None)
+
+    def test_tool_protocol_defaults_to_capability_evidence(self):
+        from oar.telemetry import CapabilityEvidence
+
+        config = self._config()
+        settings = resolve_review_settings(
+            config, project="group/name", environ={}
+        )
+        self.assertIsNone(settings.tool_protocol)
+        self.assertTrue(settings.source_tools.enabled)
+        native = CapabilityEvidence(
+            alias="qwen",
+            native_tools="verified_supported",
+            json_fallback="verified_supported",
+            selected_protocol="native_tools",
+        )
+        self.assertEqual(default_tool_protocol(native), "native")
+        self.assertEqual(resolve_tool_protocol(settings, native), "native")
+        json_cap = CapabilityEvidence(
+            alias="qwen",
+            native_tools="verified_unsupported",
+            json_fallback="verified_supported",
+            selected_protocol="json_fallback",
+        )
+        self.assertEqual(resolve_tool_protocol(settings, json_cap), "json")
+        # Default-on + no capability protocol: single-shot, no error.
+        self.assertEqual(resolve_tool_protocol(settings, None), "none")
+        inconsistent = CapabilityEvidence(
+            alias="qwen",
+            native_tools="unknown",
+            selected_protocol="native_tools",
+        )
+        self.assertEqual(default_tool_protocol(inconsistent), "none")
 
 
 class FeedbackPublisherTests(SourceReviewFixture):
