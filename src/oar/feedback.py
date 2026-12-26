@@ -1039,6 +1039,11 @@ class FeedbackLedger(object):
                 "unknown_finding", "feedback finding ID is not in this run"
             )
         events = self.events_for(run_id, finding_id)
+        return self.adjudicate(events)
+
+    @staticmethod
+    def adjudicate(events):
+        """Derive one finding from ordered, authorized active events."""
         if not events:
             return FeedbackState(status="unreviewed")
         # Disposition and severity are orthogonal dimensions, so each
