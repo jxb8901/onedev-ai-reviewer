@@ -33,3 +33,18 @@ posting with a different real author. Confirm current REST permissions,
 CLI parity, lost and duplicate event recovery and no added model calls.
 #90, #112, #113 and #40 remain required. No acceptance is inferred here.
 Verified OIDC moves to V0.5 #122 before any privileged #83/#84 governance UI.
+
+## Advisory lookup contract (#107)
+
+Only after verifying the actual response shape, extend web settings with
+server (canonical HTTPS base), version, cli_config (trusted #81 file) and
+account_contract containing verified true, matching server, version, project
+and a fixed lookup_path below /~api/. The configured read-only endpoint
+receives name and project as encoded query fields. Suppress query logging.
+The current adapter requires exactly one JSON array entry with exact name,
+numeric id, active true, matching project and canRead true. These are
+synthetic contract fields, **unverified on OneDev**. If the deployed API
+differs or requires unavailable credentials, leave the contract unset.
+No browser credentials, redirect, proxy identity, cache or session. Recheck
+every submission. The service must be isolated even from local untrusted
+users. A visitor who knows a permitted username can impersonate it.

@@ -3,7 +3,7 @@ import re
 from urllib.parse import urlsplit
 
 
-def create_app(*, enabled=False, origin=None, bind="127.0.0.1", max_bytes=8192):
+def create_app(*, enabled=False, origin=None, bind="127.0.0.1", max_bytes=8192, audience=None):
     """Build from trusted service settings. Never infer origin from headers."""
     if type(enabled) is not bool or bind != "127.0.0.1":
         raise ValueError("invalid service configuration")
@@ -24,13 +24,13 @@ def create_app(*, enabled=False, origin=None, bind="127.0.0.1", max_bytes=8192):
             raise ValueError("expected HTTPS origin")
 
     def application(environ, start_response):
-        def reply(status, body=b""):
+        def reply(status, body=b"", media="text/plain"):
             start_response(status, [
-                ("Content-Type", "text/plain; charset=utf-8"),
+                ("Content-Type", media + "; charset=utf-8"),
                 ("Content-Length", str(len(body))),
                 ("Cache-Control", "no-store"),
                 ("X-Content-Type-Options", "nosniff"),
-                ("Content-Security-Policy", "default-src 'none'"),
+                ("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'"),
             ])
             return [body]
 
@@ -43,6 +43,13 @@ def create_app(*, enabled=False, origin=None, bind="127.0.0.1", max_bytes=8192):
             return reply("400 Bad Request")
         if int(size) > max_bytes:
             return reply("413 Payload Too Large")
+        if audience is not None and environ.get("PATH_INFO") != "/healthz":
+            try:
+                page = audience.page(environ, int(size))
+                return reply("200 OK", ('<!doctype html><meta charset="utf-8">' +
+                                        page).encode("utf-8"), "text/html")
+            except Exception:
+                return reply("403 Forbidden")
         if (environ.get("PATH_INFO") != "/healthz" or environ.get("QUERY_STRING")
                 or environ.get("REQUEST_METHOD") != "GET"):
             return reply("404 Not Found")

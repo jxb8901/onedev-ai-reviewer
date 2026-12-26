@@ -54,9 +54,14 @@ def build(settings, port=8765):
             or not isinstance(settings.get("project"), str)
             or not settings["project"].strip()
             or set(settings) - {"enabled", "mode", "network_verified", "audience_safe",
-                                "project", "origin"}):
+                                "project", "origin", "account_contract", "server",
+                                "version", "cli_config"}):
         raise ValueError("scope is not approved")
-    app = create_app(enabled=True, origin=settings.get("origin"))
+    audience = None
+    if "account_contract" in settings:
+        from .intranet import Audience
+        audience = Audience(settings)
+    app = create_app(enabled=True, origin=settings.get("origin"), audience=audience)
     return make_server("127.0.0.1", port, limited(app),
                        server_class=_Server, handler_class=_Quiet)
 
