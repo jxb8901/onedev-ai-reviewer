@@ -1,25 +1,33 @@
-# Optional service boundary
+# Restricted intranet host
 
-Only a WSGI callable is provided. Import oar.web_service.create_app from an
-independent service entry point. Default construction returns 404 everywhere.
-Trusted startup settings must explicitly enable it and supply a fixed HTTPS
-origin. Restart with defaults to disable. Only GET /healthz returns ok.
-This indicates process liveness alone. No ledger, login, links or UI.
+Python 3.6 is EOL. This stdlib WSGI host is a limited internal MVP, unsuitable
+for general production or public exposure. No pip install, daemon autostart
+or CLI dependency. Leave it disabled unless isolation is independently verified.
 
-Before deployment obtain approval for the runtime, production WSGI server
-and offline dependency bundle. Under a dedicated unprivileged service manager
-account, bind the host itself exclusively to 127.0.0.1. The callable can check
-the peer but cannot enforce socket binding. Keep real socket peer metadata,
-strip forwarding headers, restrict Host and terminate verified HTTPS at the
-enterprise proxy. Restrict health access to monitoring. Cap headers, request
-time, rate and body at the proxy and host before buffering (8 KiB body by
-default). Reject ambiguous framing. Disable request dumps, debug pages and
-access logs containing URIs, credentials or bodies. The app logs nothing.
-Stop the host and remove the proxy route to roll back. CLI is unaffected.
+The ordinary offline package includes src/oar/web_host.py. After verifying
+package identity and checksum, install as usual. Use a dedicated unprivileged
+account, a protected working directory and owner-only external settings.
+Run from the installed prefix with a clean environment and fixed source path.
 
-The proxy must replace Host with the exact configured authority including
-any explicit port. Use a DNS name or IPv4 literal. A mismatched authority
-fails closed, even for health probes. Forwarded headers cannot configure
-this boundary. The synthetic lifecycle test starts an ephemeral loopback
-WSGI test harness for one request at a time. It never installs a server.
-The production host, proxy and service manager remain unverified.
+    cd /opt/oar
+    PYTHONPATH=/opt/oar/src python3 -B -m oar.web_host --config /etc/oar/web.json
+
+An empty object exits without binding. A synthetic example for a verified
+single audience is shown below. Never assert these flags without approval.
+
+    {"enabled":true,"mode":"trusted-intranet","origin":"https://review.example.invalid",
+     "project":"group/name","network_verified":true,"audience_safe":true}
+
+Bind is fixed to 127.0.0.1:8765. Restrict local users and firewall access.
+An operator-approved HTTPS proxy must enforce the network audience, replace
+Host with the exact configured authority, strip forwarded identity headers,
+reject ambiguous framing and chunked requests, cap headers and bodies
+(8 KiB each), set total deadlines and rate limits before buffering, suppress
+URI/body/credential logging and restrict /healthz. The host has a 5-second
+socket inactivity timeout, one active request, backlog four and 60 requests
+per minute globally. It cannot enforce the proxy's wall-clock deadline.
+
+Under an approved service manager stop with SIGTERM, restart after configuration
+changes, verify the health response and absence of listener on shutdown.
+Disable by removing the proxy route, stopping the process and setting
+enabled false. Confirm CLI still runs. Do not deploy based on synthetic CI.
