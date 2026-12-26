@@ -27,9 +27,11 @@ The versioned run_metrics_v1 extension stores only complete reported
 token totals and review duration in milliseconds at first registration.
 It follows the owning run on prune. Legacy and incomplete observations
 are unknown. Page and group totals sum known values only and include
-separate sample counts. Each run contributes once on the page holding
-its first finding in sort order, even when split across pages. Runs with
-no findings do not participate. These are never project-wide totals.
+separate sample counts. Run metrics and run_groups use a separate
+ordered page of published runs, including reviews without findings. Each
+run contributes once. The shared offset and limit apply independently to
+both lists. next_offset advances until both are exhausted. Separate
+next_run_offset and next_finding_offset indicate individual exhaustion. These are never project-wide totals.
 See memory.md for the extension backup and rollback contract.
  Model request and response,
 profile and knowledge revision are grouped separately by local SHA-256

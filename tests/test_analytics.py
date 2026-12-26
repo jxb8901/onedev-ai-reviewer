@@ -85,12 +85,24 @@ class AnalyticsTests(StoreTestCase):
                              duration_ms=45, telemetry=TelemetrySnapshot(
                                  llm_calls=2, reported_complete=True, reported_total_tokens=123))
         self.assertEqual(register_report_run(self.store, report), "registered")
-        pages = [quality_page(self.cfg, SERVER, PROJECT, limit=1, offset=i)["page_metrics"]
+        pages = [quality_page(self.cfg, SERVER, PROJECT, limit=1, offset=i)["run_metrics"]
                  for i in range(3)]
         self.assertEqual([p["tokens"] for p in pages if p["tokens"] is not None], [123])
         self.assertEqual(sum(p["latency_samples"] for p in pages), 1)
-        total = quality_page(self.cfg, SERVER, PROJECT)["page_metrics"]
+        total = quality_page(self.cfg, SERVER, PROJECT)["run_metrics"]
         self.assertEqual(total["latency_ms"], 45)
         self.assertEqual(total["attributed_runs"], 2)
         self.assertEqual(total["token_samples"], 1)
         self.assertIsNone(total["cost"])
+
+        empty = make_report(run_id="clean", findings=(), duration_ms=12,
+                            telemetry=TelemetrySnapshot(llm_calls=1, reported_complete=True,
+                                                        reported_total_tokens=9))
+        self.assertEqual(register_report_run(self.store, empty), "registered")
+        pages = [quality_page(self.cfg, SERVER, PROJECT, limit=1, offset=i)
+                 for i in range(3)]
+        self.assertEqual(sum(p["run_metrics"]["attributed_runs"] for p in pages), 3)
+        self.assertEqual(sum(p["run_metrics"]["tokens"] or 0 for p in pages), 132)
+        self.assertEqual(sum(p["run_metrics"]["latency_ms"] or 0 for p in pages), 57)
+        self.assertEqual(sum(p["page_metrics"]["findings"] for p in pages), 3)
+        self.assertIsNone(pages[-1]["next_run_offset"])
