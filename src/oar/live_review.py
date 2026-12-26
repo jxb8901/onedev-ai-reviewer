@@ -1220,6 +1220,8 @@ def _run_live_review_body(
     )
     engine = ReviewEngine(
         llm,
+        memory_config=config if publish and getattr(
+            getattr(config, "feedback", None), "memory_prs", None) else None,
         knowledge=provider,
         publisher=publisher if publish else None,
         sha_provider=sha_provider if publish else None,

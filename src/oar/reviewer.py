@@ -2186,6 +2186,7 @@ class ReviewEngine:
         knowledge_revision="",  # type: str
         source_tools=None,  # type: Optional[Any]
         source_context=None,  # type: Optional[Any]
+        memory_config=None,
     ):
         # type: (...) -> None
         if context_limit_tokens is not None and (
@@ -2215,6 +2216,7 @@ class ReviewEngine:
                 )
             safety_margin_ratio = float(safety_margin_ratio)
         self._llm = llm
+        self._memory_config = memory_config
         self._knowledge = knowledge or EmptyKnowledgeProvider()
         self._validator = validator or BasicStructuralValidator()
         self._publisher = publisher
@@ -2780,6 +2782,9 @@ class ReviewEngine:
                     if item.name != "rules/supplied.json"
                 ),
             )
+            if publish and self._memory_config is not None:
+                knowledge, omissions = self._with_history(review, knowledge, limit)
+                trimmed_skips += omissions
             self._pruned_optional = bool(trimmed_skips)
             skipped, estimates = self._knowledge_skip_attribution(
                 trimmed_skips
@@ -4674,7 +4679,10 @@ class ReviewEngine:
         if extra_prompts:
             session.add_redaction_context(prompts=tuple(extra_prompts))
         refreshed = tuple(items)
-        skipped, estimates = self._knowledge_skip_attribution(())
+        skipped, estimates = self._knowledge_skip_attribution(tuple(
+            entry for entry in attribution.get("knowledge_skipped", ())
+            if entry.startswith("memory:")
+        ))
         attribution.update(
             knowledge_names=tuple(k.name for k in refreshed),
             knowledge_digest=digest_knowledge(refreshed),
@@ -4825,6 +4833,25 @@ class ReviewEngine:
                 elif path:
                     estimates.append(f"{path}:{reason}:-")
         return tuple(skipped), tuple(estimates)
+
+    def _with_history(self, review, knowledge, limit):
+        """One snapshot after fitting policy, skills, diff and rule manifest."""
+        try:
+            from .memory import review_history
+            item, skips = review_history(self._memory_config, self._server_id,
+                                         review, self._supplied_rule_ids)
+            if item is None:
+                return knowledge, skips
+            candidate = knowledge + (item,)
+            if (len(candidate) > MAX_KNOWLEDGE_ITEMS
+                    or self._knowledge_payload_bytes(candidate) > MAX_KNOWLEDGE_BYTES
+                    or not prompt_fits_context(self._measure_prompt(review, candidate),
+                                               limit, **self._context_kwargs())):
+                return knowledge, skips + ("memory:budget",)
+            return candidate, skips
+        except Exception:
+            # Optional local evidence cannot turn a review into a failure.
+            return knowledge, ("memory:unavailable",)
 
     def _fit_optional_knowledge(
         self,
