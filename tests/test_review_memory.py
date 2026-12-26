@@ -97,3 +97,27 @@ class ReviewMemoryTests(StoreTestCase):
             fitted, skips = engine._with_history(make_input(), (), 1, {})
             self.assertEqual((fitted, skips), ((), ("memory:dynamic-budget",)))
             lookup.assert_not_called()
+
+    def test_dynamic_published_review_retains_required_skill(self):
+        from tempfile import TemporaryDirectory
+        from test_rules import DynamicCitationTests, _Scripted
+        from oar.tools import PROTOCOL_JSON, PROTOCOL_NATIVE
+        helper = DynamicCitationTests()
+        for protocol in (PROTOCOL_JSON, PROTOCOL_NATIVE):
+            with self.subTest(protocol=protocol), TemporaryDirectory() as tmp:
+                helper._write_optional(tmp)
+                provider = SkillKnowledgeProvider(SkillSpec(roots=(tmp,)))
+                client = _Scripted([
+                    helper._tool_response(protocol, "get_skill", {"skill_id": "notes"}),
+                    helper._final_response(helper._finding_json("syn-notes"))])
+                engine = ReviewEngine(client, knowledge=provider, tool_protocol=protocol,
+                                      max_output_tokens=16000, memory_config=self.config([7]),
+                                      server_id=SERVER, publisher=RecordingPublisher(),
+                                      sha_provider=StaticShas())
+                with patch("oar.memory.query") as lookup:
+                    report = engine.run(make_input(), model="qwen", publish=True)
+                    lookup.assert_not_called()
+                self.assertTrue(report.published)
+                self.assertIn("syn-notes", report.supplied_rule_ids)
+                self.assertIn("memory:dynamic-budget", report.knowledge_skipped)
+                self.assertFalse(json.loads(report.memory_audit)["included"])

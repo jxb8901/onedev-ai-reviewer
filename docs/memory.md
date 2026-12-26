@@ -79,3 +79,15 @@ Additive projections use independent extension.* version keys in meta.
 Back up the stopped ledger before opening with this version. Unknown
 versions fail closed. Legacy v2 clients ignore extensions. Restore the
 matching backup and binary for a complete storage rollback.
+
+### Open RC acceptance item (#106)
+
+Memory currently does **not** participate in JSON/native tool reviews
+or when source tools are enabled. The dynamic-budget omission is a
+conservative exclusion, not a calculated reservation. Synthetic published
+reviews exercise dynamic retrieval under both protocols. On the actual
+operator workflow, record the selected aliases/protocol, dropped memory,
+mandatory policy/skill coverage, context accounting and calls with memory
+on and off. If the intended workflow requires simultaneous retrieval,
+keep this gate open until cumulative-budget integration is validated.
+Do not weaken mandatory policy, skill or source limits to pass this gate.
