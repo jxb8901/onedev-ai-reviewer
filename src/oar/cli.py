@@ -2609,7 +2609,7 @@ def _run_feedback_import(args: argparse.Namespace, config: Config) -> int:
     return 0
 
 
-def _run_feedback_sync(args: argparse.Namespace, config: Config) -> int:
+def _run_feedback_sync(args: argparse.Namespace, config: Config, *, quiet=False) -> int:
     """Explicit OneDev feedback sync; fail-closed contract gate (#81).
 
     No LLM call, no knowledge access, no review side effects. Any
@@ -2701,6 +2701,8 @@ def _run_feedback_sync(args: argparse.Namespace, config: Config) -> int:
             complete_listing=True,
             overlap_comments=feedback_cfg.overlap_comments,
         )
+    if quiet:
+        return 0
     sys.stdout.write(
         "feedback_sync "
         + " ".join(

@@ -39,7 +39,8 @@ def limited(app, clock=time.monotonic):
             respond("429 Too Many Requests", [("Content-Length", "0"), ("Retry-After", "60")])
             return [b""]
         window[1] += 1
-        return app(env, respond)
+        return serve.handler(env, respond)
+    serve.handler = app
     return serve
 
 
@@ -48,6 +49,21 @@ def build(settings, port=8765):
         raise ValueError("invalid settings")
     if settings.get("enabled", False) is False:
         return None
+    settings = settings.copy()
+    hook = settings.pop("webhook", None)
+    server = _build(settings, port)
+    if hook is not None:
+        try:
+            from .webhook import with_hook
+            guard = server.get_app()
+            guard.handler = with_hook(guard.handler, settings, hook)
+        except Exception:
+            server.server_close()
+            raise
+    return server
+
+
+def _build(settings, port):
     if (settings.get("enabled") is not True or settings.get("mode") != "trusted-intranet"
             or settings.get("network_verified") is not True
             or settings.get("audience_safe") is not True
