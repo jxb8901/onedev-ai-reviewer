@@ -71,3 +71,29 @@ class ReviewMemoryTests(StoreTestCase):
         for value in [[True], [0], [7] * 65, "all"]:
             with self.assertRaises(ConfigError):
                 self.config(value)
+
+    def test_protected_attribution_survives_withdrawal(self):
+        import hashlib
+        from oar.feedback_store import register_report_run
+        report, payload = self.review()
+        audit = json.loads(report.memory_audit)
+        self.assertTrue(audit["included"])
+        self.assertTrue(audit["as_of"])
+        self.assertEqual(audit["refs"][0][:2], [self.run_id, self.finding_id])
+        self.assertEqual(hashlib.sha256(json.dumps(audit["refs"]).encode()).hexdigest(),
+                         audit["digest"])
+        self.assertNotIn(self.run_id, json.dumps(payload))
+        self.assertNotIn(self.run_id, report.render_result())
+        self.assertEqual(register_report_run(self.store, report), "registered")
+        self.ingest([])
+        stored = self.store._conn.execute("SELECT manifest FROM memory_audit_v1").fetchone()
+        self.assertEqual(stored[0], report.memory_audit)
+        self.assertFalse(json.loads(self.review()[0].memory_audit)["included"])
+
+    def test_dynamic_budget_reserved(self):
+        engine = ReviewEngine(MockLLMClient(content=result_json()),
+                              memory_config=self.config([7]), tool_protocol="json")
+        with patch("oar.memory.query") as lookup:
+            fitted, skips = engine._with_history(make_input(), (), 1, {})
+            self.assertEqual((fitted, skips), ((), ("memory:dynamic-budget",)))
+            lookup.assert_not_called()

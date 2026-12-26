@@ -1080,6 +1080,7 @@ class ReviewReport:
     knowledge_revision: str = ""
     knowledge_digests: Tuple[Tuple[str, str], ...] = ()
     instructions_digest: str = ""
+    memory_audit: str = field(default="", repr=False, compare=False)
     knowledge_skipped: Tuple[str, ...] = ()
     knowledge_estimates: Tuple[str, ...] = ()
     knowledge_suggestions: Tuple[Any, ...] = ()
@@ -2783,7 +2784,13 @@ class ReviewEngine:
                 ),
             )
             if publish and self._memory_config is not None:
-                knowledge, omissions = self._with_history(review, knowledge, limit)
+                audit = {}
+                knowledge, omissions = self._with_history(review, knowledge, limit, audit)
+                if omissions or audit:
+                    audit["omissions"] = omissions
+                    audit["included"] = bool(audit.get("digest") and any(
+                        k.name == "memory/" + audit["digest"] for k in knowledge))
+                    attribution["memory_audit"] = json.dumps(audit, sort_keys=True)
                 trimmed_skips += omissions
             self._pruned_optional = bool(trimmed_skips)
             skipped, estimates = self._knowledge_skip_attribution(
@@ -4834,12 +4841,14 @@ class ReviewEngine:
                     estimates.append(f"{path}:{reason}:-")
         return tuple(skipped), tuple(estimates)
 
-    def _with_history(self, review, knowledge, limit):
+    def _with_history(self, review, knowledge, limit, audit):
         """One snapshot after fitting policy, skills, diff and rule manifest."""
         try:
+            if self._tool_protocol != "none" or self._source_enabled:
+                return knowledge, ("memory:dynamic-budget",)
             from .memory import review_history
             item, skips = review_history(self._memory_config, self._server_id,
-                                         review, self._supplied_rule_ids)
+                                         review, self._supplied_rule_ids, audit)
             if item is None:
                 return knowledge, skips
             candidate = knowledge + (item,)
