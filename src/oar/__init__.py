@@ -1,10 +1,10 @@
 """OneDev AI Reviewer (OAR).
 
-V0.3.0 development package (0.3.0.dev6, #89 integrated
-regression and versioned offline delivery preparation, stacked
+V0.3.0 release candidate 1 (0.3.0-rc1, #89 integrated regression
 on 0.3.0.dev5/#88 source-aware review after 0.3.0.dev1/#86,
 0.3.0.dev2/#80, 0.3.0.dev3/#87 bounded source tools and
-0.3.0.dev4/#81 authorized feedback collection; not RC1). Builds on the V0.2.0 line and the 0.2.0.dev2 tool controller
+0.3.0.dev4/#81 authorized feedback collection; #90 human
+acceptance pending, not formal 0.3.0/GA). Builds on the V0.2.0 line and the 0.2.0.dev2 tool controller
 (#54), the 0.2.0.dev3 skill registry (#48), the 0.2.0.dev4 trusted
 project profiles (#37), the 0.2.0.dev5 LLM observability/debug CLI
 (#56), the 0.2.0.dev6 read-only skill retrieval tools (#55), the
@@ -31,6 +31,6 @@ adds classified sanitized Git diagnostics plus an opt-in doctor Git
 remote/ref check.
 """
 
-__version__ = "0.3.0.dev6"
+__version__ = "0.3.0-rc1"
 
 __all__ = ["__version__"]
