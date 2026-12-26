@@ -36,3 +36,15 @@ See memory.md for the extension backup and rollback contract.
  Model request and response,
 profile and knowledge revision are grouped separately by local SHA-256
 fingerprints. Fingerprints are linkable and must stay private.
+
+## Restricted intranet page
+
+GET /quality serves only a blank filter. Each same-origin POST rechecks
+the claimed account, then uses the one approved project. All reachable
+users must be permitted to see the displayed IDs, dispositions, severities
+and aggregate fingerprints, regardless of username. Filter by one positive
+PR number or leave blank. The default page size is 25. Enter the next offset
+shown and recheck the account on each page. Fold out the details to inspect
+the same grouped counts, denominators, unknowns and usage as the CLI.
+No browser session or ledger mutation. Disable the service if any of these
+limited fields are sensitive to any member of the reachable audience.

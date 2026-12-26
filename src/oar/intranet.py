@@ -70,11 +70,14 @@ class Audience:
         method = env["REQUEST_METHOD"]
         if env.get("QUERY_STRING"):
             raise ValueError("unexpected query")
+        if path == "/quality" and method == "GET" and size == 0:
+            from .web_quality import filters
+            return filters()
         if method == "GET" and size == 0 and path.startswith("/feedback/"):
             from .web_forms import form
             return form(path)
         if method == "GET" and size == 0 and path == "/":
-            return ('<h1>內網回饋</h1><p>帳戶名稱可被冒用，並未驗證身分。</p>'
+            return ('<h1>內網回饋</h1><a href="/quality">品質概覽</a><p>帳戶名稱可被冒用，並未驗證身分。</p>'
                     '<form method="post"><label>OneDev 帳戶 '
                     '<input name="username" maxlength="64" required></label>'
                     '<button>核對帳戶資格</button></form>')
@@ -88,6 +91,9 @@ class Audience:
                                    strict_parsing=True, errors="strict"))
         if not self.eligible(fields.pop("username", "")):
             raise ValueError("denied")
+        if path == "/quality":
+            from .web_quality import dashboard
+            return dashboard(self, fields)
         if path.startswith("/feedback/"):
             from .web_forms import prepare
             return prepare(self, path, fields)
