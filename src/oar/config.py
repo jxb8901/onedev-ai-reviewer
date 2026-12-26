@@ -659,9 +659,10 @@ class FeedbackConfig:
     """Trusted authorized-feedback collection settings (#81).
 
     Enabled by default in V0.3, with the SQLite store defaulting to
-    ``feedback.sqlite3`` beside the trusted config file (or under
-    ``~/.local/share/oar/`` for built-in defaults); set
-    ``enabled: false`` to opt out. ``allowlist`` maps a project path to the
+    ``feedback.sqlite3`` beside the trusted config file -- including
+    a config in the cwd, normalized to an absolute path at parse
+    time (or under ``~/.local/share/oar/`` for built-in defaults);
+    set ``enabled: false`` to opt out. ``allowlist`` maps a project path to the
     numeric OneDev user IDs authorized to give feedback there; it is
     the only authorization source for live sync (never display names
     or comment claims). ``verified_contract`` records the operator-
@@ -1357,38 +1358,73 @@ def _feedback_int(raw, key, default, low, high):
     return value
 
 
+def _config_directory_absolute(source):
+    """Absolute directory of a trusted config source, or None.
+
+    A config named by a bare filename (``--config config.json``)
+    lives in the cwd at load time, so its directory is that cwd --
+    not the user data directory.  Normalizing to an absolute path
+    here, once, keeps the review and feedback CLIs on the same
+    store and prevents a relative default from being joined onto
+    the config directory a second time by the resolver.
+    """
+    if not source or source == "built-in defaults":
+        return None
+    config_path = Path(os.path.abspath(str(Path(str(source)).expanduser())))
+    return config_path.parent
+
+
 def default_feedback_store_path(source=None):
-    """Default SQLite store: beside trusted config, else user data dir."""
-    if source and source != "built-in defaults":
-        path = Path(str(source)).expanduser()
-        if path.parent != Path("."):
-            return str(path.parent / DEFAULT_FEEDBACK_STORE_FILENAME)
+    """Default SQLite store: beside trusted config, else user data dir.
+
+    Always absolute: beside the config file (including a config in
+    the cwd), or under ``~/.local/share/oar/`` for built-in defaults.
+    """
+    directory = _config_directory_absolute(source)
+    if directory is not None:
+        return str(directory / DEFAULT_FEEDBACK_STORE_FILENAME)
     return str(
         Path.home() / ".local" / "share" / "oar"
         / DEFAULT_FEEDBACK_STORE_FILENAME
     )
 
 
+def _normalize_feedback_store_path(store_path, source):
+    """Absolute form of an explicit ``store_path`` for a config source.
+
+    Absolute paths are returned unchanged (after ``~`` expansion);
+    relative paths resolve against the trusted config file
+    directory.  With no config file (built-in defaults, reachable
+    only programmatically) a relative path resolves against cwd,
+    preserving its previous effective location.
+    """
+    path = Path(str(store_path)).expanduser()
+    if path.is_absolute():
+        return str(path)
+    directory = _config_directory_absolute(source)
+    if directory is not None:
+        return str(Path(os.path.abspath(str(directory / path))))
+    return os.path.abspath(str(path))
+
+
 def resolve_feedback_store_path(config):
     """Absolute feedback store path for a loaded config.
 
-    Relative ``store_path`` resolves against the trusted config
-    file directory (never cwd); omitted path uses the default
-    beside the config file / user data directory.
+    This is the unique resolver used by both the review path and
+    the ``oar feedback`` CLI, so both always open the same store.
+    An omitted path uses the default beside the config file (or
+    the user data directory for built-in defaults); a relative
+    ``store_path`` resolves against the trusted config file
+    directory, including when that directory is the cwd.  Paths
+    already normalized at parse time pass through unchanged, so
+    resolution is idempotent and never double-joins.
     """
     feedback_cfg = getattr(config, "feedback", None)
     raw = getattr(feedback_cfg, "store_path", None)
-    if not raw:
-        return default_feedback_store_path(getattr(config, "source", None))
-    path = Path(str(raw)).expanduser()
-    if path.is_absolute():
-        return str(path)
     source = getattr(config, "source", None)
-    if source and source != "built-in defaults":
-        parent = Path(str(source)).expanduser().parent
-        if parent != Path("."):
-            return str(parent / path)
-    return str(path)
+    if not raw:
+        return default_feedback_store_path(source)
+    return _normalize_feedback_store_path(raw, source)
 
 
 def _parse_feedback(raw: object, source=None) -> FeedbackConfig:
@@ -1406,6 +1442,11 @@ def _parse_feedback(raw: object, source=None) -> FeedbackConfig:
     )
     if enabled and store_path is None:
         store_path = default_feedback_store_path(source)
+    elif store_path is not None:
+        # Normalize once at parse time (absolute, beside the config
+        # file for relative paths) so a later cwd change cannot move
+        # the store and the resolver never joins it a second time.
+        store_path = _normalize_feedback_store_path(store_path, source)
     if store_path is not None and store_path.lower().endswith(".json"):
         raise ConfigError(
             "{0}.store_path: must be a SQLite file separate from the "

@@ -1126,7 +1126,8 @@ class ReviewReport:
     # Per-attempt sanitized detail rides on the telemetry snapshot.
     recovery_attempts: int = 1
     recovery_retries: int = 0
-    # #88 source-aware review: trusted opt-in state plus the manifest
+    # #88 source-aware review: trusted policy state (enabled by
+    # default in V0.3) plus the manifest
     # of actually delivered source evidence for the final attempt
     # (commit/path/range/digest/status only, never raw source) and
     # engine-derived source limitations.  Empty/disabled preserves
@@ -2290,7 +2291,8 @@ class ReviewEngine:
         self._recovery_sleeper = (
             recovery_sleeper if recovery_sleeper is not None else time.sleep
         )
-        # #88 trusted opt-in source-tool policy.  ``source_tools`` is
+        # #88 trusted source-tool policy (enabled by default in
+        # V0.3; explicit ``enabled: false`` opts out).  ``source_tools`` is
         # oar.config.SourceToolsConfig (None = disabled, preserving
         # V0.2 behaviour exactly); ``source_context`` is the #86
         # ImmutableSourceContext bound to the verified PR identity.

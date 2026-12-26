@@ -562,8 +562,9 @@ def _require_source_tool_protocol(source_tools, tool_protocol, *, where):
     # type: (SourceToolsConfig, str, str) -> None
     """Enabled source tools need json/native; none stays single-shot.
 
-    There is no silent fallback: an operator who opted in but left
-    the protocol at ``none`` gets a fail-closed configuration error
+    There is no silent fallback: an operator who explicitly enabled
+    source tools but left the protocol at ``none`` gets a
+    fail-closed configuration error
     before any LLM call, not a skill-only or single-shot review.
     """
     if (

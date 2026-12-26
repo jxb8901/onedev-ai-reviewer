@@ -49,9 +49,12 @@ until #13. Public examples stay synthetic.
    JSON keys/enums stay English. There is no language config or
    `--language` flag. `measure_prompt_bytes` includes the
    instruction. Stderr discloses `review_text: zh-TW Chinese only`.
-   Default review stays single-shot with protocol `none`. When a
-   trusted profile explicitly selects `json` or `native`, the shared
-   controller may retrieve optional skills by catalog ID. When trusted
+   `tool_protocol` defaults to the selected model capability
+   evidence `selected_protocol` when a profile omits it (explicit
+   profile selection wins); with no capability protocol the review
+   stays single-shot with protocol `none`. Under `json` or
+   `native`, the shared controller may retrieve optional skills by
+   catalog ID. When trusted
    `review.source_tools` / profile `source_tools` policy additionally
    enables source tools (#88, enabled by default in V0.3), the same
    controller offers `get_file_content` / `list_files` / `search_code`
@@ -61,8 +64,9 @@ until #13. Public examples stay synthetic.
    no agent loop, and no translation call. Elapsed review time on the published comment is measured
    from review start to result ready, excluding publication.
 4. Call the injected `LLMClient` through the shared tool
-   controller (#54). Default protocol is `none`: one completion and
-   no tools. Explicit json/native may offer `get_skill` /
+   controller (#54). Protocol `none` (explicit, or the
+   capability-evidence default when none is verified) is one
+   completion and no tools. Json/native may offer `get_skill` /
    `get_reference`, plus the #88 source tools when trusted policy
    enables them. Live json/native still requires #30 evidence.
    Cumulative #79 budgets are shared across skill/source calls and

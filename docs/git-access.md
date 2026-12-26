@@ -155,7 +155,7 @@ The adapter performs only local object reads (`rev-parse`,
 `merge-base`, `ls-tree`, `cat-file`) and starts no network operation,
 so the #74 TLS policy is neither needed nor bypassed. No LLM or
 #87 registers the bounded tools and #88 wires them into live review
-behind trusted opt-in policy (see below).
+behind trusted policy, enabled by default in V0.3 (see below).
 
 ## Bounded source tools and source-aware review (#87/#88, 0.3.0.dev3/dev5)
 

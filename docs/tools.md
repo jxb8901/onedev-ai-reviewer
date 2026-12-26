@@ -1,15 +1,18 @@
 # Bounded read-only tool controller (#54)
 
 Status: shared controller implemented for synthetic native and JSON
-round trips and for #55 skill retrieval. Default `oar review` stays
-**single-shot per attempt** with protocol `none` (bounded #79
-recovery may restart the whole attempt; see
-[review-engine.md](review-engine.md)). A trusted profile may explicitly
-select `json` or `native`; the controller never switches protocols.
-Live json/native still requires verified per-alias #30 evidence.
-Unknown or unsupported evidence leaves live multi-turn blocked. Source
-tools (#87) are wired into live review in #88 behind trusted opt-in
-policy through this same controller. Debug telemetry (#56) records
+round trips and for #55 skill retrieval. `tool_protocol` defaults to
+the selected model capability evidence `selected_protocol` when a
+profile omits it (explicit profile selection wins; no capability
+protocol stays **single-shot per attempt** with protocol `none`,
+bounded #79 recovery may restart the whole attempt; see
+[review-engine.md](review-engine.md)); the controller never switches
+protocols. Live json/native still requires verified per-alias #30
+evidence. Source tools (#87) are wired into live review in #88
+behind trusted policy (enabled by default in V0.3; explicit
+`enabled: false` opts out; default-on with no capability protocol
+degrades to single-shot with a diagnostic, explicitly enabled with
+`none` fails closed) through this same controller. Debug telemetry (#56) records
 controller calls.
 
 ## Scope

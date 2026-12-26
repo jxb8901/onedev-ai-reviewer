@@ -11,6 +11,7 @@ import io
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import tempfile
 import unittest
@@ -476,6 +477,204 @@ class LiveReviewCliE2ETests(unittest.TestCase):
                     out.split("source_sha: ")[1].split("\n")[0],
                     self.fixture.source,
                 )
+
+    def _rewrite_config(self, mutate):
+        raw = json.loads(self.config_path.read_text(encoding="utf-8"))
+        mutate(raw)
+        self.config_path.write_text(json.dumps(raw), encoding="utf-8")
+        return raw
+
+    def test_live_source_tools_cli_and_dry_run_creates_no_feedback_store(
+        self,
+    ):
+        # Regression (#101 review): live_review built the diagnostics
+        # CommitIdentity, so ImmutableSourceContext rejected it and
+        # every live source-tool run failed at stage=source_tools;
+        # engine-level dev5 tests never exercised this wiring.  Also:
+        # a dry-run must not even create the feedback SQLite store.
+        store_path = Path(self._tmpdir.name) / "feedback.sqlite3"
+        evidence = Path(self._tmpdir.name) / "qwen-capability.json"
+        evidence.write_text(
+            json.dumps(
+                {
+                    "kind": "capability_probe",
+                    "alias": "qwen",
+                    "selected_protocol": "json_fallback",
+                    "matrix": {
+                        "short_completion": "verified_supported",
+                        "native_tools": "unknown",
+                        "json_fallback": "verified_supported",
+                        "reasoning_field": "present",
+                        "reasoning_continuation": "unknown",
+                        "reasoning_continuation_native": "unknown",
+                        "reasoning_continuation_json": "unknown",
+                        "usage": "verified_supported",
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        def mutate(raw):
+            raw["review"] = {"source_tools": {"enabled": True}}
+            raw["feedback"] = {
+                "enabled": True,
+                "store_path": str(store_path),
+            }
+            raw["models"]["qwen"]["capability_evidence"] = evidence.name
+
+        self._rewrite_config(mutate)
+        router = _onedev_router(self.fixture)
+        comment_calls = []
+
+        def comment_handler(request, timeout=None):
+            comment_calls.append(request)
+            return FakeResponse(json.dumps(901).encode("utf-8"))
+
+        router.add("POST", "/pull-request-comments", comment_handler)
+        seen = []
+
+        def factory(request):
+            seen.append(request)
+            if len(seen) == 1:
+                return _llm_payload(
+                    json.dumps(
+                        {
+                            "name": "get_file_content",
+                            "arguments": {
+                                "side": "new",
+                                "path": "app.py",
+                                "start_line": 1,
+                                "end_line": 1,
+                            },
+                        }
+                    )
+                )
+            return _llm_payload()
+
+        adapters, llm_calls, _ = self._adapters(router, factory)
+        code, out, err = self._run_cli(self._base_args(), adapters)
+        self.assertEqual(code, 0, err)
+        self.assertIn("status: COMPLETED", out)
+        self.assertIn("published: false", out)
+        self.assertIn("source_evidence:", out)
+        self.assertIn(self.fixture.source, out)
+        self.assertEqual(len(llm_calls), 2)
+        self.assertEqual(comment_calls, [])
+        self.assertIn(
+            "feedback_registration: skipped:not-published", out
+        )
+        self.assertFalse(store_path.exists())
+        self.assertFalse(
+            Path(str(store_path) + "-wal").exists()
+        )
+
+    def test_dry_run_does_not_migrate_existing_feedback_store(self):
+        # Regression (#101 review): dry-run opened the feedback
+        # store, migrating an old-schema SQLite file in a run that
+        # must perform zero writes.  The file must stay byte-identical.
+        store_path = Path(self._tmpdir.name) / "feedback.sqlite3"
+        conn = sqlite3.connect(str(store_path))
+        try:
+            conn.execute("CREATE TABLE legacy_marker (value TEXT)")
+            conn.execute(
+                "INSERT INTO legacy_marker VALUES ('v1')"
+            )
+            conn.execute("PRAGMA user_version=1")
+            conn.commit()
+        finally:
+            conn.close()
+        before = store_path.read_bytes()
+        siblings_before = sorted(
+            entry.name
+            for entry in Path(self._tmpdir.name).iterdir()
+        )
+
+        def mutate(raw):
+            raw["feedback"] = {
+                "enabled": True,
+                "store_path": str(store_path),
+            }
+
+        self._rewrite_config(mutate)
+        router = _onedev_router(self.fixture)
+        adapters, llm_calls, _ = self._adapters(
+            router, lambda request: _llm_payload()
+        )
+        code, out, err = self._run_cli(self._base_args(), adapters)
+        self.assertEqual(code, 0, err)
+        self.assertIn("published: false", out)
+        self.assertIn(
+            "feedback_registration: skipped:not-published", out
+        )
+        self.assertEqual(store_path.read_bytes(), before)
+        self.assertEqual(
+            sorted(
+                entry.name
+                for entry in Path(self._tmpdir.name).iterdir()
+            ),
+            siblings_before,
+        )
+        conn = sqlite3.connect(str(store_path))
+        try:
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
+        finally:
+            conn.close()
+        self.assertEqual(version, 1)
+
+    def test_relative_config_publish_and_feedback_cli_share_store(self):
+        # Regression (#101 review): --config conf/config.json with
+        # the default feedback store double-joined to
+        # conf/conf/feedback.sqlite3.  A published review must
+        # register into conf/feedback.sqlite3, and the feedback CLI
+        # given the same relative config must read that same DB.
+        root = Path(self._tmpdir.name)
+        conf = root / "conf"
+        conf.mkdir()
+        relative_config = conf / "config.json"
+        _write_config(relative_config)
+        router = _onedev_router(self.fixture)
+        adapters, llm_calls, _ = self._adapters(
+            router, lambda request: _llm_payload()
+        )
+        args = [
+            "review",
+            "--project",
+            "group/name",
+            "--pr-number",
+            "128",
+            "--repo",
+            str(self.fixture.repo),
+            "--config",
+            "conf/config.json",
+            "--model",
+            "qwen",
+            "--publish",
+        ]
+        old_cwd = os.getcwd()
+        os.chdir(str(root))
+        try:
+            code, out, err = self._run_cli(args, adapters)
+            self.assertEqual(code, 0, err)
+            self.assertIn("published: true", out)
+            self.assertIn("feedback_registration: registered", out)
+            self.assertTrue((conf / "feedback.sqlite3").is_file())
+            self.assertFalse((conf / "conf").exists())
+            stats_out, stats_err = io.StringIO(), io.StringIO()
+            with redirect_stdout(stats_out), redirect_stderr(stats_err):
+                stats_code = main(
+                    [
+                        "feedback",
+                        "stats",
+                        "--config",
+                        "conf/config.json",
+                    ]
+                )
+            self.assertEqual(stats_code, 0, stats_err.getvalue())
+            stats = json.loads(stats_out.getvalue())
+            self.assertEqual(stats["review_runs"], 1)
+        finally:
+            os.chdir(old_cwd)
 
     def test_publish_exactly_one_attributed_comment(self):
         router = _onedev_router(self.fixture)

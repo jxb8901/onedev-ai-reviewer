@@ -50,6 +50,17 @@ gateway behaviour is claimed from synthetic tests.
   INCOMPLETE/UNDETERMINED with zero writes. Freshness, publication,
   telemetry and canonical feedback identity are preserved, with
   source refs bound into finding identity only when present.
+- Feedback/SQLite is likewise enabled by default in V0.3
+  (explicit `feedback.enabled: false` opts out; allowlist and
+  verified-contract gates unchanged). The store defaults to
+  `feedback.sqlite3` beside the trusted config file, normalized
+  to an absolute path at load time -- including a relative
+  `conf/config.json` (never `conf/conf/`) and a bare cwd
+  `config.json` (beside it, not the home data directory) -- and
+  relative `store_path` values resolve the same way, so the
+  review path and `oar feedback` always open the same store.
+  A dry-run/unpublished run does not open, create or migrate
+  the store (`skipped:not-published`).
 - Matching [delta acceptance guide](docs/acceptance/0.3.0.dev5.md).
   This is not formal 0.3.0.
 

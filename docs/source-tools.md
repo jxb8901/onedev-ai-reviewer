@@ -24,6 +24,9 @@ file-diff convenience tool is deferred and is not a release gate.
   `none`, or enabled-but-unavailable source evidence
   (no/mismatched immutable context, synthetic mock mode,
   unverified capability), fail closed with no silent fallback.
+  The live wiring constructs the Git client's `CommitIdentity`
+  for the immutable source context (the diagnostics identity
+  type is a different class and is rejected).
 - Flow: the complete verified diff, mandatory instructions and
   skills are supplied first. Skill tools and source tools are then
   offered through the existing #54/#55 controller in one registry

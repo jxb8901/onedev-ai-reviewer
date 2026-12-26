@@ -117,9 +117,9 @@ the same fields as `review.source_tools` (field-by-field over the
 config policy). It is enabled by default in V0.3. It requires a
 json/native protocol (capability-evidence default or explicit;
 live use also requires verified capability evidence); explicitly
-enabled with `none` is a hard profile error, default-on with no
-capability protocol stays single-shot with a diagnostic, and
-source tools are never silently dropped. See
+enabled with `none` is a hard profile error, and default-on with
+no capability protocol stays single-shot with a diagnostic
+(never silently dropped). See
 [source-tools.md](source-tools.md).
 
 CLI `--knowledge-root` / `--knowledge-mandatory` /
