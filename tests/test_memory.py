@@ -63,3 +63,54 @@ class MemoryTests(StoreTestCase):
             conn.execute("PRAGMA user_version=%d" % version)
             self.assertEqual(self.read(), ())
             self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], version)
+
+    def test_explicit_history_scope(self):
+        self.assertEqual(self.read(pr_number=9, authorized_prs=(7,))[0].pr_number, 7)
+        self.assertEqual(self.read(pr_number=9, authorized_prs=(8,)), ())
+        self.assertEqual(self.read(pr_number=9, authorized_prs=()), ())
+        self.assertEqual(self.read(project="other", authorized_prs=(7,)), ())
+        with self.assertRaises(ValueError):
+            self.read(authorized_prs=(True,))
+
+    def test_paging_and_omission(self):
+        from oar.memory import query
+        def page():
+            return query(self.path, server=SERVER, project=PROJECT, pr_number=7,
+                         path="app.py", rule="GEN-001", actors=("11",), now=self.now)
+
+        def add(n, start):
+            self.store._conn.executemany(
+                "INSERT INTO findings VALUES (?, ?, ?, ?)",
+                [(self.run_id, "!%04d" % i, '{"path":"other"}', "unused")
+                 for i in range(start, start + n)])
+        add(250, 0)
+        self.assertEqual(page().evidence[0].finding_id, self.finding_id)
+        self.assertEqual(page().omission, "")
+        add(800, 250)
+        self.assertEqual(page().omission, "finding-budget")
+        self.assertEqual(page().evidence, ())
+
+    def test_byte_budget(self):
+        self.store._conn.execute("UPDATE findings SET canonical_json=?", ("x" * 65537,))
+        self.assertEqual(self.read(), ())
+
+    def test_no_source_mutation(self):
+        from unittest.mock import patch
+
+        def tree():
+            return {p.name: p.read_bytes() for p in self.path.parent.iterdir()}
+        before = tree()
+        self.assertEqual(len(self.read()), 1)
+        self.assertEqual(before, tree())
+        self.store.close()
+        before = tree()
+        self.assertEqual(list(before), [self.path.name])
+        self.path.parent.chmod(0o500)
+        try:
+            self.assertEqual(len(self.read()), 1)
+            with patch("oar.memory.tempfile.TemporaryDirectory",
+                       side_effect=AssertionError("unexpected I/O")):
+                self.assertEqual(self.read(dry_run=True), ())
+            self.assertEqual(tree(), before)
+        finally:
+            self.path.parent.chmod(0o700)

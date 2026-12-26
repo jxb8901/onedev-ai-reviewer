@@ -1,12 +1,14 @@
 """Read-only bounded snapshots of canonical adjudications."""
 import json
-import sqlite3
+import stat
+import tempfile
 from contextlib import closing
 from datetime import timedelta
 from pathlib import Path
 from typing import NamedTuple, Tuple
 
-from .feedback_store import FeedbackStore, SCHEMA_VERSION, _now_iso
+from .feedback_store import SCHEMA_VERSION, _now_iso, sqlite3
+from .feedback import FeedbackEvent, FeedbackLedger, ParsedFeedback
 
 
 class Evidence(NamedTuple):
@@ -23,74 +25,155 @@ class Evidence(NamedTuple):
     event_ids: Tuple[str, ...]
 
 
-class _Reader:
-    """Share #81 derivation without opening a writable FeedbackStore."""
-    get_run = FeedbackStore.get_run
-    _active_events = FeedbackStore._active_events
-    state_for = FeedbackStore.state_for
-
-    def __init__(self, conn):
-        self._conn = conn
+class Page(NamedTuple):
+    evidence: Tuple[Evidence, ...]
+    omission: str = ""
 
 
-def snapshot(database, *, server, project, pr_number, path, rule, actors,
-             now, days=90, limit=10):
-    """Return immutable evidence for one trusted scope and current allowlist."""
+def _identity(path):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError("unsafe store")
+    return (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, info.st_size)
+
+
+def _copy(db, target):
+    # Never open the live database through SQLite. A WAL reader can create
+    # sidecars or update shared memory even when the main file is read-only.
+    paths = [Path(str(db) + tail) for tail in ("", "-wal", "-journal")]
+    before = [_identity(p) for p in paths]
+    if not before[0] or before[2]:
+        return "unavailable"
+    if sum(item[-1] for item in before if item) > 64 * 1024 * 1024:
+        return "store-budget"
+    for path, info in zip(paths, before):
+        if info is None:
+            continue
+        dest = target if path == db else Path(str(target) + "-wal")
+        with path.open("rb") as src, dest.open("xb") as dst:
+            left = info[-1]
+            while left:
+                block = src.read(min(65536, left))
+                if not block:
+                    return "changed"
+                dst.write(block)
+                left -= len(block)
+    if before != [_identity(p) for p in paths]:
+        return "changed"
+    return ""
+
+
+_EVENTS = """
+    SELECT e.event_id, e.author_id, e.kind, e.severity, e.source, e.server,
+           e.project, e.pr_number
+      FROM feedback_events e JOIN comment_transitions t ON e.event_id=t.event_id
+     WHERE e.run_id=? AND e.finding_id=? AND t.state='valid'
+       AND t.id=(SELECT MAX(x.id) FROM comment_transitions x
+                  WHERE x.source=e.source AND x.server=e.server
+                    AND x.project=e.project AND x.pr_number=e.pr_number
+                    AND x.comment_id=e.comment_id)
+     ORDER BY t.id LIMIT 101
+"""
+
+
+def _scan(conn, server, project, prs, path, rule, actors, now, days, limit):
+    conn.execute("PRAGMA temp_store=MEMORY")
+    conn.execute("PRAGMA query_only=ON")
+    work = [5000]
+
+    def exhausted():
+        work[0] -= 1
+        return work[0] <= 0
+
+    conn.set_progress_handler(exhausted, 1000)
+    conn.execute("BEGIN")
+    if conn.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
+        return Page((), "schema")
+    rows = conn.execute("""
+        SELECT r.run_id, r.registered_at, r.pr_number, f.finding_id, f.digest,
+               length(CAST(f.canonical_json AS BLOB)), f.rowid
+          FROM review_runs r JOIN findings f ON r.run_id=f.run_id
+         WHERE r.server=? AND r.project=? AND r.pr_number IN ({})
+           AND r.registered_at BETWEEN ? AND ?
+           AND r.publication_outcome IN ('summary_only', 'complete', 'published')
+         ORDER BY r.registered_at DESC, r.run_id, f.finding_id LIMIT 1025
+    """.format(",".join("?" for _ in prs)),
+        (server, project) + prs + (_now_iso(now - timedelta(days=days)), _now_iso(now)))
+    result = []
+    remaining = 2 * 1024 * 1024
+    scanned = event_count = 0
+    while True:
+        batch = rows.fetchmany(32)
+        if not batch:
+            return Page(tuple(result))
+        for run, registered, pr, fid, digest, size, rowid in batch:
+            scanned += 1
+            remaining -= size
+            if scanned > 1024 or size > 65536 or remaining < 0:
+                return Page(tuple(result), "finding-budget")
+            raw = conn.execute("SELECT canonical_json FROM findings WHERE rowid=?",
+                               (rowid,)).fetchone()[0]
+            finding = json.loads(raw)
+            if finding["path"] != path or rule not in finding["rule_ids"]:
+                continue
+            events = []
+            for eid, actor, kind, severity, source, srv, proj, number in conn.execute(
+                    _EVENTS, (run, fid)):
+                event_count += 1
+                remaining -= sum(len(v.encode("utf-8")) for v in
+                                 (eid, actor, kind, severity, source, srv, proj))
+                if len(events) >= 100 or event_count > 500 or remaining < 0:
+                    return Page(tuple(result), "event-budget")
+                if (actor not in actors or source != "onedev"
+                        or (srv, proj, number) != (server, project, pr)):
+                    events = []
+                    break
+                events.append(FeedbackEvent(ParsedFeedback(run, fid, kind, severity),
+                                            actor, eid))
+            state = FeedbackLedger.adjudicate(events)
+            if state.status in ("confirmed", "false-positive"):
+                result.append(Evidence(server, project, pr, run, fid, digest,
+                                       path, rule, state.status, registered,
+                                       tuple(e.comment_id for e in events)))
+                if len(result) == limit:
+                    return Page(tuple(result), "limit")
+
+
+def query(database, *, server, project, pr_number, path, rule, actors,
+          now, days=90, limit=10, authorized_prs=None, dry_run=False):
+    """Trusted project-specific PR scope replaces the exact PR default."""
+    prs = (pr_number,) if authorized_prs is None else authorized_prs
     if (any(not isinstance(x, str) or not x or len(x) > 1024
             for x in (server, project, path, rule))
             or type(pr_number) is not int or pr_number <= 0
+            or not isinstance(prs, tuple) or len(prs) > 64
+            or any(type(p) is not int or not 0 < p < 2**63 for p in prs)
             or type(limit) is not int or not 1 <= limit <= 50
             or type(days) is not int or not 1 <= days <= 365
             or not isinstance(actors, (list, tuple, frozenset))
             or not actors or any(not isinstance(a, str) or not a.isdigit()
                                  for a in actors)):
         raise ValueError("invalid memory scope or budget")
+    if dry_run or not prs or sqlite3 is None:
+        return Page((), "disabled")
     db = Path(database)
-    if not db.is_absolute() or db.is_symlink() or not db.is_file():
-        return ()
-    with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True,
-                                 timeout=0.1)) as conn:
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA query_only=ON")
-        budget = [5000]
+    if not db.is_absolute() or not db.is_file():
+        return Page((), "unavailable")
+    try:
+        with tempfile.TemporaryDirectory(prefix="oar-memory-") as folder:
+            copy = Path(folder) / "snapshot"
+            reason = _copy(db, copy)
+            if reason:
+                return Page((), reason)
+            with closing(sqlite3.connect(str(copy), timeout=0.1)) as conn:
+                return _scan(conn, server, project, prs, path, rule, actors,
+                             now, days, limit)
+    except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, RecursionError):
+        return Page((), "unavailable")
 
-        def exhausted():
-            budget[0] -= 1
-            return budget[0] <= 0
 
-        conn.set_progress_handler(exhausted, 1000)
-        conn.execute("BEGIN")
-        if conn.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
-            return ()
-        reader = _Reader(conn)
-        rows = conn.execute("""
-            SELECT r.run_id, r.registered_at, f.finding_id, f.digest,
-                   f.canonical_json
-              FROM review_runs r JOIN findings f ON r.run_id=f.run_id
-             WHERE r.server=? AND r.project=? AND r.pr_number=?
-               AND r.registered_at BETWEEN ? AND ?
-               AND r.publication_outcome IN ('summary_only', 'complete', 'published')
-             ORDER BY r.registered_at DESC, r.run_id, f.finding_id LIMIT 200
-        """, (server, project, pr_number, _now_iso(now - timedelta(days=days)),
-              _now_iso(now)))
-        result = []
-        for row in rows:
-            finding = json.loads(row["canonical_json"])
-            if finding["path"] != path or rule not in finding["rule_ids"]:
-                continue
-            run, fid = row["run_id"], row["finding_id"]
-            events = [e for e in reader._active_events(run) if e["finding_id"] == fid]
-            if not events or len(events) > 100 or any(
-                    e["author_id"] not in actors or e["source"] != "onedev"
-                    or (e["server"], e["project"], e["pr_number"]) !=
-                    (server, project, pr_number) for e in events):
-                continue
-            state = reader.state_for(run, fid)
-            if state.status in ("confirmed", "false-positive"):
-                result.append(Evidence(server, project, pr_number, run, fid,
-                                       row["digest"], path, rule, state.status,
-                                       row["registered_at"],
-                                       tuple(e["event_id"] for e in events)))
-                if len(result) == limit:
-                    break
-        return tuple(result)
+def snapshot(database, **kwargs):
+    return query(database, **kwargs).evidence
