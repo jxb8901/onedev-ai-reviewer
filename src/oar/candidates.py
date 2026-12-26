@@ -7,31 +7,27 @@ from .feedback_store import FeedbackStoreError, _now_iso, sqlite3
 from .memory import _EVENTS
 
 
-_HISTORY = """
-    CREATE TABLE IF NOT EXISTS candidate_history_v1 (
-        sequence INTEGER PRIMARY KEY,
-        candidate_id TEXT NOT NULL,
-        run_id TEXT NOT NULL,
-        finding_id TEXT NOT NULL,
-        rule_id TEXT NOT NULL,
-        decision TEXT NOT NULL,
-        event_ids TEXT NOT NULL,
-        risk TEXT NOT NULL,
-        observed_at TEXT NOT NULL,
-        FOREIGN KEY (run_id, finding_id)
-            REFERENCES findings(run_id, finding_id) ON DELETE CASCADE
-    )
-"""
+def collect(store, **scope):
+    """Reconcile one target using the trusted current allowlist."""
+    return _observe(store, write=True, **scope)
 
 
-def collect(store, *, server, project, pr_number, run_id, finding_id, rule, actors):
+def current_eligible(store, **scope):
+    """Only an exact match with current canonical evidence can qualify."""
+    try:
+        return _observe(store, write=False, **scope)
+    except (FeedbackStoreError, ValueError):
+        return False
+
+
+def _observe(store, *, write, server, project, pr_number, run_id, finding_id, rule, actors):
     """Reconcile one target. Caller must supply trusted current allowlist."""
     server = normalize_server_id(server)
     if not server or not project or type(pr_number) is not int or pr_number <= 0:
         raise ValueError("invalid candidate scope")
     conn = store._conn
     try:
-        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
         row = conn.execute("""
             SELECT f.canonical_json FROM findings f
             JOIN review_runs r ON r.run_id=f.run_id
@@ -55,18 +51,19 @@ def collect(store, *, server, project, pr_number, run_id, finding_id, rule, acto
         decision = FeedbackLedger.adjudicate(events).status
         key = hashlib.sha256(json.dumps([server, project, pr_number, run_id,
                                          finding_id, rule]).encode("utf-8")).hexdigest()
-        conn.execute(_HISTORY)
-        conn.execute("CREATE INDEX IF NOT EXISTS candidate_v1_lookup "
-                     "ON candidate_history_v1(candidate_id, sequence)")
         prior = conn.execute("SELECT decision,event_ids FROM candidate_history_v1 "
                              "WHERE candidate_id=? ORDER BY sequence DESC LIMIT 1",
                              (key,)).fetchone()
-        if decision not in ("confirmed", "false-positive", "accepted-risk", "partial"):
+        eligible = decision in ("confirmed", "false-positive", "accepted-risk", "partial")
+        ids = json.dumps([event.comment_id for event in events])
+        if not write:
+            conn.rollback()
+            return eligible and prior is not None and tuple(prior) == (decision, ids)
+        if not eligible:
             if prior is None:
                 conn.rollback()
                 return "ineligible"
             decision = "withdrawn:" + decision
-        ids = json.dumps([event.comment_id for event in events])
         if prior and tuple(prior) == (decision, ids):
             conn.rollback()
             return "unchanged"

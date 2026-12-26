@@ -65,3 +65,32 @@ class AnalyticsTests(StoreTestCase):
         self.assertEqual(result["coverage"]["value"], 5 / 6)
         self.assertEqual(result["severity_accuracy"]["value"], 1)
         self.assertIsNone(result["known_defect_recall"])
+
+    def test_real_severity_unmapped(self):
+        self.ingest([self.comment(1, 11, "severity P1\nReason: synthetic")])
+        result = quality_page(self.cfg, SERVER, PROJECT)["page_metrics"]
+        self.assertEqual(result["severity_incomparable"], 1)
+        self.assertEqual(result["severity_reason"], "unmapped-scale")
+        self.assertEqual(result["severity_accuracy"]["denominator"], 0)
+        self.assertIsNone(result["severity_accuracy"]["value"])
+
+    def test_one_run_two_pages(self):
+        from oar.feedback_store import register_report_run
+        from oar.telemetry import TelemetrySnapshot
+        from oar.reviewer import Finding
+        from test_feedback_store import FINDING
+        second = Finding(id="F2", path="other.py", line=2, message="synthetic",
+                         evidence="synthetic", severity="minor")
+        report = make_report(run_id="metrics", findings=(FINDING, second),
+                             duration_ms=45, telemetry=TelemetrySnapshot(
+                                 llm_calls=2, reported_complete=True, reported_total_tokens=123))
+        self.assertEqual(register_report_run(self.store, report), "registered")
+        pages = [quality_page(self.cfg, SERVER, PROJECT, limit=1, offset=i)["page_metrics"]
+                 for i in range(3)]
+        self.assertEqual([p["tokens"] for p in pages if p["tokens"] is not None], [123])
+        self.assertEqual(sum(p["latency_samples"] for p in pages), 1)
+        total = quality_page(self.cfg, SERVER, PROJECT)["page_metrics"]
+        self.assertEqual(total["latency_ms"], 45)
+        self.assertEqual(total["attributed_runs"], 2)
+        self.assertEqual(total["token_samples"], 1)
+        self.assertIsNone(total["cost"])

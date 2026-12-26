@@ -20,7 +20,17 @@ denominator. Partial does not establish a binary verdict. Severity accuracy
 requires a matching-scale original P0–P3 and an explicit active severity,
 excluding conflicts and false positives. Legacy critical/major/minor/info
 labels have no approved conversion and are excluded. Empty denominators
-give null. No labeled defect corpus or per-run tokens, latency or cost
-is present in v2, so those fields remain null. Model request and response,
+give null. The severity_incomparable count and severity_reason explain missing
+comparisons. Recall without labels and cost without pricing remain null.
+
+The versioned run_metrics_v1 extension stores only complete reported
+token totals and review duration in milliseconds at first registration.
+It follows the owning run on prune. Legacy and incomplete observations
+are unknown. Page and group totals sum known values only and include
+separate sample counts. Each run contributes once on the page holding
+its first finding in sort order, even when split across pages. Runs with
+no findings do not participate. These are never project-wide totals.
+See memory.md for the extension backup and rollback contract.
+ Model request and response,
 profile and knowledge revision are grouped separately by local SHA-256
 fingerprints. Fingerprints are linkable and must stay private.

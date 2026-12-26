@@ -87,8 +87,20 @@ class MemoryTests(StoreTestCase):
         self.assertEqual(page().evidence[0].finding_id, self.finding_id)
         self.assertEqual(page().omission, "")
         add(800, 250)
-        self.assertEqual(page().omission, "finding-budget")
-        self.assertEqual(page().evidence, ())
+        self.assertEqual(page().omission, "")
+        self.assertEqual(page().evidence[0].finding_id, self.finding_id)
+        self.store._conn.execute("UPDATE findings SET canonical_json=? WHERE finding_id=?",
+                                 ("x" * 65537, self.finding_id))
+        self.assertEqual(page().omission, "filter-budget")
+
+    def test_store_copy_ceiling(self):
+        from oar.memory import _copy
+        db = self.path.with_name("oversize")
+        with db.open("wb") as stream:
+            stream.truncate(64 * 1024 * 1024 + 1)
+        dest = db.with_name("unused")
+        self.assertEqual(_copy(db, dest), "store-budget")
+        self.assertFalse(dest.exists())
 
     def test_byte_budget(self):
         self.store._conn.execute("UPDATE findings SET canonical_json=?", ("x" * 65537,))

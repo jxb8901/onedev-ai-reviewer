@@ -54,3 +54,46 @@ class CandidateTests(StoreTestCase):
         self.assertEqual(self.history(), ["confirmed"])
         self.assertEqual(list(root.iterdir()), [sentinel])
         self.assertEqual(sentinel.read_text(), "original")
+
+    def test_current_eligibility_without_collection(self):
+        from oar.candidates import current_eligible
+        scope = dict(server=SERVER, project=PROJECT, pr_number=7, run_id=self.run_id,
+                     finding_id=self.finding_id, rule="GEN-001", actors=("11",))
+        self.assertFalse(current_eligible(self.store, **scope))
+        self.reconcile()
+        self.assertTrue(current_eligible(self.store, **scope))
+        self.assertFalse(current_eligible(self.store, **dict(scope, actors=())))
+        self.assertFalse(current_eligible(self.store, **dict(scope, project="other")))
+        self.ingest([self.comment(1, 11, "confirmed"),
+                     self.comment(2, 11, "revoked\nReason: obsolete")])
+        self.assertFalse(current_eligible(self.store, **scope))
+        self.ingest([])
+        self.assertFalse(current_eligible(self.store, **scope))
+        self.assertEqual(self.history(), ["confirmed"])
+
+    def test_v2_upgrade_restore_and_unknown_version(self):
+        import shutil
+        from oar.feedback_store import FeedbackStore, FeedbackStoreError
+        conn = self.store._conn
+        for name in ("candidate_history", "run_metrics", "memory_audit"):
+            conn.execute("DROP TABLE " + name + "_v1")
+        conn.execute("DELETE FROM meta WHERE key LIKE 'extension.%'")
+        self.store.close()
+        backup = self.path.with_name("backup")
+        shutil.copyfile(str(self.path), str(backup))
+        with FeedbackStore(self.path) as upgraded:
+            self.assertEqual(upgraded._conn.execute("PRAGMA user_version").fetchone()[0], 2)
+            self.assertEqual(upgraded._conn.execute(
+                "SELECT value FROM meta WHERE key='extension.candidate_history'").fetchone()[0], "1")
+            self.assertEqual(upgraded._conn.execute("PRAGMA foreign_key_check").fetchall(), [])
+            upgraded._conn.execute("UPDATE meta SET value='99' WHERE key='extension.candidate_history'")
+        with self.assertRaises(FeedbackStoreError):
+            FeedbackStore(self.path)
+        import sqlite3
+        restored = self.path.with_name("restored")
+        shutil.copyfile(str(backup), str(restored))
+        with sqlite3.connect(str(restored)) as legacy:
+            self.assertEqual(legacy.execute("SELECT COUNT(*) FROM feedback_events").fetchone()[0], 1)
+            self.assertIsNone(legacy.execute(
+                "SELECT name FROM sqlite_master WHERE name='candidate_history_v1'").fetchone())
+        legacy.close()

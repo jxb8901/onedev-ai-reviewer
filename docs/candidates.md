@@ -11,8 +11,15 @@ is explicit. It does not observe changes between invocations. Never infer
 current approval from a stored observation. Future consumers must recheck
 current scope, authorization, source events and knowledge revision.
 
-The optional candidate_history_v1 table is created transactionally on
-first eligible collection. It references the original finding and run
+Always call candidates.current_eligible with current trusted scope and
+allowlist before consuming any observation. A read transaction checks
+source identity, rule, current adjudication and exact event IDs against
+the last observation. Withdrawal, deleted evidence or permission loss
+invalidates use immediately, without requiring another collect command.
+
+Opening the #81 store upgrades additive projections atomically under
+meta extension.candidate_history version 1. Unknown versions fail closed.
+Canonical user_version stays 2. See memory.md for rollback. It references the original finding and run
 (including immutable SHAs, model binding and knowledge attribution).
 It stores rule, event references, disposition, risk and observation time,
 without copying text. The latest sequence per candidate is its last
@@ -22,6 +29,6 @@ No model call, evaluation, publication or changes to active skill roots.
 
 The existing SQLite size limit applies. Explicit #81 retention pruning
 cascades with source findings, including their withdrawal history. Back up
-before collection. Older v2 clients ignore this additive table. Stop
+before opening the new binary. Older v2 clients ignore this additive table. Stop
 collection to roll back behavior. Restore the matching private backup
 to roll back storage, reconciling later source events separately.

@@ -10,8 +10,8 @@ Only active OneDev confirmed and false-positive adjudications are returned.
 The immutable page carries original IDs, digest and ordered active event IDs,
 without text. Read page.omission even when results are nonempty. A limit
 means the result cap was reached, not proof of further matches. Process
-32 rows at a time in registration time descending and run/finding ID order,
-at most 1024 findings, 64 KiB per finding and 2 MiB total JSON and selected
+32 relevant rows at a time in registration time descending and run/finding ID order,
+at most 1024 matched findings, 64 KiB per finding and 2 MiB total JSON and selected
 event strings. Fetch only matching finding events in transition order,
 up to 100 per finding and 500 overall. Never adjudicate a partial history.
 SQLite work is capped at approximately five million VM instructions.
@@ -25,6 +25,13 @@ unavailable SQLite or read failure omits memory. This assumes a trusted
 local filesystem with reliable change timestamps. Temporary copies contain
 sensitive data and are cleaned on normal exit. Protect and clear abandoned
 temporary directories after process crashes. Do not use these as backups.
+
+The combined 64 MiB file budget matches the default ledger ceiling but
+is lower than the optional 1 GiB configured maximum. Larger stores report
+store-budget without creating a copy. Event existence and exact path/rule
+matching precede the result limit, without requiring SQLite JSON1. The
+2 MiB budget includes filter input and repeated matched JSON materialization.
+Exhaustion returns filter-budget and no partial ranking.
 
 No schema change. Missing and incompatible stores yield no evidence. Stop
 writers and take a private verified SQLite backup before #81 opens and
@@ -53,3 +60,22 @@ the existing prompt limits, eight records or 2 KiB. No extra model call.
 Knowledge attribution includes a digest of the ordered evidence in the
 memory item name and bounded omission codes in knowledge_skipped.
 No eligible rule means no lookup. Dry runs never read history.
+
+### Protected attribution
+
+Dynamic tool protocols and source tools reserve the entire remaining budget
+and omit memory before lookup. For published runs with memory configured,
+the owner-only #81 store records a memory_audit_v1 manifest atomically on
+first registration. Read manifest by consuming run_id locally only. It
+contains inclusion and omission flags, the UTC lookup time for queries,
+and ordered source run/finding IDs, finding digest, status and event IDs
+when selected. The memory item suffix is SHA-256 of the UTF-8 Python
+json.dumps of refs using default separators. Never publish the manifest.
+History withdrawal does not change a past observation. Retention follows
+the consuming run via cascade, even after earlier source evidence expires.
+Registration failures are reported separately and leave no durable audit.
+
+Additive projections use independent extension.* version keys in meta.
+Back up the stopped ledger before opening with this version. Unknown
+versions fail closed. Legacy v2 clients ignore extensions. Restore the
+matching backup and binary for a complete storage rollback.
