@@ -4,6 +4,27 @@ All notable changes to OneDev AI Reviewer (OAR) are documented here.
 Public entries describe synthetic/mock capabilities only; live OneDev and
 gateway contracts remain unverified until internal probes succeed.
 
+## [0.3.0-rc1] — V0.3.0 release candidate 1
+
+Issues #89/#90 (parent epic #85; related #40): identity-only RC
+allocation on the integrated `0.3.0.dev6` delivery (#86 immutable
+source context, #80 stable finding/feedback identity, #87 bounded
+source tools, #81 authorized feedback collection/SQLite, #88
+source-aware review with default-on source tools/feedback and
+capability-default tool protocol, #89 integrated regression),
+after the accepted V0.2.0 baseline. No runtime behaviour change
+from dev6. This is an RC for #90 human acceptance, **not** formal
+0.3.0 or GA; only explicit human approval under #90 authorizes
+formal release, and any fix after acceptance starts uses a fresh
+rc2/rcN version and package (RC1 is immutable). Historical
+acceptance documents (dev1–dev6 and earlier) are preserved
+unchanged. No live OneDev, API or gateway behaviour is claimed
+from synthetic tests, and no normal CI artifact is an operator
+package; the operator package is built with `--acceptance` from
+the merged delivered clean commit and retained with its checksum
+and the [RC1 cumulative acceptance guide](docs/acceptance/0.3.0-rc1.md)
+(checklist PENDING).
+
 ## [0.3.0.dev6] — V0.3.0 development delta 6 (integrated regression)
 
 Issue #89 (parent epic #85; related #40): integrated regression and

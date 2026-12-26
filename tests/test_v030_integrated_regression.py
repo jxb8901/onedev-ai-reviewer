@@ -1,4 +1,4 @@
-"""Issue #89 V0.3.0 integrated regression (0.3.0.dev6, not RC1).
+"""Issue #89 V0.3.0 integrated regression (0.3.0-rc1).
 
 Synthetic only. Combines the merged dev1-dev5 pieces end to end:
 delivery identity with historical guides preserved, CLI source+skill
@@ -67,38 +67,37 @@ def _sha256(path):
 
 
 class DeliveryIdentityTests(unittest.TestCase):
-    def test_dev6_identity_and_historical_guides_preserved(self):
+    def test_rc1_identity_and_historical_guides_preserved(self):
         version = (REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip()
-        self.assertEqual(version, "0.3.0.dev6")
+        self.assertEqual(version, "0.3.0-rc1")
         self.assertEqual(version, oar.__version__)
         readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
-        self.assertIn("`0.3.0.dev6`", readme)
-        self.assertIn("not** RC1", readme)
+        self.assertIn("`0.3.0-rc1`", readme)
+        self.assertIn("#90 human acceptance pending", readme)
         changelog = (REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
         for prior in (
             "0.3.0.dev1", "0.3.0.dev2", "0.3.0.dev3",
-            "0.3.0.dev4", "0.3.0.dev5", "0.3.0.dev6",
+            "0.3.0.dev4", "0.3.0.dev5", "0.3.0.dev6", "0.3.0-rc1",
             "0.2.0-rc1", "0.2.0-rc2",
         ):
             self.assertIn("## [{0}]".format(prior), changelog)
-        guide_path = REPO_ROOT / "docs" / "acceptance" / "0.3.0.dev6.md"
+        guide_path = REPO_ROOT / "docs" / "acceptance" / "0.3.0-rc1.md"
         guide = guide_path.read_text(encoding="utf-8")
         # Exact fields the strict --acceptance builder requires.
         self.assertTrue(
-            guide.startswith("# OAR 0.3.0.dev6 Manual Acceptance\n")
+            guide.startswith("# OAR 0.3.0-rc1 Manual Acceptance\n")
         )
-        self.assertIn("Version: 0.3.0.dev6", guide)
+        self.assertIn("Version: 0.3.0-rc1", guide)
         self.assertIn("## Acceptance checklist", guide)
         self.assertIn("## Sign-off", guide)
         self.assertIn("| ID |", guide)
         self.assertIn("| PENDING |", guide)
         self.assertNotIn("| PASS |", guide)
-        # Cumulative matrix dev1-dev6 plus RC1 entry criteria; this
-        # delta explicitly does not allocate RC1 or authorize GA.
+        # Cumulative matrix dev1-dev6; RC1 does not authorize GA.
         for delta in ("dev1", "dev2", "dev3", "dev4", "dev5", "dev6"):
             self.assertIn("0.3.0." + delta, guide)
-        self.assertIn("RC1 entry criteria", guide)
-        self.assertIn("not RC1", guide)
+        self.assertIn("cumulative", guide.lower())
+        self.assertIn("not formal 0.3.0", guide)
         # Reconciled onto final dev5: default-on wording, with the
         # degrade-vs-explicit-fail-closed distinction, and no stale
         # opt-in/default-off description of source tools/feedback.
@@ -113,7 +112,7 @@ class DeliveryIdentityTests(unittest.TestCase):
         # Historical guides remain present and unreset.
         for prior in (
             "0.3.0.dev1", "0.3.0.dev2", "0.3.0.dev3",
-            "0.3.0.dev4", "0.3.0.dev5",
+            "0.3.0.dev4", "0.3.0.dev5", "0.3.0.dev6",
             "0.2.0.dev12", "0.2.0-rc1", "0.2.0-rc2",
         ):
             path = REPO_ROOT / "docs" / "acceptance" / (prior + ".md")
@@ -125,6 +124,7 @@ class DeliveryIdentityTests(unittest.TestCase):
         index = (REPO_ROOT / "docs" / "acceptance.md").read_text(
             encoding="utf-8"
         )
+        self.assertIn("acceptance/0.3.0-rc1.md", index)
         self.assertIn("acceptance/0.3.0.dev6.md", index)
         self.assertIn("acceptance/0.3.0.dev5.md", index)
 
