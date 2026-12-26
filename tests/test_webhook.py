@@ -61,3 +61,68 @@ class HintTests(unittest.TestCase):
             return True
         self.sync.side_effect = during_sync
         self.assertEqual(self.send(), "synced")
+
+
+class RouteTests(unittest.TestCase):
+    def test_authoritative_read_and_restart(self):
+        import os
+        import io
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from oar.webhook import with_hook
+        from test_feedback_store import (FeedbackStore, make_record, row,
+                                         SERVER, PROJECT, base_config)
+        key = "synthetic" * 5
+        settings = dict(project=PROJECT, origin="https://example.invalid")
+        client = Mock()
+        client.read_server_version.return_value = "16.5.8"
+        client.get_project_id.return_value = 9
+        client.find_pull_request_by_number.return_value = {"id": 70}
+        record = make_record()
+        fid = record.findings[0].finding_id
+        text = "/oar-feedback {} {} confirmed".format(record.run_id, fid)
+        raw = json.dumps(dict(server=SERVER, project=PROJECT, pr=7,
+                              kind="edited", actor=22)).encode()
+        signature = hmac.new(key.encode(), raw, hashlib.sha256).hexdigest()
+
+        def send(app, sig=signature):
+            env = dict(REQUEST_METHOD="POST", PATH_INFO="/webhook", HTTP_HOST="example.invalid",
+                       REMOTE_ADDR="127.0.0.1", CONTENT_LENGTH=str(len(raw)),
+                       CONTENT_TYPE="application/json", HTTP_X_OAR_SIGNATURE=sig)
+            env["wsgi.input"] = io.BytesIO(raw)
+            out = []
+            app(env, lambda status, headers: out.append(status))
+            return out[0][:3]
+
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(
+                os.environ, OAR_ONEDEV_URL=SERVER, OAR_WEBHOOK_SECRET=key), patch(
+                    "oar.live_review.build_onedev_client", return_value=client):
+            config = Path(tmp) / "config.json"
+            contract = dict(server=SERVER, version="16.5.8")
+            config.write_text(json.dumps(base_config(allowlist={PROJECT: [11]},
+                                                     verified_contract=contract)))
+            hook = dict(contract, enabled=True, verified=True, project=PROJECT,
+                        format="flat-hmac-sha256-hex-v1", cli_config=str(config),
+                        prs=[7], ignored_actors=[99])
+            with self.assertRaises(ValueError):
+                with_hook(None, settings, dict(hook, verified=False))
+            app = with_hook(None, settings, hook)
+            db = Path(tmp) / "feedback.sqlite3"
+            with FeedbackStore(db) as store:
+                store.register_run(record)
+                self.assertEqual(send(app, "invalid"), "403")
+                client.read_server_version.assert_not_called()
+                client.get_pull_request_comments_page.return_value = [row(1, 22, text)]
+                self.assertEqual(send(app), "204")
+                self.assertEqual(store.state_for(record.run_id, fid).status, "unreviewed")
+                client.get_pull_request_comments_page.return_value = [row(2, 11, text)]
+                self.assertEqual(send(with_hook(None, settings, hook)), "204")
+                self.assertEqual(store.state_for(record.run_id, fid).status, "confirmed")
+                client.read_server_version.return_value = "wrong"
+                self.assertEqual(send(with_hook(None, settings, hook)), "503")
+                self.assertEqual(store.state_for(record.run_id, fid).status, "confirmed")
+                client.read_server_version.return_value = "16.5.8"
+                client.get_pull_request_comments_page.return_value = []
+                self.assertEqual(send(with_hook(None, settings, hook)), "204")
+                self.assertEqual(store.state_for(record.run_id, fid).status, "unreviewed")

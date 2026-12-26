@@ -1,22 +1,33 @@
-# Signed hint contract
+# Signed hints and #81 reconciliation
 
-No route, runtime dependency or production adapter is enabled. The test
-fixture is synthetic. Before wiring to the optional service verify the
-exact deployed server, signature bytes and header, delivery freshness,
-event mapping, actor IDs, bot exclusions and REST pagination. An adapter
-must be bound to one configured server, version and secret. Reject malformed
-and ambiguous headers at the proxy. Cap request time, rate and bytes there.
-Never derive a network destination from the body. No browser auth fallback.
+Disabled by default. No dependency on browser identity, OIDC or an upgrade.
+The operator must first verify the exact deployed OneDev version, project,
+delivery and permission contracts. This adapter supports **one synthetic
+wire profile only**, with no claim that OneDev implements it. If the
+deployed format, replay requirements or payload differ, keep it disabled.
+Do not translate unsigned payloads into trusted hints.
 
-HintGate accepts at most 8 KiB and checks signature before parsing. Only
-preconfigured zero-argument targets may run. A target must resolve current
-scope, perform bounded #81 REST synchronization and return True only after
-a successful commit. Never trust the hint as feedback. No review path.
+Under the approved restricted host settings, the optional webhook object
+requires enabled and verified true, format flat-hmac-sha256-hex-v1, exact
+HTTPS server, version, project, trusted cli_config, 1–64 positive prs and
+1–64 ignored_actors including bots and self. Require a separate protected
+OAR_WEBHOOK_SECRET of 32–512 bytes and the usual #81 service environment.
+Use independent least-privilege read credentials. Never pass secrets in URLs.
 
-Single process, one in-flight target, at most one sync start per second.
-Retry busy or failed delivery with bounded backoff. Cache up to 256 successful
-body digests for five minutes. This only coalesces duplicates. It does not
-guarantee freshness or durable replay protection. Restart loses pending
-hints and cache. Authoritative #81 idempotency and scheduled full CLI sync
-remain required for lost, edited, deleted and out-of-order observations.
-No raw logs, review, publication or active knowledge updates.
+POST /webhook requires application/json and X-OAR-Signature containing
+lowercase hex HMAC-SHA256 of the exact raw bytes, compared in constant time.
+The JSON object has exactly server, project, pr, kind and actor. Only created
+and edited are hints. A hint never assigns authorship. For a configured
+target #81 rechecks exact server/version, resolves project and PR, fetches
+complete REST pages, and commits authorized actual authors and checkpoint
+in one transaction. No review, publication or knowledge writes.
+Only enable behind a proxy enforcing verified source, header uniqueness,
+total deadlines, request size and rate. Keep request and credential logging off.
+
+204 means processed, ignored or duplicate, never evidence of feedback acceptance.
+403 rejects invalid requests. Retry 503 with bounded backoff, then reconcile
+through the CLI. One sync at a time, one start per second. Successful body
+digests are coalesced for five minutes (256 maximum). Restart loses this
+cache. It does not supply durable replay protection. Require independent
+freshness controls where needed. Retain scheduled full #81 CLI reconciliation
+for lost, duplicate, deleted or reordered events and failed deliveries.

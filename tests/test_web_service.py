@@ -70,3 +70,24 @@ class HealthTests(unittest.TestCase):
                     thread.join(5)
                 self.assertFalse(thread.is_alive())
         self.assertEqual(errors.getvalue(), "")
+
+    def test_host_scope_and_limits(self):
+        from oar.web_host import build, limited
+        self.assertIsNone(build({}))
+        settings = dict(enabled=True, mode="trusted-intranet", project="group/name",
+                        origin="https://example.invalid", network_verified=True,
+                        audience_safe=True)
+        for key in settings:
+            if key != "enabled":
+                with self.assertRaises(ValueError):
+                    build(dict(settings, **{key: None}), port=0)
+        for _ in range(2):
+            with build(settings, port=0) as host:
+                self.assertEqual(host.server_address[0], "127.0.0.1")
+        now = [0]
+        app = limited(create_app(), clock=lambda: now[0])
+        for _ in range(60):
+            self.assertEqual(self.call(app)[0], "404")
+        self.assertEqual(self.call(app)[0], "429")
+        now[0] = 60
+        self.assertEqual(self.call(app)[0], "404")
