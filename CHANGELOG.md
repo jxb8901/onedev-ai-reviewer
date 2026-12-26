@@ -4,6 +4,71 @@ All notable changes to OneDev AI Reviewer (OAR) are documented here.
 Public entries describe synthetic/mock capabilities only; live OneDev and
 gateway contracts remain unverified until internal probes succeed.
 
+## [0.3.0.dev6] — V0.3.0 development delta 6 (integrated regression)
+
+Issue #89 (parent epic #85; related #40): integrated regression and
+versioned offline delivery preparation, stacked on #88
+(`0.3.0.dev5`) after #86 (`0.3.0.dev1`), #80 (`0.3.0.dev2`), #87
+(`0.3.0.dev3`) and #81 (`0.3.0.dev4`) on the `v0.3.0` integration
+branch, reconciling the V0.2 accepted baseline and its regression
+fixes. This delivery allocates the next unused immutable dev
+version (`0.3.0.dev6`) and is **not RC1**: RC1 is allocated only
+after this delta merges and all development gates pass on the
+delivered clean commit; #90 human acceptance remains separate and
+RC preparation does not authorize GA. Historical acceptance
+documents (including dev1–dev5 and the V0.2 RC1/RC2 guides) are
+preserved unchanged. No live OneDev, API or gateway behaviour is
+claimed from synthetic tests, and no normal CI artifact is an
+operator package.
+
+- Integrated synthetic regression
+  (`tests/test_v030_integrated_regression.py`): delivery identity
+  and historical-guide preservation; CLI end-to-end source+skill
+  retrieval with delivered-evidence citation, dry-run zero writes
+  (no comment, no feedback-store registration), single authorized
+  publication per run with automatic feedback registration,
+  repeated-run identity (fresh run ID, stable finding ID) and
+  multi-model identity separation, feedback import authorization (allowlisted accepted,
+  non-allowlisted rejected) and sync fail-closed without a verified
+  contract, stale-PR and partial/invalid-result zero writes, and
+  cumulative recovery/tool budgets across mixed skill+source calls.
+- Offline lifecycle: package-builder archives install, upgrade,
+  downgrade, uninstall (preserve) and reinstall in temporary
+  prefixes without overwriting operator config, knowledge,
+  profiles, logs or the feedback store byte-for-byte; archive
+  checksum, `VERSION`, `PACKAGE_META.txt` and installed
+  `oar --version` agree.
+- SQLite feedback store: schema v1→v2 migration with a pre-migration
+  backup, restore-to-v1 and re-migration, backup/restore of a v2
+  store, and non-destructive refusal of a newer-than-supported
+  schema (rollback = restore the retained backup; see the dev6
+  guide). Downgrading the package does not delete or rewrite the
+  store.
+- Default-on integration (reconciled onto the final dev5):
+  source tools and feedback/SQLite are enabled by default, the
+  tool protocol defaults to model capability evidence, default-on
+  with no capability protocol degrades to single-shot with a
+  diagnostic, and explicitly enabled source tools with protocol
+  `none` (or enabled-but-unavailable evidence) fail closed. The
+  integrated CLI regression additionally covers the default
+  feedback store beside the config file across config-path
+  expressions (relative `conf/config.json`, a bare cwd
+  `config.json`, and absolute — all read back the same review
+  registration, never `conf/conf/`), and a default-on dry-run
+  that neither creates nor migrates the SQLite store.
+- Regressions found by the integrated CLI scenario and fixed in
+  dev5 (this delta carries the regression coverage): live
+  source-tool runs always failed closed because the live path
+  built the diagnostics `CommitIdentity` instead of the Git
+  client's identity type required by the immutable source
+  context; and a dry-run with feedback enabled opened (creating
+  or migrating) the SQLite store despite registering nothing —
+  the store is now opened only for published/ambiguous
+  outcomes, so dry-run writes nothing.
+- Matching [integrated delta acceptance guide](docs/acceptance/0.3.0.dev6.md)
+  (checklist PENDING) with the cumulative dev1–dev6 matrix and RC1
+  entry criteria. This is not formal 0.3.0 and not RC1.
+
 ## [0.3.0.dev5] — V0.3.0 development delta 5
 
 Issue #88 (parent epic #85; related #40): integrate source-aware
