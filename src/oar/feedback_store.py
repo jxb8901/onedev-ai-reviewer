@@ -400,6 +400,7 @@ class FeedbackStore(object):
         try:
             self._configure()
             self._migrate()
+            self._extensions()
         except BaseException:
             self._conn.close()
             raise
@@ -495,6 +496,37 @@ class FeedbackStore(object):
             raise FeedbackStoreError(
                 "store_corrupt", "feedback store integrity check failed"
             )
+
+    def _extensions(self):
+        """Version additive local projections separately from #81 v2."""
+        extensions = {
+            "run_metrics": ("""CREATE TABLE IF NOT EXISTS run_metrics_v1 (
+                run_id TEXT PRIMARY KEY REFERENCES review_runs(run_id) ON DELETE CASCADE,
+                reported_tokens INTEGER, duration_ms INTEGER
+            )""",),
+            "memory_audit": ("""CREATE TABLE IF NOT EXISTS memory_audit_v1 (
+                run_id TEXT PRIMARY KEY REFERENCES review_runs(run_id) ON DELETE CASCADE,
+                manifest TEXT NOT NULL
+            )""",),
+        }
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            for name, statements in extensions.items():
+                key = "extension." + name
+                row = self._conn.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+                if row is not None:
+                    if row[0] != "1" or not self._conn.execute(
+                            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                            (name + "_v1",)).fetchone():
+                        raise FeedbackStoreError("schema_unsupported", "unknown or missing extension")
+                    continue
+                for statement in statements:
+                    self._conn.execute(statement)
+                self._conn.execute("INSERT INTO meta VALUES (?, '1')", (key,))
+            self._conn.commit()
+        except BaseException:
+            self._conn.rollback()
+            raise
 
     def _migrate(self):
         # type: () -> None
@@ -837,7 +869,7 @@ class FeedbackStore(object):
 
     # -- run registration ------------------------------------------------
 
-    def register_run(self, record, *, source="live-review", now=None):
+    def register_run(self, record, *, source="live-review", now=None, report=None):
         # type: (RunRecord, str, Optional[datetime]) -> bool
         """Persist one immutable run + originals atomically.
 
@@ -850,6 +882,19 @@ class FeedbackStore(object):
         self._conn.execute("BEGIN IMMEDIATE")
         try:
             created = self._register_run_locked(record, source, _now_iso(now))
+            if created and report is not None:
+                telemetry = getattr(report, "telemetry", None)
+                tokens = (getattr(telemetry, "reported_total_tokens", None)
+                          if getattr(telemetry, "reported_complete", False) else None)
+                duration = getattr(report, "duration_ms", None)
+                values = tuple(v if type(v) is int and 0 <= v < 2**63 else None
+                               for v in (tokens, duration))
+                self._conn.execute("INSERT INTO run_metrics_v1 VALUES (?,?,?)",
+                                   (record.run_id,) + values)
+            audit = getattr(report, "memory_audit", "")
+            if created and audit:
+                self._conn.execute("INSERT INTO memory_audit_v1 VALUES (?,?)",
+                                   (record.run_id, audit))
             self._check_size_locked()
             self._conn.execute("COMMIT")
             return created
@@ -1780,7 +1825,7 @@ def register_report_run(store, report, *, source="live-review"):
                 getattr(report, "publish_receipt_id", "") or ""
             ),
         )
-        created = store.register_run(record, source=source)
+        created = store.register_run(record, source=source, report=report)
         return "registered" if created else "duplicate"
     except Exception as exc:  # diagnostics, never review failure
         code = getattr(exc, "code", type(exc).__name__)

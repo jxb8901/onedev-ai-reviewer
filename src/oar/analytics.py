@@ -24,7 +24,7 @@ def _bucket(binding):
                              "knowledge_revision"))
 
 
-def _metrics(items):
+def _metrics(items, runs=()):
     positive = sum(s.status in ("accepted-risk", "confirmed") for s, _ in items)
     negative = sum(s.status == "false-positive" for s, _ in items)
     covered = sum(s.status in ("accepted-risk", "confirmed", "false-positive",
@@ -32,12 +32,23 @@ def _metrics(items):
     comparable = [(s.severity, original) for s, original in items
                   if s.status not in ("conflicting", "false-positive")
                   and s.severity and original in SEVERITY_VALUES]
+    tokens = [row[0] for row in runs if row[0] is not None]
+    durations = [row[1] for row in runs if row[1] is not None]
+    incomparable = sum(bool(s.severity) and original not in SEVERITY_VALUES
+                       and s.status not in ("conflicting", "false-positive")
+                       for s, original in items)
     return dict(findings=len(items), coverage=_ratio(covered, len(items)),
                 precision=_ratio(positive, positive + negative),
                 fdp=_ratio(negative, positive + negative),
                 severity_accuracy=_ratio(sum(a == b for a, b in comparable),
                                          len(comparable)),
-                known_defect_recall=None, tokens=None, latency_ms=None, cost=None)
+                severity_incomparable=incomparable,
+                severity_reason=("unmapped-scale" if incomparable else
+                                 None if comparable else "no-comparable-labels"),
+                known_defect_recall=None, attributed_runs=len(runs),
+                tokens=sum(tokens) if tokens else None, token_samples=len(tokens),
+                latency_ms=sum(durations) if durations else None,
+                latency_samples=len(durations), cost=None)
 
 
 def _read(conn, server, project, actors, offset, limit):
@@ -53,8 +64,11 @@ def _read(conn, server, project, actors, offset, limit):
     conn.execute("BEGIN")
     if conn.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
         raise ValueError("unsupported analytics schema")
+    has_metrics = conn.execute(
+        "SELECT 1 FROM meta WHERE key='extension.run_metrics' AND value='1'").fetchone()
     rows = conn.execute("""
         SELECT r.run_id, f.finding_id, r.pr_number, r.rowid, f.rowid,
+               f.finding_id=(SELECT min(x.finding_id) FROM findings x WHERE x.run_id=r.run_id),
                length(CAST(r.binding_json AS BLOB)), length(CAST(f.canonical_json AS BLOB))
         FROM review_runs r JOIN findings f ON f.run_id=r.run_id
         WHERE r.server=? AND r.project=?
@@ -62,11 +76,12 @@ def _read(conn, server, project, actors, offset, limit):
         ORDER BY r.registered_at DESC, r.run_id, f.finding_id LIMIT ? OFFSET ?
     """, (server, project, limit + 1, offset))
     groups = {}
+    runs = {}
     items = []
     remaining = 2 * 1024 * 1024
     events_left = 500
     more = False
-    for run, fid, pr, rid, rowid, size, length in rows:
+    for run, fid, pr, rid, rowid, first, size, length in rows:
         if len(items) == limit:
             more = True
             break
@@ -91,12 +106,18 @@ def _read(conn, server, project, actors, offset, limit):
                                         actor, eid))
         item = (FeedbackLedger.adjudicate(events), json.loads(raw)["severity"])
         items.append(item)
-        groups.setdefault(_bucket(json.loads(binding)), []).append(item)
+        key = _bucket(json.loads(binding))
+        groups.setdefault(key, []).append(item)
+        if first:
+            metrics = conn.execute(
+                "SELECT reported_tokens, duration_ms FROM run_metrics_v1 WHERE run_id=?",
+                (run,)).fetchone() if has_metrics else None
+            runs.setdefault(key, []).append(metrics or (None, None))
     dimensions = ("requested_model_hash", "actual_model_hash", "profile_hash",
                   "knowledge_revision_hash")
     return dict(offset=offset, next_offset=offset + limit if more else None,
-                page_metrics=_metrics(items),
-                groups=[dict(dimensions=dict(zip(dimensions, key)), metrics=_metrics(values))
+                page_metrics=_metrics(items, [x for group in runs.values() for x in group]),
+                groups=[dict(dimensions=dict(zip(dimensions, key)), metrics=_metrics(values, runs.get(key, ())))
                         for key, values in groups.items()])
 
 
