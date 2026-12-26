@@ -500,6 +500,10 @@ class FeedbackStore(object):
     def _extensions(self):
         """Version additive local projections separately from #81 v2."""
         extensions = {
+            "run_metrics": ("""CREATE TABLE IF NOT EXISTS run_metrics_v1 (
+                run_id TEXT PRIMARY KEY REFERENCES review_runs(run_id) ON DELETE CASCADE,
+                reported_tokens INTEGER, duration_ms INTEGER
+            )""",),
             "memory_audit": ("""CREATE TABLE IF NOT EXISTS memory_audit_v1 (
                 run_id TEXT PRIMARY KEY REFERENCES review_runs(run_id) ON DELETE CASCADE,
                 manifest TEXT NOT NULL
@@ -878,6 +882,15 @@ class FeedbackStore(object):
         self._conn.execute("BEGIN IMMEDIATE")
         try:
             created = self._register_run_locked(record, source, _now_iso(now))
+            if created and report is not None:
+                telemetry = getattr(report, "telemetry", None)
+                tokens = (getattr(telemetry, "reported_total_tokens", None)
+                          if getattr(telemetry, "reported_complete", False) else None)
+                duration = getattr(report, "duration_ms", None)
+                values = tuple(v if type(v) is int and 0 <= v < 2**63 else None
+                               for v in (tokens, duration))
+                self._conn.execute("INSERT INTO run_metrics_v1 VALUES (?,?,?)",
+                                   (record.run_id,) + values)
             audit = getattr(report, "memory_audit", "")
             if created and audit:
                 self._conn.execute("INSERT INTO memory_audit_v1 VALUES (?,?)",
