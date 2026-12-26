@@ -73,4 +73,39 @@ V0.3 source tools unchanged; add P0 feedback protocol and collection (#80/#81). 
 Two parallel tracks: source-aware review (#86 immutable Git source access -> #87 bounded file/list/search tools -> #88 review integration, delivered evidence and cumulative budgets); feedback (#80 run/finding identity -> #81 authorized OneDev collection and local SQLite). Proposed integrated handoffs: dev1 #86/#80; dev2 #87/#81; dev3 #88 with both tracks; #89 integrated regression and immutable offline RC1; #90 human-only cumulative acceptance and GA approval after #51. Use one integration branch from approved V0.2 baseline; #40 applies to every handoff, version numbers are proposed until allocated. Source tools opt-in, none remains single-shot per attempt, JSON/native per verified alias. No memory retrieval/evolution, arbitrary execution, symbol index, chunking or automatic trigger in V0.3; optional file diff deferred pending evidence. See #85 for dependencies and acceptance; no dates committed.
 
 ## V0.4 Feedback Center delivery (approved)
-After #90 accepted V0.3 baseline, #82 (P0 memory/analytics) and #98 (P0 optional Web Service/authenticated feedback forms and links; OneDev 17.1+ OIDC only) may develop in parallel; integrate the #82 read model into #98 Findings/Feedback/Overview. #99 (P1, after #98/#81) adds optional verified OneDev webhook-triggered collection with existing CLI/periodic full reconciliation fallback. Default disabled, no normal review dependency, no extra LLM calls or automatic knowledge updates; #98 preserves 16.5.8 CLI compatibility and validates upgraded OneDev contracts; PAT/trusted-proxy identity auth deferred P4, no local password accounts.  no new external DB/agent/worker stack. V0.5 #83 extends optional candidate/evaluation/approval UI, V0.6 #84 adds policy/revision/audit/rollback UI under existing governance. See [Feedback Web design](feedback-web.md). Unique version/checksum, offline handoff and delta human acceptance per #40; exact version assignments and release gate to be planned before development. No dates committed; V0.3/RC2 scope unchanged.
+After #90 accepted V0.3 baseline, #82 (P0 memory/analytics) and #98 (P0 optional Web Service/authenticated feedback forms and links; OneDev 17.1+ OIDC only) may develop in parallel; integrate the #82 read model into #98 Findings/Feedback/Overview. #99 (P1, after #98/#81) adds optional verified OneDev webhook-triggered collection with existing CLI/periodic full reconciliation fallback. Default disabled, no normal review dependency, no extra LLM calls or automatic knowledge updates; #98 preserves 16.5.8 CLI compatibility and validates upgraded OneDev contracts; PAT/trusted-proxy identity auth deferred P4, no local password accounts.  no new external DB/agent/worker stack. V0.5 #83 extends optional candidate/evaluation/approval UI, V0.6 #84 adds policy/revision/audit/rollback UI under existing governance. See [Feedback Web design](feedback-web.md). Unique version/checksum, offline handoff and delta human acceptance per #40; proposed delivery sequence and release gates are specified below (actual version numbers are allocated at handoff). No dates committed; V0.3/RC2 scope unchanged.
+
+## V0.4.0 delivery (Epic #103; [Milestone V0.4.0](https://github.com/jxb8901/onedev-ai-reviewer/milestone/2))
+
+### Delivery plan (proposed versions; no committed dates)
+One integration branch (created only after #90 acceptance) from accepted V0.3 baseline. Parallel Track A (#82) and Track B (#98); integrate in the following order. Every operator handoff follows #40 and uses unique immutable offline package, checksum, matching version/source identity, full combined CI and delta manual acceptance; do not allocate/reuse numbers prematurely.
+
+| Handoff | Scope | Gate |
+|---|---|---|
+| dev1 | A1 #104; B1 #105 | SQLite compatibility / optional service startup |
+| dev2 | A2 #106; B2 #107 | Memory review integration / OIDC contract |
+| dev3 | A3 #108; A4 #109; B3 #110 | Canonical analytics, candidates and feedback loop |
+| dev4 | B4 #111; C1 #99 | Dashboard and webhook reconciliation |
+| dev5 | D1 #112 | Integrated regression, migration/rollback and package |
+| RC1 | #112 after development gates | Clean immutable RC and cumulative acceptance matrix |
+| GA | D2 #113 | Explicit human acceptance and formal release approval |
+
+### Parent scope and task checklist
+- [ ] #82 — Track A
+  - [ ] #104
+  - [ ] #106
+  - [ ] #108
+  - [ ] #109
+- [ ] #98 — Track B
+  - [ ] #105
+  - [ ] #107
+  - [ ] #110
+  - [ ] #111
+- [ ] #99 — C1 webhook (P1; existing issue reused)
+- [ ] #112 — D1 regression and RC
+- [ ] #113 — D2 human-only acceptance and GA
+
+### Constraints and release gates
+- Accepted V0.3 #80/#81/#90 required before development baseline. Preserve CLI Python 3.6.8 / OneDev 16.5.8; web runtime maintained, production WSGI and OIDC client subject to explicit dependency approval. Web disabled by default, no CLI dependency; only OneDev 17.1+ OIDC required, real upgraded contract verified before enablement; PAT/proxy auth deferred P4, no passwords. Webhook separately authenticated, default disabled; fallback CLI/Cron/Control-M.
+- Reuse canonical SQLite ledger and one shared model; deterministic bounded optional immutable memory; no extra review LLM calls, no cross-project leak, no override of mandatory skills/policy. No automatic review triggers, active knowledge modification/promotion, external database, vector DB, worker pool, React/Node/Docker, or autonomous coding. Candidate evolution deferred #83/#84.
+- #112 requires full automated regression, upgrade/rollback and offline package; #113 human-only live acceptance with matched memory on/off cases, both aliases, sample sizes, recall only labeled cases, no predetermined quantitative threshold. Optional web/webhook deployment disabled until verified; if implementation or acceptance scope is deferred, explicit maintainer decision required. No mock-only formal release, no automatic approval.
