@@ -1,0 +1,47 @@
+"""Independent WSGI health endpoint. No server or CLI startup hooks."""
+from urllib.parse import urlsplit
+
+
+def create_app(*, enabled=False, origin=None, bind="127.0.0.1", max_bytes=8192):
+    """Build from trusted service settings. Never infer origin from headers."""
+    if type(enabled) is not bool or bind != "127.0.0.1":
+        raise ValueError("invalid service configuration")
+    if type(max_bytes) is not int or not 1 <= max_bytes <= 65536:
+        raise ValueError("invalid body limit")
+    if enabled:
+        if not isinstance(origin, str) or any(
+                ord(c) <= 32 or ord(c) >= 127 for c in origin):
+            raise ValueError("expected HTTPS origin")
+        url = urlsplit(origin)
+        if (url.scheme != "https" or not url.hostname or url.username is not None
+                or origin != "https://" + url.netloc or url.port == 0
+                or any(c in url.netloc for c in "%\\") or url.netloc.endswith(":")):
+            raise ValueError("expected HTTPS origin")
+
+    def application(environ, start_response):
+        def reply(status, body=b""):
+            start_response(status, [
+                ("Content-Type", "text/plain; charset=utf-8"),
+                ("Content-Length", str(len(body))),
+                ("Cache-Control", "no-store"),
+                ("X-Content-Type-Options", "nosniff"),
+                ("Content-Security-Policy", "default-src 'none'"),
+            ])
+            return [body]
+
+        if not enabled or environ.get("REMOTE_ADDR") != bind:
+            return reply("404 Not Found")
+        size = environ.get("CONTENT_LENGTH") or "0"
+        if (environ.get("HTTP_TRANSFER_ENCODING") or len(size) > 8
+                or any(ord(c) > 127 for c in size) or not size.isdecimal()):
+            return reply("400 Bad Request")
+        if int(size) > max_bytes:
+            return reply("413 Payload Too Large")
+        if (environ.get("PATH_INFO") != "/healthz" or environ.get("QUERY_STRING")
+                or environ.get("REQUEST_METHOD") != "GET"):
+            return reply("404 Not Found")
+        if int(size):
+            return reply("400 Bad Request")
+        return reply("200 OK", b"ok\n")
+
+    return application
