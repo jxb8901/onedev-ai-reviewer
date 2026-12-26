@@ -1,10 +1,35 @@
 """Advisory checks for a single independently approved project audience."""
-import json
+import os
 import re
-import urllib.request
 from urllib.parse import parse_qsl, quote
 
-from .http import RejectRedirectHandler
+def permission_adapter(version):
+    # No approved least-privilege account + effective role API on 16.5.8.
+    # Never map an operator-supplied path or a boolean to a trusted adapter.
+    raise ValueError("no verified account permission adapter")
+
+
+def resolve_candidate(config, server, version, project, name):
+    """Authenticated source-backed checks only. IDs never prove permission."""
+    from .clients.onedev_probe import ENV_BASE_URL
+    from .feedback import normalize_server_id
+    from .live_review import build_onedev_client
+    env = dict(os.environ)
+    if (not config.tls.onedev_verify or not server.startswith("https://")
+            or normalize_server_id(env.get(ENV_BASE_URL, "")) != server
+            or not re.fullmatch(r"[A-Za-z0-9_@-][A-Za-z0-9_.@-]{0,63}", name)):
+        raise ValueError("unsafe lookup")
+    client = build_onedev_client(config, env, allow_http=False, timeout_s=3)
+    if client.read_server_version() != version:
+        raise ValueError("server version drift")
+    project_id = client.get_project_id(project)
+    user_id = client.request("GET", "/users/ids/" + quote(name, safe=""),
+                             stage="onedev_account_id")
+    if (type(project_id) is not int or project_id <= 0
+            or type(user_id) is not int or user_id <= 0
+            or str(user_id) not in (config.feedback.allowlist_for(project) or ())):
+        raise ValueError("unavailable")
+    return client, project_id, user_id
 
 
 def _unique(pairs):
@@ -36,32 +61,14 @@ class Audience:
                 or (contract.get("server"), contract.get("version"), contract.get("project"))
                 != (self.server, settings["version"], self.project)):
             raise ValueError("unverified project scope")
-        self.path = contract["lookup_path"]
-        if not re.fullmatch(r"/~api/[a-zA-Z0-9_/-]+", self.path):
-            raise ValueError("invalid lookup path")
-        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}),
-                                                   RejectRedirectHandler())
+        self.version = settings["version"]
+        self.verify = permission_adapter(self.version)
 
     def eligible(self, name):
-        if not re.fullmatch(r"[A-Za-z0-9_.@-]{1,64}", name):
-            return False
         try:
-            url = self.server + self.path + "?name=" + quote(name, safe="") + (
-                "&project=" + quote(self.project, safe=""))
-            with self.opener.open(url, timeout=3) as response:
-                if response.getcode() != 200 or response.geturl() != url:
-                    return False
-                raw = response.read(16385)
-            if len(raw) > 16384:
-                return False
-            matches = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique)
-            if not isinstance(matches, list) or len(matches) != 1:
-                return False
-            user = matches[0]
-            return (user["name"] == name and user["active"] is True
-                    and user["project"] == self.project and user["canRead"] is True
-                    and type(user["id"]) is int and user["id"] > 0
-                    and str(user["id"]) in self.config.feedback.allowlist_for(self.project))
+            client, project_id, user_id = resolve_candidate(
+                self.config, self.server, self.version, self.project, name)
+            return self.verify(client, project_id, user_id, name) is True
         except Exception:
             return False
 
@@ -94,3 +101,38 @@ class Audience:
         if path == "/" and not fields:
             return "<p>帳戶符合條件，並未驗證訪客身分。</p>"
         raise ValueError("unknown route")
+
+
+def link_origin(config, server, project):
+    """Offline agreement with the operator-controlled service configuration."""
+    import json
+    from pathlib import Path
+    from .web_service import create_app
+
+    try:
+        cfg = config.feedback
+        links = cfg.web_links
+        contract = cfg.verified_contract
+        if (not cfg.enabled or links.get("enabled") is not True
+                or links.get("verified") is not True or not contract
+                or not cfg.allowlist_for(project) or server != contract.server):
+            return ""
+        path = Path(links["service_config"])
+        if not path.is_absolute() or path.is_symlink() or not path.is_file():
+            return ""
+        with path.open("rb") as source:
+            data = source.read(65537)
+        if len(data) > 65536:
+            return ""
+        settings = json.loads(data.decode("utf-8"), object_pairs_hook=_unique)
+        scope = dict(project=project, server=server, version=contract.version,
+                     origin=links["origin"])
+        if (settings.get("enabled") is not True
+                or any(settings.get(k) != v or links.get(k) != v for k, v in scope.items())
+                or not Path(settings["cli_config"]).samefile(config.source)):
+            return ""
+        # Validate host syntax and the same adapter gate, without network I/O.
+        create_app(enabled=True, origin=scope["origin"], audience=Audience(settings))
+        return scope["origin"]
+    except Exception:
+        return ""
