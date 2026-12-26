@@ -954,6 +954,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     fb_stats.add_argument("--config", default=None,
                           help="trusted JSON config path (feedback section)")
+    fb_stats.add_argument("--project", help="project-scoped quality page")
+    fb_stats.add_argument("--server", help="canonical server for project analytics")
+    fb_stats.add_argument("--offset", type=int, default=None)
+    fb_stats.add_argument("--limit", type=int, default=None)
     fb_prune = feedback_sub.add_parser(
         "prune",
         help="Explicit retention prune of expired runs (operator only)",
@@ -2522,8 +2526,14 @@ def _run_feedback(args: argparse.Namespace) -> int:
         if command == "import":
             return _run_feedback_import(args, config)
         if command == "stats":
-            with _feedback_store_from_config(config) as store:
-                stats = store.stats()
+            if any(v is not None for v in (args.server, args.project, args.offset, args.limit)):
+                from oar.analytics import quality_page
+                stats = quality_page(config, args.server, args.project,
+                                     offset=0 if args.offset is None else args.offset,
+                                     limit=25 if args.limit is None else args.limit)
+            else:
+                with _feedback_store_from_config(config) as store:
+                    stats = store.stats()
             sys.stdout.write(
                 json.dumps(stats, indent=2, sort_keys=True) + "\n"
             )
