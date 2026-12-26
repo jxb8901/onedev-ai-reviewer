@@ -958,6 +958,11 @@ def build_parser() -> argparse.ArgumentParser:
     fb_stats.add_argument("--server", help="canonical server for project analytics")
     fb_stats.add_argument("--offset", type=int, default=None)
     fb_stats.add_argument("--limit", type=int, default=None)
+    fb_candidate = feedback_sub.add_parser(
+        "candidate", help="Record or withdraw one isolated evidence candidate")
+    for key in ("config", "server", "project", "run-id", "finding-id", "rule"):
+        fb_candidate.add_argument("--" + key, required=True)
+    fb_candidate.add_argument("--pr-number", type=int, required=True)
     fb_prune = feedback_sub.add_parser(
         "prune",
         help="Explicit retention prune of expired runs (operator only)",
@@ -2515,7 +2520,7 @@ def _run_feedback(args: argparse.Namespace) -> int:
     command = getattr(args, "feedback_command", None)
     if command is None:
         print(
-            "error: feedback requires sync|import|stats|prune",
+            "error: feedback requires sync|import|stats|prune|candidate",
             file=sys.stderr,
         )
         return 2
@@ -2537,6 +2542,15 @@ def _run_feedback(args: argparse.Namespace) -> int:
             sys.stdout.write(
                 json.dumps(stats, indent=2, sort_keys=True) + "\n"
             )
+            return 0
+        if command == "candidate":
+            from oar.candidates import collect
+            with _feedback_store_from_config(config) as store:
+                outcome = collect(store, server=args.server, project=args.project,
+                                  pr_number=args.pr_number, run_id=args.run_id,
+                                  finding_id=args.finding_id, rule=args.rule,
+                                  actors=config.feedback.allowlist_for(args.project))
+            print("candidate " + outcome)
             return 0
         if command == "prune":
             if not args.confirm:

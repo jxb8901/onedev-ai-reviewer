@@ -500,6 +500,23 @@ class FeedbackStore(object):
     def _extensions(self):
         """Version additive local projections separately from #81 v2."""
         extensions = {
+            "candidate_history": ("""
+    CREATE TABLE IF NOT EXISTS candidate_history_v1 (
+        sequence INTEGER PRIMARY KEY,
+        candidate_id TEXT NOT NULL,
+        run_id TEXT NOT NULL,
+        finding_id TEXT NOT NULL,
+        rule_id TEXT NOT NULL,
+        decision TEXT NOT NULL,
+        event_ids TEXT NOT NULL,
+        risk TEXT NOT NULL,
+        observed_at TEXT NOT NULL,
+        FOREIGN KEY (run_id, finding_id)
+            REFERENCES findings(run_id, finding_id) ON DELETE CASCADE
+    )
+""",
+                "CREATE INDEX IF NOT EXISTS candidate_v1_lookup "
+                "ON candidate_history_v1(candidate_id, sequence)"),
             "run_metrics": ("""CREATE TABLE IF NOT EXISTS run_metrics_v1 (
                 run_id TEXT PRIMARY KEY REFERENCES review_runs(run_id) ON DELETE CASCADE,
                 reported_tokens INTEGER, duration_ms INTEGER
