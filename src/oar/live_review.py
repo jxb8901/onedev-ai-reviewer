@@ -1218,8 +1218,13 @@ def _run_live_review_body(
         verified_contract=verified_contract if inline_enabled else None,
         inline_server=base_url if inline_enabled else "",
     )
+    origin = ""
+    if publish and getattr(getattr(config, "feedback", None), "web_links", None):
+        from .intranet import link_origin
+        origin = link_origin(config, base_url, review.project)
     engine = ReviewEngine(
         llm,
+        feedback_origin=origin,
         memory_config=config if publish and getattr(
             getattr(config, "feedback", None), "memory_prs", None) else None,
         knowledge=provider,

@@ -141,6 +141,7 @@ _FEEDBACK_KEYS = frozenset(
         "overlap_comments",
         "max_comments_per_sync",
         "memory_prs",
+        "web_links",
     }
 )
 # #81 bounds: trusted config may lower these, never raise past ceilings.
@@ -680,9 +681,11 @@ class FeedbackConfig:
     retention_days: int = 0
     overlap_comments: int = DEFAULT_FEEDBACK_OVERLAP_COMMENTS
     max_comments_per_sync: int = DEFAULT_FEEDBACK_MAX_COMMENTS_PER_SYNC
+    web_links: Mapping[str, str] = field(default_factory=dict)
     memory_prs: Mapping[str, Tuple[int, ...]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
+        object.__setattr__(self, "web_links", MappingProxyType(dict(self.web_links)))
         object.__setattr__(self, "memory_prs", MappingProxyType(
             {key: tuple(values) for key, values in self.memory_prs.items()}
         ))
@@ -1509,7 +1512,14 @@ def _parse_feedback(raw: object, source=None) -> FeedbackConfig:
                 or len(numbers) > 64
                 or any(type(n) is not int or not 0 < n < 2**63 for n in numbers)):
             raise ConfigError("feedback.memory_prs requires authorized projects and bounded PR IDs")
+    links = raw.get("web_links", {})
+    if not isinstance(links, dict):
+        raise ConfigError("feedback.web_links requires a trusted object")
+    if (not enabled or links.get("enabled") is not True
+            or links.get("verified") is not True):
+        links = {}
     return FeedbackConfig(
+        web_links=links,
         memory_prs=memory,
         enabled=enabled,
         store_path=store_path,

@@ -63,3 +63,20 @@ requires project management and
 [role details](https://github.com/theonedev/onedev/blob/v16.5.8/server-core/src/main/java/io/onedev/server/rest/resource/RoleResource.java)
 require administration. No least-privilege effective permission contract
 is established. Never substitute the service account's own permissions.
+
+## Manual feedback (#110)
+
+Links are disabled. Only after a reviewed account adapter and operator
+acceptance may the CLI feedback.web_links object request enabled true,
+verified true, absolute service_config path and exact origin, project,
+server and version. The CLI reads that same trusted local host file without
+opening a socket. The service must be enabled in trusted-intranet mode with
+approved audience, network and account scope. Its cli_config must resolve
+to the current trusted file and #81 verified_contract must match. Set
+enabled false before stopping the service. A stopped process cannot be
+detected offline. Never rely on flags as proof of actual deployment.
+
+GET contains public IDs only. Same-origin POST prepares inert text.
+Confirm each of confirmed, false-positive, partial, severity, accepted-risk,
+revoked and missed on the deployed PR route. Verify copy and manual post,
+actual OneDev author, duplicate sync, edits and deletion. No automatic post.

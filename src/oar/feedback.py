@@ -516,6 +516,16 @@ def identity_for_report(report):
     )
 
 
+def feedback_link(report, run, finding="missed"):
+    origin = getattr(report, "feedback_origin", "")
+    if (not origin or not re.fullmatch(r"https://[A-Za-z0-9.-]+(?::[0-9]{1,5})?", origin)
+            or not RUN_ID_RE.fullmatch(run)
+            or (finding != "missed" and not FINDING_ID_RE.fullmatch(finding))):
+        return ""
+    label = "回報遺漏" if finding == "missed" else "提供回饋"
+    return "[{}]({}/feedback/{}/{})".format(label, origin, run, finding)
+
+
 def render_identity_block(identity, *, include_findings=True):
     # type: (ReviewIdentity, bool) -> str
     """Renderer-owned Traditional Chinese identity block.

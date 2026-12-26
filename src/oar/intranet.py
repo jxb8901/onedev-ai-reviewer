@@ -77,6 +77,9 @@ class Audience:
         method = env["REQUEST_METHOD"]
         if env.get("QUERY_STRING"):
             raise ValueError("unexpected query")
+        if method == "GET" and size == 0 and path.startswith("/feedback/"):
+            from .web_forms import form
+            return form(path)
         if method == "GET" and size == 0 and path == "/":
             return ('<h1>內網回饋</h1><p>帳戶名稱可被冒用，並未驗證身分。</p>'
                     '<form method="post"><label>OneDev 帳戶 '
@@ -92,6 +95,44 @@ class Audience:
                                    strict_parsing=True, errors="strict"))
         if not self.eligible(fields.pop("username", "")):
             raise ValueError("denied")
+        if path.startswith("/feedback/"):
+            from .web_forms import prepare
+            return prepare(self, path, fields)
         if path == "/" and not fields:
             return "<p>帳戶符合條件，並未驗證訪客身分。</p>"
         raise ValueError("unknown route")
+
+
+def link_origin(config, server, project):
+    """Offline agreement with the operator-controlled service configuration."""
+    import json
+    from pathlib import Path
+    from .web_service import create_app
+
+    try:
+        cfg = config.feedback
+        links = cfg.web_links
+        contract = cfg.verified_contract
+        if (not cfg.enabled or links.get("enabled") is not True
+                or links.get("verified") is not True or not contract
+                or not cfg.allowlist_for(project) or server != contract.server):
+            return ""
+        path = Path(links["service_config"])
+        if not path.is_absolute() or path.is_symlink() or not path.is_file():
+            return ""
+        with path.open("rb") as source:
+            data = source.read(65537)
+        if len(data) > 65536:
+            return ""
+        settings = json.loads(data.decode("utf-8"), object_pairs_hook=_unique)
+        scope = dict(project=project, server=server, version=contract.version,
+                     origin=links["origin"])
+        if (settings.get("enabled") is not True
+                or any(settings.get(k) != v or links.get(k) != v for k, v in scope.items())
+                or not Path(settings["cli_config"]).samefile(config.source)):
+            return ""
+        # Validate host syntax and the same adapter gate, without network I/O.
+        create_app(enabled=True, origin=scope["origin"], audience=Audience(settings))
+        return scope["origin"]
+    except Exception:
+        return ""
