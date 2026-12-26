@@ -238,6 +238,10 @@ def render_inline_comment(
         "**發現項識別碼：** `{1}`\n\n"
         "{0} finding={1}"
     ).format(marker, finding_id, run_id)
+    from .feedback import feedback_link
+    link = feedback_link(report, run_id, finding_id)
+    if link:
+        suffix = "\n\n" + link + suffix
     reserved = len(prefix) + len(suffix)
     body_budget = MAX_INLINE_CONTENT_CHARS - reserved
     if body_budget < 1:

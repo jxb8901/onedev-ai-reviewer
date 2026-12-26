@@ -48,3 +48,20 @@ differs or requires unavailable credentials, leave the contract unset.
 No browser credentials, redirect, proxy identity, cache or session. Recheck
 every submission. The service must be isolated even from local untrusted
 users. A visitor who knows a permitted username can impersonate it.
+
+## Manual feedback (#110)
+
+To enable renderer links only after the service and network checks pass,
+set feedback.web_links in the trusted CLI config to an object with verified
+true, exact project, exact OneDev server and HTTPS service origin (no path).
+Keep both settings aligned and disable links before disabling the service.
+Absent or unverified settings leave the normal feedback address unchanged.
+
+Only public run and finding IDs or the missed action appear in URLs. GET
+shows a blank form. POST requires the exact Origin, explicit account check
+and a published target in the configured project's local ledger. Source
+reads use the private snapshot limits in memory.md. No cookie or session.
+Review the generated comment, copy the text and post it yourself on the
+linked OneDev PR. Treat all text as sensitive and avoid entering secrets.
+No service-side post, actor assignment or canonical write. Confirm the
+deployed PR route, actual author and #81 sync behavior before enabling.

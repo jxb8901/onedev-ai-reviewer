@@ -1080,6 +1080,7 @@ class ReviewReport:
     knowledge_revision: str = ""
     knowledge_digests: Tuple[Tuple[str, str], ...] = ()
     instructions_digest: str = ""
+    feedback_origin: str = field(default="", repr=False, compare=False)
     memory_audit: str = field(default="", repr=False, compare=False)
     knowledge_skipped: Tuple[str, ...] = ()
     knowledge_estimates: Tuple[str, ...] = ()
@@ -2188,6 +2189,7 @@ class ReviewEngine:
         source_tools=None,  # type: Optional[Any]
         source_context=None,  # type: Optional[Any]
         memory_config=None,
+        feedback_origin="",
     ):
         # type: (...) -> None
         if context_limit_tokens is not None and (
@@ -2218,6 +2220,7 @@ class ReviewEngine:
             safety_margin_ratio = float(safety_margin_ratio)
         self._llm = llm
         self._memory_config = memory_config
+        self._feedback_origin = feedback_origin
         self._knowledge = knowledge or EmptyKnowledgeProvider()
         self._validator = validator or BasicStructuralValidator()
         self._publisher = publisher
@@ -2566,6 +2569,7 @@ class ReviewEngine:
             source_manifest=(),
             source_limitations=(),
             server_id=self._server_id,
+            feedback_origin=self._feedback_origin if publish else "",
             profile_id=self._profile_id,
             knowledge_revision=self._knowledge_revision,
             instructions_digest=hashlib.sha256(

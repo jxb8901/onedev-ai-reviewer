@@ -66,6 +66,7 @@ from oar.feedback import (
     ensure_identity_block,
     identity_for_report,
     render_identity_block,
+    feedback_link,
     visible_text,
 )
 from oar.reviewer import PublishReceipt, ReviewReport, Verdict
@@ -1015,6 +1016,10 @@ def render_markdown(
     mandatory_lines.append(
         str(catalog["feedback_hint"]).format(run_id=identity.run_id)
     )
+    missed_link = feedback_link(report, identity.run_id) if current else ""
+    if missed_link:
+        mandatory_lines.extend(["", missed_link])
+        chrome_blocks.append(missed_link)
     if not current and getattr(report, "error_stage", ""):
         mandatory_lines.append("")
         mandatory_lines.append(
@@ -1068,6 +1073,9 @@ def render_markdown(
             str(catalog["finding_heading"]).format(index=index),
             "",
         ]
+        link = feedback_link(report, identity.run_id, identity.finding_ids[index - 1])
+        if current and link:
+            block.extend([link, ""])
         # Public feedback finding ID (#80), not the internal id.
         block.extend(
             [

@@ -70,6 +70,9 @@ class Audience:
         method = env["REQUEST_METHOD"]
         if env.get("QUERY_STRING"):
             raise ValueError("unexpected query")
+        if method == "GET" and size == 0 and path.startswith("/feedback/"):
+            from .web_forms import form
+            return form(path)
         if method == "GET" and size == 0 and path == "/":
             return ('<h1>內網回饋</h1><p>帳戶名稱可被冒用，並未驗證身分。</p>'
                     '<form method="post"><label>OneDev 帳戶 '
@@ -85,6 +88,9 @@ class Audience:
                                    strict_parsing=True, errors="strict"))
         if not self.eligible(fields.pop("username", "")):
             raise ValueError("denied")
+        if path.startswith("/feedback/"):
+            from .web_forms import prepare
+            return prepare(self, path, fields)
         if path == "/" and not fields:
             return "<p>帳戶符合條件，並未驗證訪客身分。</p>"
         raise ValueError("unknown route")
