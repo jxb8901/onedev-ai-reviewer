@@ -55,7 +55,7 @@ def _run_metrics(runs):
                 latency_samples=len(durations), cost=None)
 
 
-def _read(conn, server, project, actors, offset, limit):
+def _read(conn, server, project, actors, offset, limit, pr_number, details):
     conn.execute("PRAGMA temp_store=MEMORY")
     conn.execute("PRAGMA query_only=ON")
     work = [5000]
@@ -74,10 +74,10 @@ def _read(conn, server, project, actors, offset, limit):
         SELECT r.run_id, f.finding_id, r.pr_number, r.rowid, f.rowid,
                length(CAST(r.binding_json AS BLOB)), length(CAST(f.canonical_json AS BLOB))
         FROM review_runs r JOIN findings f ON f.run_id=r.run_id
-        WHERE r.server=? AND r.project=?
+        WHERE r.server=? AND r.project=? AND (? IS NULL OR r.pr_number=?)
           AND r.publication_outcome IN ('summary_only','complete','published')
         ORDER BY r.registered_at DESC, r.run_id, f.finding_id LIMIT ? OFFSET ?
-    """, (server, project, limit + 1, offset))
+    """, (server, project, pr_number, pr_number, limit + 1, offset))
     groups = {}
     runs = {}
     items = []
@@ -108,16 +108,24 @@ def _read(conn, server, project, actors, offset, limit):
             events.append(FeedbackEvent(ParsedFeedback(run, fid, kind, severity),
                                         actor, eid))
         item = (FeedbackLedger.adjudicate(events), json.loads(raw)["severity"])
+        if details is not None:
+            from .feedback import RUN_ID_RE, FINDING_ID_RE
+            if not RUN_ID_RE.fullmatch(run) or not FINDING_ID_RE.fullmatch(fid):
+                raise ValueError("invalid public identifier")
+            details.append(dict(run=run, finding=fid, pr=pr, status=item[0].status,
+                                severity=item[1] if item[1] in (
+                                    "critical", "major", "minor", "info") + SEVERITY_VALUES else None,
+                                correction=item[0].severity if item[0].severity in SEVERITY_VALUES else None))
         items.append(item)
         key = _bucket(json.loads(binding))
         groups.setdefault(key, []).append(item)
     # Run pages are independent of finding multiplicity, including zero.
     run_rows = conn.execute("""
         SELECT run_id, rowid, length(CAST(binding_json AS BLOB))
-        FROM review_runs WHERE server=? AND project=?
+        FROM review_runs WHERE server=? AND project=? AND (? IS NULL OR pr_number=?)
           AND publication_outcome IN ('summary_only','complete','published')
         ORDER BY registered_at DESC, run_id LIMIT ? OFFSET ?
-    """, (server, project, limit + 1, offset))
+    """, (server, project, pr_number, pr_number, limit + 1, offset))
     run_more = False
     for index, (run, rid, size) in enumerate(run_rows):
         if index == limit:
@@ -145,11 +153,12 @@ def _read(conn, server, project, actors, offset, limit):
                         for key, values in groups.items()])
 
 
-def quality_page(config, server, project, *, offset=0, limit=25):
+def quality_page(config, server, project, *, offset=0, limit=25, pr_number=None, include_findings=False):
     """The service must authorize the caller for the project before calling."""
     server = normalize_server_id(server or "")
     actors = config.feedback.allowlist_for(project)
     if (not config.feedback.enabled or not server or not actors or not project
+            or (pr_number is not None and (type(pr_number) is not int or not 0 < pr_number < 2**63))
             or type(limit) is not int or not 1 <= limit <= 50
             or type(offset) is not int or not 0 <= offset <= 1000000):
         raise ValueError("invalid or unauthorized analytics scope")
@@ -161,7 +170,11 @@ def quality_page(config, server, project, *, offset=0, limit=25):
             if _copy(Path(resolve_feedback_store_path(config)), target):
                 raise ValueError("unavailable")
             with closing(sqlite3.connect(str(target), timeout=0.1)) as conn:
-                return _read(conn, server, project, actors, offset, limit)
+                details = [] if include_findings else None
+                page = _read(conn, server, project, actors, offset, limit, pr_number, details)
+                if include_findings:
+                    page["findings"] = details
+                return page
     except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, AttributeError,
             RecursionError):
         raise ValueError("analytics unavailable or page budget exhausted") from None
