@@ -39,7 +39,8 @@ def limited(app, clock=time.monotonic):
             respond("429 Too Many Requests", [("Content-Length", "0"), ("Retry-After", "60")])
             return [b""]
         window[1] += 1
-        return app(env, respond)
+        return serve.handler(env, respond)
+    serve.handler = app
     return serve
 
 
@@ -54,8 +55,8 @@ def build(settings, port=8765):
     if hook is not None:
         try:
             from .webhook import with_hook
-            # Keep the original UI guard and bound all ingress, including hints.
-            server.set_app(limited(with_hook(server.get_app(), settings, hook)))
+            guard = server.get_app()
+            guard.handler = with_hook(guard.handler, settings, hook)
         except Exception:
             server.server_close()
             raise

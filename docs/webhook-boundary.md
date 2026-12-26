@@ -1,29 +1,25 @@
-# Signed hints and #81 reconciliation
+# Signed webhook gate (#99)
 
-Disabled by default. No dependency on browser identity, OIDC or an upgrade.
-The operator must first verify the exact deployed OneDev version, project,
-delivery and permission contracts. This adapter supports **one synthetic
-wire profile only**, with no claim that OneDev implements it. If the
-deployed format, replay requirements or payload differ, keep it disabled.
-Do not translate unsigned payloads into trusted hints.
+Disabled. No supported deployment adapter exists yet. Even verified=true
+cannot select the synthetic test profile. Use scheduled #81 CLI sync.
 
-Under the approved restricted host settings, the optional webhook object
-requires enabled and verified true, format flat-hmac-sha256-hex-v1, exact
-HTTPS server, version, project, trusted cli_config, 1–64 positive prs and
-1–64 ignored_actors including bots and self. Require a separate protected
-OAR_WEBHOOK_SECRET of 32–512 bytes and the usual #81 service environment.
-Use independent least-privilege read credentials. Never pass secrets in URLs.
+The v16.5.8 [WebHookManager](https://github.com/theonedev/onedev/blob/v16.5.8/server-core/src/main/java/io/onedev/server/notification/WebHookManager.java)
+serializes the event to UTF-8 JSON and sends the configured secret directly
+in X-OneDev-Signature. This does not bind the request body to a signature.
+Do not accept that header as a body HMAC or translate it into one.
+Never log or publish that header. Do not weaken the independent auth gate.
 
-POST /webhook requires application/json and X-OAR-Signature containing
-lowercase hex HMAC-SHA256 of the exact raw bytes, compared in constant time.
-The JSON object has exactly server, project, pr, kind and actor. Only created
-and edited are hints. A hint never assigns authorship. For a configured
-target #81 rechecks exact server/version, resolves project and PR, fetches
-complete REST pages, and commits authorized actual authors and checkpoint
-in one transaction. No review, publication or knowledge writes.
-Only enable behind a proxy enforcing verified source, header uniqueness,
-total deadlines, request size and rate. Keep request and credential logging off.
+Before adding a version-specific adapter, obtain operator evidence of the
+exact deployed version, raw-body signing algorithm and authenticated
+freshness, header uniqueness, event discriminator, server/project/PR IDs,
+actor and bot mapping, create/edit/delete semantics and delivery retries.
+Verify redacted synthetic examples in isolation. Reject unsigned, ambiguous
+or unsupported deliveries. An implementation requires independent review.
+Test UI plus webhook on a single host with one global rate budget. Confirm
+no browser identity fallback or anonymous data exposure. Verify actual
+#81 REST authorization, pagination, transaction rollback and restart sync.
 
+The following response and retry behavior applies to synthetic tests only.
 204 means processed, ignored or duplicate, never evidence of feedback acceptance.
 403 rejects invalid requests. Retry 503 with bounded backoff, then reconcile
 through the CLI. One sync at a time, one start per second. Successful body

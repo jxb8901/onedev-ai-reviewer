@@ -1,7 +1,6 @@
 """Private signed-hint boundary. Requires exact deployed contract verification."""
 import hashlib
 import hmac
-import json
 import os
 from functools import partial
 from argparse import Namespace
@@ -84,20 +83,10 @@ class HintGate:
             self._lock.release()
 
 
-class _FlatContract:
-    """Only for verified raw SHA256 HMAC hex and the documented flat body."""
-    def __init__(self, secret):
-        self._secret = secret
-
-    def signature(self, raw):
-        return hmac.new(self._secret, raw, hashlib.sha256).hexdigest().encode("ascii")
-
-    def decode(self, raw):
-        def unique(pairs):
-            if len(dict(pairs)) != len(pairs):
-                raise ValueError("duplicate key")
-            return dict(pairs)
-        return Hint(**json.loads(raw.decode("utf-8"), object_pairs_hook=unique))
+def deployed_adapter(version, profile, key):
+    # v16.5.8 sends the shared secret itself. It does not sign body bytes.
+    # Never expose a synthetic protocol via configuration.
+    raise ValueError("no approved signed webhook adapter")
 
 
 def _sync(config, project, number):
@@ -121,7 +110,7 @@ def with_hook(app, settings, hook):
     ignored = hook["ignored_actors"]
     key = os.environ.get("OAR_WEBHOOK_SECRET", "").encode("utf-8")
     if (hook.get("enabled") is not True or hook.get("verified") is not True
-            or hook.get("format") != "flat-hmac-sha256-hex-v1"
+            or not config.tls.onedev_verify
             or contract is None or not contract.server.startswith("https://")
             or (hook["server"], hook["version"], hook["project"])
             != (contract.server, contract.version, project)
@@ -132,7 +121,8 @@ def with_hook(app, settings, hook):
                        for ids in (prs, ignored))):
         raise ValueError("unverified webhook contract")
     targets = {(contract.server, project, n): partial(_sync, config, project, n) for n in prs}
-    gate = HintGate(adapter=_FlatContract(key), targets=targets, ignored_actors=ignored)
+    adapter = deployed_adapter(contract.version, hook.get("format"), key)
+    gate = HintGate(adapter=adapter, targets=targets, ignored_actors=ignored)
 
     def route(env, respond):
         if env.get("PATH_INFO") != "/webhook":
@@ -148,7 +138,7 @@ def with_hook(app, settings, hook):
                     and len(size) <= 4 and size.isdigit() and 0 < int(size) <= 8192):
                 raw = env["wsgi.input"].read(int(size))
                 if len(raw) == int(size):
-                    outcome = gate.receive(raw, env["HTTP_X_OAR_SIGNATURE"].encode("ascii"))
+                    outcome = gate.receive(raw, env[adapter.header].encode("ascii"))
                     if outcome in ("busy", "retry"):
                         status = "503 Service Unavailable"
                     elif outcome in ("synced", "duplicate", "ignored"):

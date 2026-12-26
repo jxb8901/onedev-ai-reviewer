@@ -63,6 +63,23 @@ class HintTests(unittest.TestCase):
         self.assertEqual(self.send(), "synced")
 
 
+class FixtureContract:
+    header = "HTTP_X_OAR_SIGNATURE"
+    """Only for verified raw SHA256 HMAC hex and the documented flat body."""
+    def __init__(self, secret):
+        self._secret = secret
+
+    def signature(self, raw):
+        return hmac.new(self._secret, raw, hashlib.sha256).hexdigest().encode("ascii")
+
+    def decode(self, raw):
+        def unique(pairs):
+            if len(dict(pairs)) != len(pairs):
+                raise ValueError("duplicate key")
+            return dict(pairs)
+        return Hint(**json.loads(raw.decode("utf-8"), object_pairs_hook=unique))
+
+
 class RouteTests(unittest.TestCase):
     def test_authoritative_read_and_restart(self):
         import os
@@ -107,6 +124,11 @@ class RouteTests(unittest.TestCase):
                         prs=[7], ignored_actors=[99])
             with self.assertRaises(ValueError):
                 with_hook(None, settings, dict(hook, verified=False))
+            with self.assertRaises(ValueError):
+                with_hook(None, settings, hook)
+            adapter = patch("oar.webhook.deployed_adapter", return_value=FixtureContract(key.encode()))
+            adapter.start()
+            self.addCleanup(adapter.stop)
             app = with_hook(None, settings, hook)
             db = Path(tmp) / "feedback.sqlite3"
             with FeedbackStore(db) as store:
