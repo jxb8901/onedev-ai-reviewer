@@ -140,6 +140,7 @@ _FEEDBACK_KEYS = frozenset(
         "retention_days",
         "overlap_comments",
         "max_comments_per_sync",
+        "memory_prs",
     }
 )
 # #81 bounds: trusted config may lower these, never raise past ceilings.
@@ -679,8 +680,12 @@ class FeedbackConfig:
     retention_days: int = 0
     overlap_comments: int = DEFAULT_FEEDBACK_OVERLAP_COMMENTS
     max_comments_per_sync: int = DEFAULT_FEEDBACK_MAX_COMMENTS_PER_SYNC
+    memory_prs: Mapping[str, Tuple[int, ...]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
+        object.__setattr__(self, "memory_prs", MappingProxyType(
+            {key: tuple(values) for key, values in self.memory_prs.items()}
+        ))
         object.__setattr__(
             self,
             "allowlist",
@@ -1496,7 +1501,16 @@ def _parse_feedback(raw: object, source=None) -> FeedbackConfig:
             "{0}.enabled: must be true when a verified contract is "
             "recorded".format(where)
         )
+    memory = raw.get("memory_prs", {})
+    if not isinstance(memory, dict) or (memory and not enabled):
+        raise ConfigError("feedback.memory_prs requires enabled feedback and a project map")
+    for project, numbers in memory.items():
+        if (not allowlist.get(project) or not isinstance(numbers, list)
+                or len(numbers) > 64
+                or any(type(n) is not int or not 0 < n < 2**63 for n in numbers)):
+            raise ConfigError("feedback.memory_prs requires authorized projects and bounded PR IDs")
     return FeedbackConfig(
+        memory_prs=memory,
         enabled=enabled,
         store_path=store_path,
         allowlist=allowlist,
