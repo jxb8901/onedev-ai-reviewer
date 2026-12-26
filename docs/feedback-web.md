@@ -33,3 +33,33 @@ posting with a different real author. Confirm current REST permissions,
 CLI parity, lost and duplicate event recovery and no added model calls.
 #90, #112, #113 and #40 remain required. No acceptance is inferred here.
 Verified OIDC moves to V0.5 #122 before any privileged #83/#84 governance UI.
+
+## Advisory lookup contract (#107)
+
+Browser mode remains disabled. No account_contract setting can activate
+an unverified adapter. Leave it absent for health-only operation.
+The former anonymous composite lookup was synthetic and has been removed.
+
+Operator probe on the exact deployment, using a dedicated low-privilege
+service account, trusted TLS and no redirects:
+
+1. Verify OAR_ONEDEV_URL, deployed version and project ID against the
+   approved scope with the existing OneDev client. Stop on drift.
+2. Verify authenticated GET /~api/users/ids/{name} returns one positive
+   integer for a known login and rejects unknown names. Test renames,
+   disabled accounts, case differences and non-human accounts. Compare
+   against current project allowlist. An ID does not establish active status.
+3. Identify a supported low-privilege read of exact login, active human
+   status and effective project code-read permission, including revoked,
+   inherited, group, default and conflicting role cases. Verify denial,
+   stale version and outages. Record only redacted status/schema evidence.
+   Require reviewed adapter code and synthetic regression before enabling.
+   Do not grant administrator or project management to make this work.
+
+[UserResource](https://github.com/theonedev/onedev/blob/v16.5.8/server-core/src/main/java/io/onedev/server/rest/resource/UserResource.java)
+limits other-user details, searches and authorizations. The project's
+[user-authorizations](https://github.com/theonedev/onedev/blob/v16.5.8/server-core/src/main/java/io/onedev/server/rest/resource/ProjectResource.java)
+requires project management and
+[role details](https://github.com/theonedev/onedev/blob/v16.5.8/server-core/src/main/java/io/onedev/server/rest/resource/RoleResource.java)
+require administration. No least-privilege effective permission contract
+is established. Never substitute the service account's own permissions.

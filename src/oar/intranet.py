@@ -1,0 +1,97 @@
+"""Advisory checks for a single independently approved project audience."""
+import os
+import re
+from urllib.parse import parse_qsl, quote
+
+def permission_adapter(version):
+    # No approved least-privilege account + effective role API on 16.5.8.
+    # Never map an operator-supplied path or a boolean to a trusted adapter.
+    raise ValueError("no verified account permission adapter")
+
+
+def resolve_candidate(config, server, version, project, name):
+    """Authenticated source-backed checks only. IDs never prove permission."""
+    from .clients.onedev_probe import ENV_BASE_URL
+    from .feedback import normalize_server_id
+    from .live_review import build_onedev_client
+    env = dict(os.environ)
+    if (not config.tls.onedev_verify or not server.startswith("https://")
+            or normalize_server_id(env.get(ENV_BASE_URL, "")) != server
+            or not re.fullmatch(r"[A-Za-z0-9_@-][A-Za-z0-9_.@-]{0,63}", name)):
+        raise ValueError("unsafe lookup")
+    client = build_onedev_client(config, env, allow_http=False, timeout_s=3)
+    if client.read_server_version() != version:
+        raise ValueError("server version drift")
+    project_id = client.get_project_id(project)
+    user_id = client.request("GET", "/users/ids/" + quote(name, safe=""),
+                             stage="onedev_account_id")
+    if (type(project_id) is not int or project_id <= 0
+            or type(user_id) is not int or user_id <= 0
+            or str(user_id) not in (config.feedback.allowlist_for(project) or ())):
+        raise ValueError("unavailable")
+    return client, project_id, user_id
+
+
+def _unique(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate field")
+    return result
+
+
+class Audience:
+    def __init__(self, settings):
+        from .config import load_config
+        from .feedback import normalize_server_id
+        self.origin = settings["origin"]
+        self.project = settings["project"]
+        self.config = load_config(settings["cli_config"])
+        self.server = normalize_server_id(settings["server"])
+        contract = settings["account_contract"]
+        if (settings.get("network_verified") is not True
+                or settings.get("audience_safe") is not True
+                or settings.get("mode") != "trusted-intranet"
+                or not self.server.startswith("https://")
+                or not self.config.feedback.enabled
+                or not self.config.feedback.allowlist_for(self.project)
+                or not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*(/[A-Za-z0-9_-][A-Za-z0-9_.-]*)*",
+                                    self.project)
+                or not settings["version"]
+                or contract.get("verified") is not True
+                or (contract.get("server"), contract.get("version"), contract.get("project"))
+                != (self.server, settings["version"], self.project)):
+            raise ValueError("unverified project scope")
+        self.version = settings["version"]
+        self.verify = permission_adapter(self.version)
+
+    def eligible(self, name):
+        try:
+            client, project_id, user_id = resolve_candidate(
+                self.config, self.server, self.version, self.project, name)
+            return self.verify(client, project_id, user_id, name) is True
+        except Exception:
+            return False
+
+    def page(self, env, size):
+        path = env["PATH_INFO"]
+        method = env["REQUEST_METHOD"]
+        if env.get("QUERY_STRING"):
+            raise ValueError("unexpected query")
+        if method == "GET" and size == 0 and path == "/":
+            return ('<h1>內網回饋</h1><p>帳戶名稱可被冒用，並未驗證身分。</p>'
+                    '<form method="post"><label>OneDev 帳戶 '
+                    '<input name="username" maxlength="64" required></label>'
+                    '<button>核對帳戶資格</button></form>')
+        if (method != "POST" or not size or env.get("HTTP_ORIGIN") != self.origin
+                or env.get("CONTENT_TYPE") != "application/x-www-form-urlencoded"):
+            raise ValueError("invalid submission")
+        raw = env["wsgi.input"].read(size)
+        if len(raw) != size or raw.count(b"&") >= 12:
+            raise ValueError("invalid size")
+        fields = _unique(parse_qsl(raw.decode("ascii"), keep_blank_values=True,
+                                   strict_parsing=True, errors="strict"))
+        if not self.eligible(fields.pop("username", "")):
+            raise ValueError("denied")
+        if path == "/" and not fields:
+            return "<p>帳戶符合條件，並未驗證訪客身分。</p>"
+        raise ValueError("unknown route")
