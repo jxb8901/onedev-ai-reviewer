@@ -4,8 +4,9 @@ Approved direction. #80 (stable identity and feedback protocol) is
 implemented in `0.3.0.dev2`; authorized collection/storage (#81)
 is implemented in `0.3.0.dev4` (stacked on #80; live sync
 fail-closed until the OneDev contract probe is recorded, see
-below); memory/analytics #82, evolution #83/#84. No active
-knowledge is edited by any of this.
+below); memory/analytics #82, optional Web Service/Feedback UI
+#98 and Webhook #99, evolution #83/#84. No active knowledge is
+edited by any of this.
 
 ## Feedback contract (V0.3, #80 identity; #81 collection)
 
@@ -172,4 +173,7 @@ Retrieve only authorized, adjudicated, relevant evidence by project/scope/path/r
 Separate opt-in batch pipeline: collect -> consolidate -> validate -> evaluate -> approve -> publish -> monitor/rollback. Candidates preserve source evidence and stable rule IDs; scope general/enterprise/project/memory. Compare old/new on matched model/profile/diff, human-labeled positive/negative/edge and independent held-out cases; no critical security/transaction regression; insufficient evidence blocks promotion. Human-approved internal Git PR, separate read/write credentials, immutable pinned revisions, stale-base rejection, atomic activation and rollback audit. V0.6 default disabled, allowlisted low-risk non-semantic edits/verified reference additions only; semantic/security/transaction/severity/exception/deletion changes always human approval. No automatic application code edits or PR merges.
 
 Implemented CLI: `oar feedback sync/import/stats/prune` (#81).
-Proposed later: oar evolve analyze/evaluate/propose; reuse existing planned knowledge publish/rollback commands. Cron/Control-M, no daemon, external DB, vector DB or framework. Separate bounded evolution budgets, failure independent of normal review. #40 unique offline package/checksum/delta acceptance, Python 3.6.8 and maintained Python tests, human acceptance each phase.
+Proposed later: oar evolve analyze/evaluate/propose; reuse existing planned knowledge publish/rollback commands. Cron/Control-M, no mandatory daemon, external DB, vector DB or framework. The approved optional V0.4 feedback service is independent of CLI/evolution jobs. Separate bounded evolution budgets, failure independent of normal review. #40 unique offline package/checksum/delta acceptance, Python 3.6.8 and maintained Python tests, human acceptance each phase.
+
+## Optional Web Feedback (V0.4, #98/#99)
+See [Feedback Web design](feedback-web.md). Renderer-owned links contain public run/finding identifiers only and open an authenticated GET form; OneDev 17.1+ OIDC is the sole required P0 browser authentication mode, with verified numeric author mapping and project/allowlist authorization; deliberate CSRF-protected POST validates canonical grammar/bound scope with trusted reviewer identity. Legacy 16.5.8 CLI remains independent; PAT/proxy identity auth deferred, no passwords or automatic fallback. New web-ui provenance uses the same #81 ledger and SQLite transactions, immutable originals, cross-channel same-author stance, orthogonal severity and disposition, conflict/revocation, audit and retention. Do not create duplicate bot feedback commands; OneDev comment sync retains its own authority. #99 verified signed webhook is only a secure, bounded hint for #81 REST reconciliation, never author proof; unverified or failed collection retains CLI/scheduled fallback. #82 provides shared scoped analytics (not a second interpretation by UI). V0.5/0.6 #83/#84 optional governance pages use existing validated approval, internal Git proposal, pin/rollback and risk policy; no automatic promotion or new review calls. Human probes and versioned offline delivery per #40.
