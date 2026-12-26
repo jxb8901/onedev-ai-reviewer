@@ -36,32 +36,47 @@ Verified OIDC moves to V0.5 #122 before any privileged #83/#84 governance UI.
 
 ## Advisory lookup contract (#107)
 
-Only after verifying the actual response shape, extend web settings with
-server (canonical HTTPS base), version, cli_config (trusted #81 file) and
-account_contract containing verified true, matching server, version, project
-and a fixed lookup_path below /~api/. The configured read-only endpoint
-receives name and project as encoded query fields. Suppress query logging.
-The current adapter requires exactly one JSON array entry with exact name,
-numeric id, active true, matching project and canRead true. These are
-synthetic contract fields, **unverified on OneDev**. If the deployed API
-differs or requires unavailable credentials, leave the contract unset.
-No browser credentials, redirect, proxy identity, cache or session. Recheck
-every submission. The service must be isolated even from local untrusted
-users. A visitor who knows a permitted username can impersonate it.
+Browser mode remains disabled. No account_contract setting can activate
+an unverified adapter. Leave it absent for health-only operation.
+The former anonymous composite lookup was synthetic and has been removed.
+
+Operator probe on the exact deployment, using a dedicated low-privilege
+service account, trusted TLS and no redirects:
+
+1. Verify OAR_ONEDEV_URL, deployed version and project ID against the
+   approved scope with the existing OneDev client. Stop on drift.
+2. Verify authenticated GET /~api/users/ids/{name} returns one positive
+   integer for a known login and rejects unknown names. Test renames,
+   disabled accounts, case differences and non-human accounts. Compare
+   against current project allowlist. An ID does not establish active status.
+3. Identify a supported low-privilege read of exact login, active human
+   status and effective project code-read permission, including revoked,
+   inherited, group, default and conflicting role cases. Verify denial,
+   stale version and outages. Record only redacted status/schema evidence.
+   Require reviewed adapter code and synthetic regression before enabling.
+   Do not grant administrator or project management to make this work.
+
+[UserResource](https://github.com/theonedev/onedev/blob/v16.5.8/server-core/src/main/java/io/onedev/server/rest/resource/UserResource.java)
+limits other-user details, searches and authorizations. The project's
+[user-authorizations](https://github.com/theonedev/onedev/blob/v16.5.8/server-core/src/main/java/io/onedev/server/rest/resource/ProjectResource.java)
+requires project management and
+[role details](https://github.com/theonedev/onedev/blob/v16.5.8/server-core/src/main/java/io/onedev/server/rest/resource/RoleResource.java)
+require administration. No least-privilege effective permission contract
+is established. Never substitute the service account's own permissions.
 
 ## Manual feedback (#110)
 
-To enable renderer links only after the service and network checks pass,
-set feedback.web_links in the trusted CLI config to an object with verified
-true, exact project, exact OneDev server and HTTPS service origin (no path).
-Keep both settings aligned and disable links before disabling the service.
-Absent or unverified settings leave the normal feedback address unchanged.
+Links are disabled. Only after a reviewed account adapter and operator
+acceptance may the CLI feedback.web_links object request enabled true,
+verified true, absolute service_config path and exact origin, project,
+server and version. The CLI reads that same trusted local host file without
+opening a socket. The service must be enabled in trusted-intranet mode with
+approved audience, network and account scope. Its cli_config must resolve
+to the current trusted file and #81 verified_contract must match. Set
+enabled false before stopping the service. A stopped process cannot be
+detected offline. Never rely on flags as proof of actual deployment.
 
-Only public run and finding IDs or the missed action appear in URLs. GET
-shows a blank form. POST requires the exact Origin, explicit account check
-and a published target in the configured project's local ledger. Source
-reads use the private snapshot limits in memory.md. No cookie or session.
-Review the generated comment, copy the text and post it yourself on the
-linked OneDev PR. Treat all text as sensitive and avoid entering secrets.
-No service-side post, actor assignment or canonical write. Confirm the
-deployed PR route, actual author and #81 sync behavior before enabling.
+GET contains public IDs only. Same-origin POST prepares inert text.
+Confirm each of confirmed, false-positive, partial, severity, accepted-risk,
+revoked and missed on the deployed PR route. Verify copy and manual post,
+actual OneDev author, duplicate sync, edits and deletion. No automatic post.

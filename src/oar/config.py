@@ -1515,15 +1515,9 @@ def _parse_feedback(raw: object, source=None) -> FeedbackConfig:
     links = raw.get("web_links", {})
     if not isinstance(links, dict):
         raise ConfigError("feedback.web_links requires a trusted object")
-    if not enabled or links.get("verified") is not True:
+    if (not enabled or links.get("enabled") is not True
+            or links.get("verified") is not True):
         links = {}
-    if links and (not isinstance(links.get("project"), str)
-                  or not allowlist.get(links.get("project"))
-                  or not isinstance(links.get("origin"), str)
-                  or not re.fullmatch(r"https://[A-Za-z0-9.-]+(?::[0-9]{1,5})?", links["origin"])
-                  or not isinstance(links.get("server"), str)
-                  or not links["server"].startswith("https://")):
-        raise ConfigError("feedback.web_links must be verified for a configured project")
     return FeedbackConfig(
         web_links=links,
         memory_prs=memory,

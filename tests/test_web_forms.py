@@ -36,7 +36,7 @@ class FormTests(unittest.TestCase):
             return {p.name: p.read_bytes() for p in self.root.iterdir()}
         before = tree()
         self.assertEqual(self.request(self.path)[0], "200")
-        self.audience.opener.open.assert_not_called()
+        self.factory.assert_not_called()
         for kind in ["confirmed", "false-positive", "accepted-risk", "partial",
                      "severity", "revoked", "missed"]:
             data = dict(username="alice", kind=kind, reason="<script>synthetic</script>")
@@ -60,3 +60,31 @@ class FormTests(unittest.TestCase):
         self.assertEqual(self.request(self.path, dict(data, actor="12"))[0], "403")
         self.assertEqual(self.request(self.path, dict(data, kind="revoked"))[0], "403")
         self.assertEqual(self.request(self.path.replace(self.fid, "F" + "0" * 16), data)[0], "403")
+
+    def test_offline_link_gate(self):
+        import json
+        from unittest.mock import patch
+        from oar.config import load_config
+        from oar.intranet import link_origin
+        from test_feedback_store import base_config, SERVER, PROJECT
+        host = self.root / "host.json"
+        settings = dict(self.settings, enabled=True)
+        links = dict(enabled=True, verified=True, project=PROJECT, server=SERVER,
+                     version="16.5.8", origin=settings["origin"], service_config=str(host))
+        def lookup(changes, request=links):
+            host.write_text(json.dumps(dict(settings, **changes)))
+            self.config.write_text(json.dumps(base_config(
+                allowlist={PROJECT: [11]}, web_links=request,
+                verified_contract=dict(server=SERVER, version="16.5.8"))))
+            return link_origin(load_config(str(self.config)), SERVER, PROJECT)
+        self.assertEqual(lookup({}), "")
+        with patch("oar.intranet.permission_adapter", return_value=object()):
+            self.assertEqual(lookup({}), settings["origin"])
+            for change in [dict(enabled=False), dict(project="other"), dict(version="other"),
+                           dict(server="https://other.invalid"), dict(audience_safe=False),
+                           dict(network_verified=False), dict(origin="https://other.invalid")]:
+                self.assertEqual(lookup(change), "")
+            self.assertEqual(lookup({}, dict(links, enabled=False)), "")
+            for origin in ["https://x..y", "https://x:0", "https://x:65536", "https://x/a"]:
+                self.assertEqual(lookup(dict(origin=origin), dict(links, origin=origin)), "")
+        self.factory.assert_not_called()
