@@ -16,3 +16,10 @@ time, rate and body at the proxy and host before buffering (8 KiB body by
 default). Reject ambiguous framing. Disable request dumps, debug pages and
 access logs containing URIs, credentials or bodies. The app logs nothing.
 Stop the host and remove the proxy route to roll back. CLI is unaffected.
+
+The proxy must replace Host with the exact configured authority including
+any explicit port. Use a DNS name or IPv4 literal. A mismatched authority
+fails closed, even for health probes. Forwarded headers cannot configure
+this boundary. The synthetic lifecycle test starts an ephemeral loopback
+WSGI test harness for one request at a time. It never installs a server.
+The production host, proxy and service manager remain unverified.

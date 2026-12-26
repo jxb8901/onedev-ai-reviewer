@@ -1,4 +1,5 @@
 """Independent WSGI health endpoint. No server or CLI startup hooks."""
+import re
 from urllib.parse import urlsplit
 
 
@@ -13,7 +14,11 @@ def create_app(*, enabled=False, origin=None, bind="127.0.0.1", max_bytes=8192):
                 ord(c) <= 32 or ord(c) >= 127 for c in origin):
             raise ValueError("expected HTTPS origin")
         url = urlsplit(origin)
-        if (url.scheme != "https" or not url.hostname or url.username is not None
+        if (not re.fullmatch(r"[a-zA-Z0-9.-]+(?::[0-9]{1,5})?", url.netloc)
+                or not url.hostname or len(url.hostname) > 253
+                or any(not label or len(label) > 63 or label.startswith("-")
+                       or label.endswith("-") for label in url.hostname.split("."))
+                or url.scheme != "https"
                 or origin != "https://" + url.netloc or url.port == 0
                 or any(c in url.netloc for c in "%\\") or url.netloc.endswith(":")):
             raise ValueError("expected HTTPS origin")
@@ -29,7 +34,8 @@ def create_app(*, enabled=False, origin=None, bind="127.0.0.1", max_bytes=8192):
             ])
             return [body]
 
-        if not enabled or environ.get("REMOTE_ADDR") != bind:
+        if (not enabled or environ.get("REMOTE_ADDR") != bind
+                or environ.get("HTTP_HOST") != url.netloc):
             return reply("404 Not Found")
         size = environ.get("CONTENT_LENGTH") or "0"
         if (environ.get("HTTP_TRANSFER_ENCODING") or len(size) > 8
